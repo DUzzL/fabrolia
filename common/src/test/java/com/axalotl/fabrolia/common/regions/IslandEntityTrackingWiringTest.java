@@ -353,15 +353,14 @@ class IslandEntityTrackingWiringTest {
                 "(L" + TRACKER_ACCESS + ";Ljava/lang/Runnable;)V");
         int bulkClearAfterSuccess = fieldIndexAfter(commit, Opcodes.PUTFIELD, TRACKED_ENTITY_MIXIN,
                 "fabrolia$pendingBulkPairingRefresh", bulkCommit);
-        int entryAdmission = callIndexAfter(commit, REGION_SCHEDULER,
-                "runSuccessBodyIfHealthy", "(Ljava/lang/Runnable;)V", bulkClearAfterSuccess);
+        int laterDrain = callIndexAfter(commit, TRACKED_ENTITY_MIXIN,
+                "fabrolia$drainPairings", "(J)V", bulkClearAfterSuccess);
         assertTrue(retiredClear >= 0 && bulkCommit > retiredClear && bulkClearAfterSuccess > bulkCommit
-                        && entryAdmission > bulkClearAfterSuccess,
-                "retired trackers clear their work; a successful bulk pass precedes the ordinary drain");
-        MethodNode entryBody = tracker.methods.stream()
-                .filter(candidate -> candidate.name.startsWith("lambda$fabrolia$commitIslandPairings$"))
-                .filter(candidate -> callCount(candidate, PENDING_QUEUE, "removeFirst") != 0)
-                .findFirst().orElseThrow();
+                        && laterDrain > bulkClearAfterSuccess,
+                "retired trackers clear their work; callbacks must not consume obligations after the bulk pass");
+        MethodNode drain = uniqueMethod(tracker, "fabrolia$drainPairings");
+        assertTrue(callIndex(drain, REGION_SCHEDULER, "runSuccessBodyIfHealthy", "(Ljava/lang/Runnable;)V") >= 0);
+        MethodNode entryBody = uniqueMethod(tracker, "fabrolia$commitPairing");
         int settle = callIndex(entryBody, TRACKED_ENTITY_MIXIN, "fabrolia$settleRemoval", null);
         int exact = callIndex(entryBody, PENDING_PAIRING, "matchesExactly",
                 "(Lnet/minecraft/server/level/ServerPlayer;)Z");
@@ -377,7 +376,7 @@ class IslandEntityTrackingWiringTest {
         assertTrue(removalScope >= 0 && finishRemoval > removalScope,
                 "the owner's captured removal must run under the exact commit scope before settling");
         MethodNode pairBody = tracker.methods.stream()
-                .filter(candidate -> candidate.name.startsWith("lambda$fabrolia$commitIslandPairings$"))
+                .filter(candidate -> candidate.name.startsWith("lambda$fabrolia$commitPairing$"))
                 .filter(candidate -> callCount(candidate, TRACKED_ENTITY_MIXIN, "updatePlayer") != 0)
                 .findFirst().orElseThrow();
         assertEquals(1, callCount(pairBody, TRACKED_ENTITY_MIXIN, "updatePlayer"));

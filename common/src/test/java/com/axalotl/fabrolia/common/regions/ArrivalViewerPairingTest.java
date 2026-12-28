@@ -340,14 +340,7 @@ class ArrivalViewerPairingTest {
             var viewer = f.viewer();
             f.tracker.updatePlayer(viewer);
             f.wire.clear();
-            f.frame.onUnseen = ignored -> {
-                try {
-                    invoke(method(ChunkMapTrackedEntityMixin.class, "fabrolia$broadcastRemoved", Operation.class),
-                            f.tracker, (Operation<Void>) args -> null);
-                } catch (Exception failure) {
-                    throw new AssertionError(failure);
-                }
-            };
+            f.frame.onUnseen = ignored -> f.tracker.retire();
             f.world.runtime.asyncActive = true;
             f.tracker.removePlayer(viewer);
             f.world.runtime.asyncActive = false;

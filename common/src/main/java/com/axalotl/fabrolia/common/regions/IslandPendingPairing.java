@@ -24,14 +24,12 @@ public sealed class IslandPendingPairing permits IslandPendingPairing.Removal {
     /** One captured removal, with the latest wanted pairing on the same listener behind it. Tracker-locked. */
     public static final class Removal extends IslandPendingPairing {
         public IslandPendingPairing wanted;
-        public long order;
         public long triedInDrain;
         public boolean removing;
         public boolean enterNative;
 
-        public Removal(ServerPlayer player, ServerGamePacketListenerImpl listener, long order) {
+        public Removal(ServerPlayer player, ServerGamePacketListenerImpl listener) {
             super(player, listener, Intent.REMOVE);
-            this.order = order;
         }
     }
 

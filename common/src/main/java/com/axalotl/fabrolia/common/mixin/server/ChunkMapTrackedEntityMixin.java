@@ -78,13 +78,14 @@ public abstract class ChunkMapTrackedEntityMixin
     @Unique private long fabrolia$mainTrackingScheduleToken;
     /** Request order under the tracker monitor; zero means no bulk refresh. */
     @Unique private long fabrolia$pendingBulkPairingRefresh;
-    @Unique private long fabrolia$bulkCommitOrder;
     @Unique private long fabrolia$pairingSequence;
     @Unique private int fabrolia$lastMainTrackingServerTick;
     @Unique private long fabrolia$islandTrackingPublicationGeneration;
 
     /** One obligation per listener; a respawn changes the wanted viewer, not the pending removal. */
     @Unique private IslandPairingQueue<ServerGamePacketListenerImpl, IslandPendingPairing> fabrolia$pendingIslandPairings;
+    /** Earlier roster callbacks can change visibility, so later requests cannot be coalesced against seenBy yet. */
+    @Unique private ArrayList<IslandPendingPairing> fabrolia$afterBulk;
 
     @Shadow
     private final Set<ServerGamePacketListenerImpl> seenBy = ConcurrentHashMap.newKeySet();
@@ -154,6 +155,10 @@ public abstract class ChunkMapTrackedEntityMixin
     @Override
     public synchronized boolean fabrolia$queueIslandBulkPairingRefresh() {
         if (this.fabrolia$islandTrackingState == IslandTrackedEntityAccess.TRACKING_RETIRED) return false;
+        if (this.fabrolia$afterBulk != null) {
+            for (var pending : this.fabrolia$afterBulk) this.fabrolia$append(pending);
+            this.fabrolia$afterBulk = null;
+        }
         this.fabrolia$pendingBulkPairingRefresh = ++this.fabrolia$pairingSequence;
         this.fabrolia$publishStagedMembershipWork();
         return true;
@@ -164,13 +169,18 @@ public abstract class ChunkMapTrackedEntityMixin
         if (this.fabrolia$islandTrackingState == IslandTrackedEntityAccess.TRACKING_RETIRED
                 || player == null || player == this.entity || player.connection == null) return false;
         var present = IslandPendingPairing.present(player);
-        var staged = this.fabrolia$pendingIslandPairings.putIfAbsent(present.listener(), present);
+        if (this.fabrolia$pendingBulkPairingRefresh != 0 && !IslandEntityTracking.isBulkPairingCommit(this)) {
+            this.fabrolia$deferAfterBulk(present);
+            return true;
+        }
+        var queue = this.fabrolia$pendingIslandPairings;
+        var staged = queue.putIfAbsent(present.listener(), present);
         if (staged == null) {
-            if (this.fabrolia$pendingIslandPairings.size() == 1) this.fabrolia$publishStagedMembershipWork();
+            if (queue.size() == 1) this.fabrolia$publishStagedMembershipWork();
         } else if (staged instanceof Removal removal) {
             removal.wanted = present;
         } else if (!staged.matchesExactly(player)) {
-            this.fabrolia$pendingIslandPairings.putAndMoveToLast(present.listener(), present);
+            queue.putAndMoveToLast(present.listener(), present);
         }
         return true;
     }
@@ -180,22 +190,55 @@ public abstract class ChunkMapTrackedEntityMixin
         var listener = player == null ? null : player.connection;
         if (this.fabrolia$islandTrackingState == IslandTrackedEntityAccess.TRACKING_RETIRED
                 || listener == null) return false;
-        if (this.fabrolia$pendingIslandPairings.get(listener) instanceof Removal removal) {
+        if (this.fabrolia$pendingBulkPairingRefresh != 0 && !IslandEntityTracking.isBulkPairingCommit(this)) {
+            this.fabrolia$deferAfterBulk(new Removal(player, listener));
+            return true;
+        }
+        var queue = this.fabrolia$pendingIslandPairings;
+        if (queue.get(listener) instanceof Removal removal) {
             removal.wanted = null;
-            removal.order = ++this.fabrolia$pairingSequence;
-            this.fabrolia$pendingIslandPairings.getAndMoveToLast(listener);
+            queue.getAndMoveToLast(listener);
         } else if (this.seenBy.contains(listener) || this.fabrolia$pendingBulkPairingRefresh != 0) {
-            this.fabrolia$pendingIslandPairings.putAndMoveToLast(listener,
-                    new Removal(player, listener, ++this.fabrolia$pairingSequence));
+            queue.putAndMoveToLast(listener, new Removal(player, listener));
         } else {
-            this.fabrolia$pendingIslandPairings.remove(listener);
+            queue.remove(listener);
         }
         this.fabrolia$publishStagedMembershipWork();
         return true;
     }
 
+    @Unique
+    private void fabrolia$deferAfterBulk(IslandPendingPairing pending) {
+        if (this.fabrolia$afterBulk == null) this.fabrolia$afterBulk = new ArrayList<>(2);
+        this.fabrolia$afterBulk.add(pending);
+    }
+
+    /** An immediate caller settles only this connection, never another viewer's requests. */
+    @Unique
+    private void fabrolia$takeLaterRequests(ServerGamePacketListenerImpl listener) {
+        this.fabrolia$afterBulk.removeIf(request -> {
+            if (request.listener() != listener) return false;
+            this.fabrolia$append(request);
+            return true;
+        });
+    }
+
+    @Unique
+    private void fabrolia$append(IslandPendingPairing next) {
+        var listener = next.listener();
+        var queue = this.fabrolia$pendingIslandPairings;
+        if (queue.get(listener) instanceof Removal removal) {
+            // A declined predecessor removal still owns the first attempt on this listener.
+            removal.wanted = next instanceof Removal withdrawal ? withdrawal.wanted : next;
+            if (next instanceof Removal) queue.getAndMoveToLast(listener);
+        } else {
+            queue.putAndMoveToLast(listener, next);
+        }
+    }
+
     @Override
     public synchronized void fabrolia$cancelIslandPairing(ServerPlayer player) {
+        if (this.fabrolia$afterBulk != null) this.fabrolia$afterBulk.removeIf(p -> p.listener() == player.connection);
         this.fabrolia$pendingIslandPairings.remove(player.connection);
         this.fabrolia$publishStagedMembershipWork();
     }
@@ -205,6 +248,7 @@ public abstract class ChunkMapTrackedEntityMixin
         if (!this.fabrolia$stagedMembershipWork) return;
         synchronized (this) {
             var listener = viewer.connection;
+            if (this.fabrolia$afterBulk != null) this.fabrolia$takeLaterRequests(listener);
             if (this.fabrolia$pendingIslandPairings.get(listener) instanceof Removal removal) {
                 this.fabrolia$settleRemoval(removal, false);
             }
@@ -223,66 +267,64 @@ public abstract class ChunkMapTrackedEntityMixin
         try {
             if (this.fabrolia$islandTrackingState == IslandTrackedEntityAccess.TRACKING_RETIRED) {
                 this.fabrolia$pendingBulkPairingRefresh = 0;
+                this.fabrolia$afterBulk = null;
                 this.fabrolia$pendingIslandPairings.clear();
                 return;
             }
             long drain = ++this.fabrolia$pairingSequence;
             long bulk = this.fabrolia$pendingBulkPairingRefresh;
             if (bulk != 0 && this.entity.level() instanceof ServerLevel level) {
-                ArrayList<Removal> removals = null;
-                for (IslandPendingPairing pairing : this.fabrolia$pendingIslandPairings.values()) {
-                    if (pairing instanceof Removal removal && removal.order < bulk) {
-                        if (removals == null) removals = new ArrayList<>(2);
-                        removals.add(removal);
-                    }
-                }
-                if (removals != null) {
-                    for (Removal removal : removals) {
-                        // An earlier removal's callback may have changed this viewer's request.
-                        if (this.fabrolia$pendingIslandPairings.get(removal.listener()) != removal
-                                || removal.order >= bulk) continue;
-                        RegionScheduler.runSuccessBodyIfHealthy(() -> {
-                            removal.triedInDrain = drain;
-                            this.fabrolia$settleRemoval(removal, true);
-                        });
-                    }
-                }
-                this.fabrolia$bulkCommitOrder = bulk;
-                try {
-                    IslandEntityTracking.commitBulkPairingRefresh(this, () -> this.updatePlayers(level.players()));
-                } finally {
-                    this.fabrolia$bulkCommitOrder = 0;
-                }
-                if (this.fabrolia$pendingBulkPairingRefresh == bulk) this.fabrolia$pendingBulkPairingRefresh = 0;
-            }
-            int attempts = this.fabrolia$pendingIslandPairings.beginDrain();
-            for (int attempt = 0; attempt < attempts && !this.fabrolia$pendingIslandPairings.isEmpty(); attempt++) {
-                RegionScheduler.runSuccessBodyIfHealthy(() -> {
-                    var pending = this.fabrolia$pendingIslandPairings.peekFirst();
-                    IslandPendingPairing wanted;
-                    if (pending instanceof Removal removal) {
-                        var listener = removal.listener();
-                        if (removal.triedInDrain == drain || removal.removing) {
-                            this.fabrolia$pendingIslandPairings.getAndMoveToLast(listener);
-                            return;
+                this.fabrolia$drainPairings(drain);
+                if (this.fabrolia$islandTrackingState == IslandTrackedEntityAccess.TRACKING_RETIRED) return;
+                IslandEntityTracking.commitBulkPairingRefresh(this, () -> this.updatePlayers(level.players()));
+                if (this.fabrolia$pendingBulkPairingRefresh == bulk) {
+                    this.fabrolia$pendingBulkPairingRefresh = 0;
+                    var later = this.fabrolia$afterBulk;
+                    this.fabrolia$afterBulk = null;
+                    if (later != null) {
+                        for (var next : later) {
+                            if (this.fabrolia$islandTrackingState == IslandTrackedEntityAccess.TRACKING_RETIRED) return;
+                            RegionScheduler.runSuccessBodyIfHealthy(() -> {
+                                this.fabrolia$append(next);
+                                this.fabrolia$commitPairing(this.fabrolia$pendingIslandPairings.get(next.listener()), drain);
+                            });
                         }
-                        removal.triedInDrain = drain;
-                        if (!this.fabrolia$settleRemoval(removal, true)) return;
-                        wanted = this.fabrolia$pendingIslandPairings.remove(listener);
-                    } else {
-                        wanted = this.fabrolia$pendingIslandPairings.removeFirst();
                     }
-                    if (wanted != null && wanted.matchesExactly(wanted.player())
-                            && this.fabrolia$currentViewer(wanted.player())) {
-                        IslandEntityTracking.commitPairingInAdmittedBody(
-                                this, wanted, () -> this.updatePlayer(wanted.player()));
-                    }
-                });
+                }
             }
+            this.fabrolia$drainPairings(drain);
             this.fabrolia$detachIdlePlayer();
         } finally {
             this.fabrolia$membershipCommitDepth--;
             this.fabrolia$publishStagedMembershipWork();
+        }
+    }
+
+    @Unique
+    private void fabrolia$drainPairings(long drain) {
+        int attempts = this.fabrolia$pendingIslandPairings.beginDrain();
+        for (int attempt = 0; attempt < attempts && !this.fabrolia$pendingIslandPairings.isEmpty(); attempt++) {
+            RegionScheduler.runSuccessBodyIfHealthy(() ->
+                    this.fabrolia$commitPairing(this.fabrolia$pendingIslandPairings.peekFirst(), drain));
+        }
+    }
+
+    @Unique
+    private void fabrolia$commitPairing(IslandPendingPairing pending, long drain) {
+        var listener = pending.listener();
+        if (pending instanceof Removal removal) {
+            if (removal.triedInDrain == drain || removal.removing) {
+                this.fabrolia$pendingIslandPairings.getAndMoveToLast(listener);
+                return;
+            }
+            removal.triedInDrain = drain;
+            if (!this.fabrolia$settleRemoval(removal, true)) return;
+        }
+        var wanted = this.fabrolia$pendingIslandPairings.remove(listener);
+        if (wanted != null && wanted.matchesExactly(wanted.player())
+                && this.fabrolia$currentViewer(wanted.player())) {
+            IslandEntityTracking.commitPairingInAdmittedBody(
+                    this, wanted, () -> this.updatePlayer(wanted.player()));
         }
     }
 
@@ -367,6 +409,7 @@ public abstract class ChunkMapTrackedEntityMixin
         this.fabrolia$mainTrackingScheduled = false;
         this.fabrolia$mainTrackingScheduleToken = 0L;
         this.fabrolia$pendingBulkPairingRefresh = 0;
+        this.fabrolia$afterBulk = null;
         this.fabrolia$pendingIslandPairings.clear();
         this.fabrolia$publishStagedMembershipWork();
     }
@@ -552,9 +595,8 @@ public abstract class ChunkMapTrackedEntityMixin
             var staged = bulk && this.fabrolia$stagedMembershipWork
                     ? this.fabrolia$pendingIslandPairings.get(listener) : null;
             if (staged instanceof Removal removal) {
-                // An earlier removal declined. The actual bulk viewer waits behind it;
-                // a withdrawal requested after the bulk update still wins.
-                if (removal.order < this.fabrolia$bulkCommitOrder) removal.wanted = IslandPendingPairing.present(player);
+                // An earlier removal declined. The actual bulk viewer waits behind it.
+                removal.wanted = IslandPendingPairing.present(player);
                 return;
             }
             if (IslandEntityTracking.deferArrivalPairing(this, player)) return;
@@ -565,6 +607,7 @@ public abstract class ChunkMapTrackedEntityMixin
                 if (staged != null) this.fabrolia$pendingIslandPairings.remove(listener);
             } else {
                 if (IslandEntityTracking.stagePairingIfOwned(this, player)) return;
+                if (this.fabrolia$afterBulk != null) this.fabrolia$takeLaterRequests(listener);
                 staged = this.fabrolia$stagedMembershipWork ? this.fabrolia$pendingIslandPairings.get(listener) : null;
                 if (staged instanceof Removal removal) {
                     var wanted = IslandPendingPairing.present(player);
@@ -619,20 +662,23 @@ public abstract class ChunkMapTrackedEntityMixin
                     original.call(player);
                 } else {
                     removal.wanted = null;
-                    removal.order = ++this.fabrolia$pairingSequence;
                 }
                 return;
             }
-            if (!IslandEntityTracking.isBulkPairingCommit(this)
-                    && !IslandEntityTracking.isRemovalCommit(this, player)
+            boolean bulk = IslandEntityTracking.isBulkPairingCommit(this);
+            if (bulk && removal != null) {
+                removal.wanted = null;
+                return;
+            }
+            if (!bulk && !IslandEntityTracking.isRemovalCommit(this, player)
                     && IslandEntityTracking.stageRemovalIfOwned(this, player)) {
                 IslandEntityTracking.unregisterIfIdle(this);
                 return;
             }
+            if (!bulk && this.fabrolia$afterBulk != null) this.fabrolia$afterBulk.removeIf(p -> p.listener() == listener);
             // A callback's native withdrawal supersedes an older staged add on the same listener.
             if (removal != null) {
                 removal.wanted = null;
-                removal.order = ++this.fabrolia$pairingSequence;
                 removal.removing = true;
             } else if (staged != null) {
                 this.fabrolia$pendingIslandPairings.remove(listener);

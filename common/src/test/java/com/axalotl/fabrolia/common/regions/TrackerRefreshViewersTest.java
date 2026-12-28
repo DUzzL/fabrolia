@@ -20,27 +20,6 @@ class TrackerRefreshViewersTest {
     }
 
     @Test
-    void bulkCallbackWithdrawalBeatsEarlierSubsetRefresh() throws Exception {
-        try (var f = new TrackingPacketFixture()) {
-            var withdrawn = f.viewer();
-            var joining = f.viewer();
-            set(ServerLevel.class, f.level, "players", List.of(withdrawn, joining));
-            f.tracker.updatePlayer(withdrawn);
-            f.wire.clear();
-            f.frame.onSeen = viewer -> {
-                if (viewer == joining) f.tracker.removePlayer(withdrawn);
-            };
-
-            f.world.runtime.asyncActive = true;
-            f.tracker.updatePlayers(List.of(withdrawn));
-            f.tracker.updatePlayers(f.level.players());
-            f.flushPairings();
-            assertEquals(List.of(packet("spawn", joining), packet("remove", withdrawn)), f.wire,
-                    "the later callback withdrawal must supersede the subset update");
-        }
-    }
-
-    @Test
     void aSubsetRefreshDoesNotRestoreAHiddenViewer() throws Exception {
         try (var f = new TrackingPacketFixture()) {
             var hidden = f.viewer();

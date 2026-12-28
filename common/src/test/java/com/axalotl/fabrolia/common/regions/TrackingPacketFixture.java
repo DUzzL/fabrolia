@@ -203,6 +203,7 @@ final class TrackingPacketFixture implements AutoCloseable {
         final ServerEntity vanilla;
         final Set<ServerGamePacketListenerImpl> viewers;
         int declineRemovals;
+        boolean declineOwnerRemoval;
         Runnable publishState;
 
         @SuppressWarnings("unchecked")
@@ -233,7 +234,9 @@ final class TrackingPacketFixture implements AutoCloseable {
         @Override public void removePlayer(ServerPlayer player) {
             wrap("fabrolia$removePlayer", ServerPlayer.class, player, args -> {
                 // A mixin may decline the vanilla body's removal without throwing.
-                if (declineRemovals > 0) {
+                if (declineOwnerRemoval && IslandEntityTracking.isRemovalCommit(this, player)) {
+                    declineOwnerRemoval = false;
+                } else if (declineRemovals > 0) {
                     declineRemovals--;
                 } else {
                     var viewer = (ServerPlayer) args[0];
@@ -243,6 +246,17 @@ final class TrackingPacketFixture implements AutoCloseable {
             });
         }
 
+        void retire() {
+            try {
+                invoke(method(ChunkMapTrackedEntityMixin.class, "fabrolia$broadcastRemoved", Operation.class),
+                        this, (Operation<Void>) args -> {
+                            for (var viewer : viewers) vanilla.removePairing(viewer.player);
+                            return null;
+                        });
+            } catch (Exception failure) {
+                throw new AssertionError(failure);
+            }
+        }
         @Override
         public synchronized boolean fabrolia$sendIslandChanges() {
             if (publishState != null) publishState.run();

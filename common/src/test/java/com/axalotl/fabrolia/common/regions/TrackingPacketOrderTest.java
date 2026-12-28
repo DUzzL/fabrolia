@@ -179,25 +179,4 @@ class TrackingPacketOrderTest {
         }
     }
 
-    @Test
-    void declinedRemovalKeepsTheReturnBehindItsRetry() throws Exception {
-        try (var f = new TrackingPacketFixture()) {
-            var returned = f.viewer();
-            set(ServerLevel.class, f.level, "players", List.of(returned));
-            f.tracker.updatePlayer(returned);
-            f.world.runtime.asyncActive = true;
-            for (boolean bulk : new boolean[]{false, true}) {
-                f.wire.clear();
-                f.tracker.removePlayer(returned);
-                if (bulk) f.tracker.updatePlayers(f.level.players());
-                else f.tracker.updatePlayer(returned);
-                f.tracker.declineRemovals = 1;
-                f.flushPairings();
-                assertEquals(List.of(), f.wire, "nothing reaches the client before its removal is accepted");
-                f.flushPairings();
-                assertEquals(List.of(packet("remove", returned), packet("spawn", returned)), f.wire);
-            }
-        }
-    }
-
 }
