@@ -2,7 +2,6 @@ package com.axalotl.fabrolia.common.mixin.entity;
 
 import com.axalotl.fabrolia.api.utils.SyncItemPickup;
 import com.axalotl.fabrolia.common.regions.FabroliaLocks;
-import com.axalotl.fabrolia.common.utils.JobSiteRivals;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import net.minecraft.server.level.ServerLevel;
@@ -12,18 +11,10 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Unique;
 
 @Mixin(Villager.class)
-public class VillagerMixin implements JobSiteRivals.Holder {
+public class VillagerMixin {
 
     @Unique
     private static final Object lock = new Object();
-
-    @Unique
-    private final JobSiteRivals fabrolia$jobSiteRivals = new JobSiteRivals();
-
-    @Override
-    public JobSiteRivals fabrolia$jobSiteRivals() {
-        return fabrolia$jobSiteRivals;
-    }
 
     @WrapMethod(method = "pickUpItem")
     private void pickUpItem(ServerLevel level, ItemEntity entity, Operation<Void> original) {

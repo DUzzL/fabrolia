@@ -2,7 +2,7 @@ package com.axalotl.fabrolia.common.mixin.entity;
 
 import com.axalotl.fabrolia.api.utils.AtomicMemoryStorage;
 import com.axalotl.fabrolia.common.regions.CopperContainerFootprint;
-import com.axalotl.fabrolia.common.utils.JobSiteRivals;
+import com.axalotl.fabrolia.common.utils.JobSiteNeighbors;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
@@ -164,7 +164,7 @@ public class BrainMixin<E extends LivingEntity> implements CopperContainerFootpr
     @Inject(method = {"setMemoryInternal(Lnet/minecraft/world/entity/ai/memory/MemoryModuleType;Ljava/lang/Object;)V",
             "setMemoryInternal(Lnet/minecraft/world/entity/ai/memory/MemoryModuleType;Ljava/lang/Object;J)V"}, at = @At("RETURN"))
     private void fabrolia$tellJobSite(CallbackInfo ci, @Local(argsOnly = true) MemoryModuleType<?> type) {
-        if (type == MemoryModuleType.JOB_SITE) JobSiteRivals.siteGiven();
+        if (type == MemoryModuleType.JOB_SITE) JobSiteNeighbors.siteGiven();
     }
 
     @Shadow
