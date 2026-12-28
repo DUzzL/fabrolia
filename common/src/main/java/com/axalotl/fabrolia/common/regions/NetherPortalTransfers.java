@@ -685,10 +685,8 @@ public final class NetherPortalTransfers {
         boolean bodyEntered;
         // Physical Main only: this cohort no longer holds the next tick.
         boolean holdReleased;
-        // Attempt-owned: the first refused wait for a destination island's tick (0 = never), its bound, and
-        // whether it reached that.
-        long dueWaitSince;
-        long dueWaitEnd;
+        // Attempt-owned: the first refused wait for a destination island's tick and whether it reached its bound.
+        MainClock.RebuildWait dueWait;
         boolean dueWaitBounded;
         private boolean attempting;
         private boolean capturing;
@@ -751,16 +749,17 @@ public final class NetherPortalTransfers {
         }
 
         /**
-         * Attempt-owned: {@link #destinationRunsThrough()} until {@link MainClock#waitEnd}, so Main holds its
+         * Attempt-owned: {@link #destinationRunsThrough()} until {@link MainClock#rebuildWait}, so Main holds its
          * next tick for at most one period. An island held for the rebuild runs the tick in that time; one that
          * cannot run it without Main's next tick (an entity-status escalation, a scheduled-tick hold for unloaded
          * entities) would hold Main until the hold's release. After the bound the body lands one tick early.
          */
         long dueThrough(long now) {
             long through = destinationRunsThrough();
-            if (through == Long.MIN_VALUE || dueWaitSince == 0L) return through;
+            MainClock.RebuildWait wait = dueWait;
+            if (through == Long.MIN_VALUE || wait == null) return through;
             if (dueWaitBounded) return Long.MIN_VALUE;
-            if (now - dueWaitEnd < 0L) return through;
+            if (!wait.expired(now)) return through;
             dueWaitBounded = true;
             DUE_WAIT_BOUNDS.increment();
             return Long.MIN_VALUE;
@@ -768,15 +767,15 @@ public final class NetherPortalTransfers {
 
         /** Attempt-owned: the first refused attempt. */
         void noteDueWait() {
-            if (dueWaitSince != 0L) return;
-            dueWaitSince = System.nanoTime();
-            dueWaitEnd = MainClock.waitEnd(dueWaitSince, TemporalControl.globalIslandTargetNanos);
+            if (dueWait != null) return;
+            dueWait = MainClock.rebuildWait(System.nanoTime(), TemporalControl.globalIslandTargetNanos);
             DUE_WAITS.increment();
         }
 
         /** After the body, under its claims. */
         void noteExecuted(Claims claims) {
-            long waited = dueWaitSince == 0L ? 0L : System.nanoTime() - dueWaitSince;
+            MainClock.RebuildWait wait = dueWait;
+            long waited = wait == null ? 0L : System.nanoTime() - wait.elapsedStart();
             if (waited > 0L) DUE_WAIT_MAX_NANOS.accumulateAndGet(waited, Math::max);
             if (!ClockTrace.ENABLED) return;
             ServerLevel destination = preparation.destination();

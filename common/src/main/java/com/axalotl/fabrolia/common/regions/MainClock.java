@@ -132,10 +132,19 @@ public final class MainClock {
         return p == null ? fallback : p.period;
     }
 
-    /** End of a wait begun at {@code now}: one period after Main's next tick is due, when Main rebuilds the islands. */
-    static long waitEnd(long now, long fallback) {
+    /** Wait through Main's next scheduled rebuild, but not indefinitely if its clock stalls. */
+    static RebuildWait rebuildWait(long elapsedStart, long fallback) {
         Published p = published;
-        return p == null ? now + fallback : now + Math.clamp(p.dueNext - now, 0L, p.period) + p.period;
+        if (p == null) return new RebuildWait(elapsedStart, elapsedStart + fallback, 0L, false);
+        long scheduleStart = Util.getNanos();
+        long scheduleEnd = scheduleStart + Math.clamp(p.dueNext - scheduleStart, 0L, p.period) + p.period;
+        return new RebuildWait(elapsedStart, elapsedStart + 2 * p.period, scheduleEnd, true);
+    }
+
+    record RebuildWait(long elapsedStart, long elapsedEnd, long scheduleEnd, boolean scheduled) {
+        boolean expired(long elapsedNow) {
+            return elapsedNow - elapsedEnd >= 0 || scheduled && Util.getNanos() - scheduleEnd >= 0;
+        }
     }
 
     /** Whether {@code island} keeps Main's pace (cheap checks first; pacer check takes scheduler lifecycle lock). */
