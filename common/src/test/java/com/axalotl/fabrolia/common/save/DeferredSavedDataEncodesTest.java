@@ -124,7 +124,7 @@ class DeferredSavedDataEncodesTest {
         DeferredSavedDataEncodes encodes = new DeferredSavedDataEncodes(failure -> {
             throw new AssertionError(failure);
         });
-        CompoundTag placeholder = encodes.encodeOrDefer(saveData, data -> {
+        CompoundTag placeholder = encodes.encodeOrDefer(saveData, ops, data -> {
             encoded.add(data);
             return vanillaEncode(data);
         });
@@ -153,7 +153,7 @@ class DeferredSavedDataEncodesTest {
         var live = new ScoreboardSaveData(board.store());
         var expected = vanillaEncode(live);
         var encodes = new DeferredSavedDataEncodes(failure -> { throw new AssertionError(failure); });
-        var tag = encodes.encodeOrDefer(live, DeferredSavedDataEncodesTest::vanillaEncode);
+        var tag = encodes.encodeOrDefer(live, ops, DeferredSavedDataEncodesTest::vanillaEncode);
 
         argument.append(" changed");
         sibling.append(" changed");
@@ -172,12 +172,12 @@ class DeferredSavedDataEncodesTest {
             throw new AssertionError(failure);
         });
         byte[] first = fileBytes(vanillaEncode(saveData));
-        CompoundTag firstTag = encodes.encodeOrDefer(saveData, DeferredSavedDataEncodesTest::vanillaEncode);
+        CompoundTag firstTag = encodes.encodeOrDefer(saveData, ops, DeferredSavedDataEncodesTest::vanillaEncode);
 
         mutate(board);
         saveData.setData(board.store());
         byte[] second = fileBytes(vanillaEncode(saveData));
-        CompoundTag secondTag = encodes.encodeOrDefer(saveData, DeferredSavedDataEncodesTest::vanillaEncode);
+        CompoundTag secondTag = encodes.encodeOrDefer(saveData, ops, DeferredSavedDataEncodesTest::vanillaEncode);
         assertEquals(firstTag, secondTag);
 
         assertArrayEquals(second, fileBytes(encodes.resolve(secondTag)));
@@ -193,7 +193,7 @@ class DeferredSavedDataEncodesTest {
             throw new AssertionError(failure);
         });
         List<SavedData> encoded = new ArrayList<>();
-        CompoundTag tag = encodes.encodeOrDefer(live, data -> {
+        CompoundTag tag = encodes.encodeOrDefer(live, ops, data -> {
             encoded.add(data);
             return expected;
         });
@@ -208,7 +208,7 @@ class DeferredSavedDataEncodesTest {
         DeferredSavedDataEncodes encodes = new DeferredSavedDataEncodes(published::add);
         IllegalStateException boom = new IllegalStateException("encode failed");
         ScoreboardSaveData live = new ScoreboardSaveData(ScoreboardSaveData.Packed.EMPTY);
-        CompoundTag placeholder = encodes.encodeOrDefer(live, data -> {
+        CompoundTag placeholder = encodes.encodeOrDefer(live, ops, data -> {
             throw boom;
         });
         live.setDirty(false); // collectDirtyTagsToSave retires the bit after the (placeholder) encode

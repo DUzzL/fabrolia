@@ -6,6 +6,8 @@ import java.util.Map;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.Tag;
+import net.minecraft.resources.RegistryOps;
 import net.minecraft.world.level.saveddata.SavedData;
 import net.minecraft.world.scores.ScoreboardSaveData;
 import org.jspecify.annotations.Nullable;
@@ -14,7 +16,7 @@ import org.slf4j.LoggerFactory;
 
 /**
  * Per-{@code SavedDataStorage} table of encodes deferred from the collecting thread to the write task.
- * Only {@link ScoreboardSaveData} qualifies because it wraps an immutable {@code Packed} snapshot.
+ * Scoreboard packing copies the table but can still reference mutable text; detach that text before the handoff.
  * Empty placeholder tags act as weak identity keys (since {@link CompoundTag#equals} compares content
  * and dropped write tasks must free their snapshots).
  */
@@ -33,13 +35,13 @@ public final class DeferredSavedDataEncodes {
     }
 
     /** Encodes on {@code resolve}: {@code encoder} receives a snapshot-only copy of {@code data}. */
-    public CompoundTag encodeOrDefer(SavedData data, Function<SavedData, CompoundTag> encoder) {
+    public CompoundTag encodeOrDefer(SavedData data, RegistryOps<Tag> ops, Function<SavedData, CompoundTag> encoder) {
         if (data.getClass() != ScoreboardSaveData.class) {
             return encoder.apply(data);
         }
         ScoreboardSaveData live = (ScoreboardSaveData) data;
         CompoundTag placeholder = new CompoundTag();
-        pending.put(placeholder, new Encode(live, live.getData(), encoder));
+        pending.put(placeholder, new Encode(live, ScoreboardSnapshot.detach(live.getData(), ops), encoder));
         return placeholder;
     }
 
