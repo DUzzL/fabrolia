@@ -39,8 +39,11 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.locks.LockSupport;
 import java.util.function.BooleanSupplier;
 import java.util.function.LongPredicate;
@@ -112,6 +115,49 @@ final class IslandUnitContinuationTest {
             f.awaitDone(receipt);
             end.get(5, SECONDS);
             assertNull(AfterIslandTick.at(f.level, chunk));
+        }
+    }
+
+    @Test
+    void aReleasedTickCannotWakeTheNextTicksTeardown() throws Exception {
+        try (Fixture f = new Fixture(2, false)) {
+            var first = f.submit(f.island);
+            f.awaitSuspended(first);
+            var released = new CountDownLatch(1);
+            var finish = new CountDownLatch(1);
+            // Pause the predecessor at its first notification, after it has let go of the claim.
+            var waiting = new ConcurrentLinkedQueue<CompletableFuture<Void>>();
+            field(AfterIslandTick.class, "waiting").set(f.island.afterTick, waiting);
+            waiting.add(new CompletableFuture<>() {
+                @Override public CompletableFuture<Void> completeAsync(java.util.function.Supplier<? extends Void> done) {
+                    released.countDown();
+                    RegionPreparationRoutedCommandTest.await(finish, "predecessor could not finish");
+                    return super.completeAsync(done);
+                }
+            });
+            var secondEntered = new CountDownLatch(1);
+            var letSecondEnd = new CountDownLatch(1);
+            try {
+                f.releaseMember.countDown();
+                assertTrue(released.await(5, SECONDS));
+                f.level.chunks.head = () -> {
+                    secondEntered.countDown();
+                    RegionPreparationRoutedCommandTest.await(letSecondEnd, "successor could not end");
+                };
+                var second = f.submit(f.island);
+                assertTrue(secondEntered.await(5, SECONDS));
+                var teardown = f.island.afterTick.whenOver(f.island.unitClaim);
+                finish.countDown();
+                f.awaitDone(first);
+                assertThrows(TimeoutException.class, () -> teardown.get(200, TimeUnit.MILLISECONDS),
+                        "the successor still owns the chunk");
+                letSecondEnd.countDown();
+                f.awaitDone(second);
+                teardown.get(5, SECONDS);
+            } finally {
+                finish.countDown();
+                letSecondEnd.countDown();
+            }
         }
     }
 
