@@ -176,24 +176,20 @@ public final class AsyncSaveWriter {
             entry.job.run();
         } catch (Throwable thrown) {
             failure = thrown;
-        }
-        lock.lock();
-        file.writer = null;
-        Ticket ticket = entry.ticket;
-        ticket.done = true;
-        ticket.failure = failure;
-        pending--;
-        progress.signalAll();
-        if (failure != null) {
-            // Waiters already see the failure; publish without holding our lock.
-            lock.unlock();
+            // Shutdown cannot retire this generation while the writer still owes a fatal publication.
             try {
                 fatalSink.accept(failure);
             } catch (Throwable sinkFailure) {
                 if (sinkFailure != failure) failure.addSuppressed(sinkFailure);
-            } finally {
-                lock.lock();
             }
+        } finally {
+            lock.lock();
+            file.writer = null;
+            Ticket ticket = entry.ticket;
+            ticket.failure = failure;
+            ticket.done = true;
+            pending--;
+            progress.signalAll();
         }
     }
 
