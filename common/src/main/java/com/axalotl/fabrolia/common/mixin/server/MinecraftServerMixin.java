@@ -334,10 +334,14 @@ public class MinecraftServerMixin {
             return IslandMainCall.call("a save",
                     () -> fabrolia$saveFromIslandTick(silent, flush, force, original), IslandMainCall::inIslandTick);
         }
+        boolean borrowed = IslandCommands.fenceWindowHeld();
+        if (!borrowed && IslandCommands.requiresMainFence()) AsyncSaveWriter.INSTANCE.awaitQueuedWrites();
         boolean outer = fabrolia$ownsSaveFence;
         fabrolia$ownsSaveFence = IslandCommands.quiesceAllExcept(null);
         try {
-            return original.call(silent, flush, force);
+            return borrowed || fabrolia$ownsSaveFence
+                    ? AsyncSaveWriter.duringSnapshotCut(() -> original.call(silent, flush, force))
+                    : original.call(silent, flush, force);
         } finally {
             // Player serialization can fail before the chunk pass takes over.
             boolean release = fabrolia$ownsSaveFence;

@@ -17,11 +17,14 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
 /**
  * Background writer for detached save snapshots. Jobs for one file run in submission order
- * without overlap, bounded to one queued job per file; different files run in parallel.
+ * without overlap. Ordinary submissions are bounded to one queued job per file;
+ * a world snapshot admits its writes together after draining earlier queued writes.
+ * Different files run in parallel.
  * Waiters drain their own file inline when idle instead of queueing behind unrelated files.
  * Escaping exceptions are published as fatal and rethrown to waiters of that ticket.
  */
@@ -69,6 +72,8 @@ public final class AsyncSaveWriter {
             return pending.isEmpty() && writer == null && !scheduled;
         }
     }
+
+    private static final ScopedValue<Boolean> SNAPSHOT_CUT = ScopedValue.newInstance();
 
     private static final long STUCK_LOG_NANOS = TimeUnit.SECONDS.toNanos(10);
     private static final Logger LOGGER = LoggerFactory.getLogger("Fabrolia-Save");
@@ -125,7 +130,7 @@ public final class AsyncSaveWriter {
         lock.lock();
         try {
             FileQueue file = files.computeIfAbsent(key, FileQueue::new);
-            while (!file.pending.isEmpty()) {
+            while (!file.pending.isEmpty() && !SNAPSHOT_CUT.isBound()) {
                 // Backpressure: the previous write of this file has not started yet.
                 awaitLocked(file.pending.peekLast().ticket);
                 file = files.computeIfAbsent(key, FileQueue::new);
@@ -229,14 +234,31 @@ public final class AsyncSaveWriter {
         if (last != null) throwIfFailed(last.failure);
     }
 
+    /** Admits snapshot writes without joining an older job while the islands are stopped. */
+    public static boolean duringSnapshotCut(BooleanSupplier body) {
+        return ScopedValue.where(SNAPSHOT_CUT, Boolean.TRUE).call(body::getAsBoolean);
+    }
+
+    /** Drain the queued jobs that would impose backpressure on the next snapshot, before taking its claims. */
+    public void awaitQueuedWrites() {
+        awaitWrites(false);
+    }
+
     /** Waits for every job submitted before this call, on every file. */
     public void awaitAll() {
-        List<Ticket> tickets = new ArrayList<>();
+        awaitWrites(true);
+    }
+
+    private void awaitWrites(boolean includeRunning) {
+        List<Ticket> tickets = null;
         lock.lock();
         try {
             for (FileQueue file : files.values()) {
-                if (file.last != null && !file.last.done) tickets.add(file.last);
+                if (file.last == null || file.last.done || (!includeRunning && file.pending.isEmpty())) continue;
+                if (tickets == null) tickets = new ArrayList<>();
+                tickets.add(file.last);
             }
+            if (tickets == null) return;
             for (Ticket ticket : tickets) {
                 awaitLocked(ticket);
             }
