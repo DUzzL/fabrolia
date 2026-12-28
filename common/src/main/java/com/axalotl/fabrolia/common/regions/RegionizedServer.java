@@ -1795,7 +1795,7 @@ public final class RegionizedServer {
                     AsyncIslandPlayerTicks.state(player).session.carryTerminal(from, to);
                 }
             } else {
-                EpochDomain.carryTickMark((RegionKeyed) e, from, to, 0L, horizonLag);
+                EpochDomain.carryTickMark((RegionKeyed) e, from, to, horizonLag);
             }
         }
     }
@@ -2026,7 +2026,7 @@ public final class RegionizedServer {
             long fromToken = source.tickToken(), toToken = target.tickToken();
             if (fenced && !(e instanceof ServerPlayer)) {
                 long lag = target.tickMarkLagFrom(source);
-                EpochDomain.carryTickMark(keyed, fromToken, toToken, lag, lag);
+                EpochDomain.carryTickMark(keyed, fromToken, toToken, lag);
             } else {
                 keyed.fabrolia$carryRegionTickMark(fromToken, toToken);
             }

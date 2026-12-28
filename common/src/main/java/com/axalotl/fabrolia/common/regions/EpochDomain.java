@@ -242,20 +242,24 @@ final class EpochDomain {
         return phase > unitGameTime ? owner.logicalTick : Math.max(phase, owner.logicalTick);
     }
 
-    /** An ordinary mark belongs to the current phase; a through-mark keeps its actual horizon. */
-    static void carryTickMark(RegionKeyed entity, long from, long to, long ordinaryLag, long horizonLag) {
-        if (from == to && ordinaryLag == 0L && horizonLag == 0L) return;
-        if (entity.fabrolia$carryRegionTickMark(from, markThrough(to, ordinaryLag))) return;
-        // Only these marks are still in force at the old phase. Leave stale and never-set marks alone.
-        for (long remaining = 0; remaining < MainClock.OVERLOAD_LAG; remaining++) {
-            if (entity.fabrolia$carryRegionTickMark((from + remaining) | RegionKeyed.UP_TO,
-                    markThrough(to, horizonLag + remaining))) return;
+    /** A move does not consume an entity phase, even when it crosses a clock that already ran one. */
+    static void carryTickMark(RegionKeyed entity, long from, long to, long lag) {
+        if (from == to && lag == 0L) return;
+        if (entity.fabrolia$carryRegionTickMark(from, markThrough(to, lag))) return;
+        // A through-mark may be behind the destination epoch until the next actual entity pass.
+        for (long offset = 1 - MainClock.OVERLOAD_LAG; offset < MainClock.OVERLOAD_LAG; offset++) {
+            if (entity.fabrolia$carryRegionTickMark(throughToken(from, offset), markThrough(to, lag + offset))) return;
         }
     }
 
     private static long markThrough(long token, long remaining) {
         // An overloaded owner must not stall the arrival until it catches up.
-        return remaining > 0 && remaining < MainClock.OVERLOAD_LAG
-                ? (token + remaining) | RegionKeyed.UP_TO : token;
+        return remaining == 0 || remaining >= MainClock.OVERLOAD_LAG ? token : throughToken(token, remaining);
+    }
+
+    private static long throughToken(long token, long offset) {
+        // A newborn can have epoch zero. A negative offset must not borrow from its prefix.
+        long epochMask = RegionKeyed.UP_TO - 1L;
+        return (token & ~epochMask) | RegionKeyed.UP_TO | ((token + offset) & epochMask);
     }
 }

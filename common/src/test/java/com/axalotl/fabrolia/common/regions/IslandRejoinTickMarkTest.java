@@ -166,6 +166,76 @@ class IslandRejoinTickMarkTest {
         assertTrue(tick(moved, target));
     }
 
+    @Test
+    void shortHistoriesFollowTheLastPhaseActuallyConsumed() throws Exception {
+        RegionizedServer server = new RegionizedServer(TickDomainsProductionPathTest.TestLevel.alloc(),
+                new RegionGrid(2));
+        Region[] cells = new Region[3];
+        for (int i = 0; i < cells.length; i++) cells[i] = server.regionizer().regionForChunk(ChunkPos.pack(4 * i, 0));
+        // Two move destinations, two merge survivors, or a fresh split. Each can be followed by a phase.
+        String firstFailure = null;
+        int failures = 0;
+        for (boolean newborn : new boolean[]{false, true}) {
+            for (int length = 1, limit = 10; length <= 3; length++, limit *= 10) {
+                for (int history = 0; history < limit; history++) {
+                    cells[0].domain = at(1, 100);
+                    cells[1].domain = newborn ? new IslandRegistry.PIsland(2, 101).domain : at(2, 101);
+                    cells[2].domain = at(3, 99);
+                    Tnt entity = tnt(server, 1, 0);
+                    long consumed = 100;
+                    assertTrue(entity.fabrolia$tryMarkRegionTick(cells[0].domain.tickToken()));
+                    int here = 0, actions = history;
+                    StringBuilder trace = new StringBuilder("A100");
+                    for (int step = 0; step < length; step++, actions /= 10) {
+                        int action = actions % 5;
+                        int there = (here + 1 + action % 2) % 3;
+                        EpochDomain before = cells[here].domain;
+                        if (action < 2) {
+                            move(server, entity, 4 * there);
+                            here = there;
+                            trace.append(" move");
+                        } else if (action < 4) {
+                            EpochDomain survivor = cells[there].domain;
+                            RegionizedServer.carryTickMarks(cells[here], survivor);
+                            for (Region cell : cells) if (cell.domain == before) cell.domain = survivor;
+                            trace.append(" merge");
+                        } else {
+                            EpochDomain split = new IslandRegistry.PIsland(4 + step, before.owner.logicalTick).domain;
+                            split.adoptTickIdentityFrom(before);
+                            RegionizedServer.carryTickMarks(cells[here], split);
+                            cells[here].domain = split;
+                            trace.append(" split");
+                        }
+                        EpochDomain current = cells[here].domain;
+                        trace.append(' ').append(current.owner.logicalTick);
+                        if (actions % 10 >= 5) {
+                            current.unitGameTime = current.owner.logicalTick + 1;
+                            boolean admitted = tick(entity, current);
+                            current.owner.logicalTick++;
+                            trace.append(" phase ").append(current.owner.logicalTick);
+                            boolean owed = current.owner.logicalTick > consumed;
+                            if (admitted != owed) {
+                                if (firstFailure == null) firstFailure = trace + " after consuming " + consumed;
+                                failures++;
+                            }
+                            if (owed) consumed = current.owner.logicalTick;
+                        }
+                    }
+                    // Always probe the next phase, including histories ending in a move with no body yet.
+                    EpochDomain end = cells[here].domain;
+                    end.unitGameTime = end.owner.logicalTick + 1;
+                    if (tick(entity, end) != (end.unitGameTime > consumed)) {
+                        if (firstFailure == null) firstFailure = trace + " next phase " + end.unitGameTime
+                                + " after consuming " + consumed;
+                        failures++;
+                    }
+                    server.indexRemove(entity);
+                }
+            }
+        }
+        assertEquals(0, failures, "first incorrect phase: " + firstFailure);
+    }
+
     private static EpochDomain at(long id, long logicalTick) {
         EpochDomain domain = new IslandRegistry.PIsland(id, logicalTick).domain;
         domain.unitGameTime = logicalTick;
