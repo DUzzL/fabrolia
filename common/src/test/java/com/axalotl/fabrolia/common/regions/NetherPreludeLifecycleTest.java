@@ -63,6 +63,24 @@ class NetherPreludeLifecycleTest {
     }
 
     @Test
+    void frozenArrivalsCannotOvertakeANetherPrelude() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            var island = fixture.island(fixture.destination);
+            var notice = fixture.notice(island);
+            var joins = new AtomicInteger();
+            island.pendingArrivals.add(new CrossDimArrivals.StagedOp(fixture.destination, 0L,
+                    joins::incrementAndGet, "entity", 0L, -1L));
+            RegionizedServer.publishFrozenArrivals(island);
+            assertFalse(island.unitClaim.get());
+            assertFalse(IslandCommands.mainHoldsAnyClaim());
+            assertEquals(0, joins.get());
+            fixture.clearNotice(notice);
+            RegionizedServer.publishFrozenArrivals(island);
+            assertEquals(1, joins.get());
+        }
+    }
+
+    @Test
     void sourceUnloadRemovesTerminalHeadPriorityFromItsSurvivingDestination() throws Exception {
         try (Fixture fixture = new Fixture()) {
             IslandRegistry.PIsland destination = fixture.island(fixture.destination);

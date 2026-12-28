@@ -70,38 +70,6 @@ final class ResidualFailStopWiringTest {
     }
 
     @Test
-    void frozenArrivalClaimSelectsWBeforeExhaustiveRelease() throws Exception {
-        String server = TestSources.fabroliaSourceOrThrow("common/regions/RegionizedServer.java");
-        String drive = section(server,
-                "public CompletableFuture<Void> dispatchPreEntityWork()",
-                "/**\n     * A2 core: dispatch one entity phase");
-        int frozen = drive.indexOf("tickRateManager().runsNormally()");
-        int claim = drive.indexOf("p.tryClaimAutonomousWork()", frozen);
-        int owned = drive.indexOf("arrivalClaimed = true", claim);
-        int ledger = drive.indexOf("p.noteClaim(\"frozen-arrival\")", owned);
-        int body = drive.indexOf("CrossDimArrivals.publishIsland(p)", ledger);
-        int bodyCatch = drive.indexOf("catch (Throwable primary)", body);
-        int winner = drive.indexOf("publishFatalAndSelectWinner(primary)", bodyCatch);
-        int clearLedger = drive.indexOf("p.clearClaim()", winner);
-        int ledgerCatch = drive.indexOf(
-                "catch (Throwable cleanupFailure)", clearLedger);
-        int clearFlag = drive.indexOf("p.unitClaim.set(false)", ledgerCatch);
-        int flagCatch = drive.indexOf(
-                "catch (Throwable cleanupFailure)", clearFlag);
-        int exact = drive.indexOf("rethrow(arrivalFailure)", flagCatch);
-        assertTrue(frozen >= 0 && claim > frozen && owned > claim && ledger > owned
-                        && body > ledger && bodyCatch > body && winner > bodyCatch
-                        && clearLedger > winner && ledgerCatch > clearLedger
-                        && clearFlag > ledgerCatch && flagCatch > clearFlag
-                        && exact > flagCatch,
-                "frozen arrival publication must select its exact body W before "
-                        + "independent ledger/permit cleanup");
-        assertFalse(drive.substring(frozen, exact).contains("finally"));
-    }
-
-    
-
-    @Test
     void dimensionTransitionSelectsWBeforeOwnershipCleanupAndAPassengerPassesItOn() throws Exception {
         String level = TestSources.fabroliaSourceOrThrow("common/mixin/world/ServerLevelMixin.java");
         String passenger = section(level, "private void fabrolia$guardTickPassenger",
