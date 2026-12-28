@@ -23,8 +23,10 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.Isolated;
 
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.LockSupport;
 
 import static com.axalotl.fabrolia.common.testsupport.TestSources.section;
 import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.allocate;
@@ -131,6 +133,38 @@ final class ForeignMainWorkTest {
                 ForeignMainWork.changes(cart);
                 assertTrue(third.ended(), "known code waits");
             });
+        });
+    }
+
+    @Test
+    void aChestAtTheSamePositionInAnotherLevelIsNotTheFirstUnownedChest() throws Exception {
+        onMain(overworld -> {
+            try (Fixture end = new Fixture()) {
+                Unit busy = overworld.unit(NEAR, 5_000);
+                var owner = end.island(NEAR);
+                assertTrue(owner.tryClaimAutonomousWork());
+                var finished = new CompletableFuture<Void>();
+                var release = CompletableFuture.runAsync(() -> {
+                    long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+                    while (!owner.claimInterestAnnounced() && !finished.isDone() && System.nanoTime() < until) {
+                        LockSupport.parkNanos(20_000);
+                    }
+                    owner.unitClaim.set(false);
+                });
+                try {
+                    overworld.window("linked chests", () -> {
+                        ForeignMainWork.changesBlockEntity(overworld.level, NEAR);
+                        assertFalse(overworld.held(NEAR));
+                        ForeignMainWork.readsBlockEntity(end.level, NEAR);
+                        assertTrue(end.held(NEAR), "read must wait for the other chest");
+                    });
+                    assertFalse(end.held(NEAR));
+                } finally {
+                    finished.complete(null);
+                    busy.end();
+                    release.get(5, TimeUnit.SECONDS);
+                }
+            }
         });
     }
 
