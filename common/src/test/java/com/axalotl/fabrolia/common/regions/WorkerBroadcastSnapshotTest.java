@@ -45,6 +45,12 @@ final class WorkerBroadcastSnapshotTest {
     }
 
     @Test
+    void literalScoreHoldersMatchOnlinePlayersIgnoringCase() throws Exception {
+        FunctionPlayerSnapshot.publish(List.of(player("Miner")));
+        assertTrue(FunctionPlayerSnapshot.isOnlinePlayerName("mINER"));
+    }
+
+    @Test
     void workerCallReadsOnePinnedCopyAcrossARepublish() throws Throwable {
         List<ServerPlayer> first = List.of(player("a"), player("b"));
         List<ServerPlayer> second = List.of(player("c"));
