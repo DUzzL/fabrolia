@@ -298,8 +298,8 @@ public final class IslandRegistry {
             return claimInterestAnnounced() || statusClaimWanted || mainSyncWanted || mainTrackingWanted;
         }
 
-        /** Per-island mod state maps ({@link IslandModState}), keyed by field name. */
-        final Map<String, Map<Object, Object>> modState = new ConcurrentHashMap<>(4);
+        /** A machine can borrow objects for another dimension. */
+        final Map<ServerLevel, IslandModState> modState = new ConcurrentHashMap<>(4);
         public volatile long chainedUnits;
 
         /** Monotonic creation generation (ids can be reused, gen never is). */

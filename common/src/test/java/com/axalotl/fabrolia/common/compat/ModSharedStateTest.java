@@ -1,5 +1,6 @@
 package com.axalotl.fabrolia.common.compat;
 
+import net.minecraft.server.level.ServerLevel;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 import org.objectweb.asm.ClassWriter;
@@ -373,11 +374,11 @@ class ModSharedStateTest {
     static class Machines {
         static final Map<String, StringBuilder> players = new HashMap<>();
 
-        static StringBuilder player(String owner) {
+        static StringBuilder player(ServerLevel level, String owner) {
             return players.computeIfAbsent(owner, StringBuilder::new);
         }
 
-        static void unload(String owner) {
+        static void unload(ServerLevel level, String owner) {
             players.keySet().removeIf(owner::equals);
         }
     }
@@ -404,10 +405,10 @@ class ModSharedStateTest {
 
         Class<?> changed = new ChildFirst(Map.of(Machines.class.getName(), bytes(node)))
                 .loadClass(Machines.class.getName());
-        Object player = invoke(changed, "player", null, "owner");
-        assertSame(player, invoke(changed, "player", null, "owner"));
-        invoke(changed, "unload", null, "owner");
-        assertNotSame(player, invoke(changed, "player", null, "owner"));
+        Object player = invoke(changed, "player", null, null, "owner");
+        assertSame(player, invoke(changed, "player", null, null, "owner"));
+        invoke(changed, "unload", null, null, "owner");
+        assertNotSame(player, invoke(changed, "player", null, null, "owner"));
     }
 
     static class App {
