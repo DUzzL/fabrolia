@@ -838,6 +838,10 @@ public final class RegionScheduler {
             if (!workerPoolsTerminated() || lifecycleState == LifecycleState.STARTING
                     || lifecycleState == LifecycleState.STOPPING) return false;
             finalSave = true;
+            // A command admitted after the last tick has no boundary left on this server.
+            synchronized (DEFERRED_LIFECYCLE_LOCK) {
+                DEFERRED_LIFECYCLE_TRANSITIONS.clear();
+            }
             if (!failed) return true;
             levels = failedLevels.isEmpty() ? new ArrayList<>(PER_LEVEL.values()) : failedLevels;
             failedLevels = List.of();
