@@ -17,6 +17,7 @@ import net.minecraft.world.level.block.entity.TickingBlockEntity;
 import java.time.Instant;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashSet;
 import java.util.List;
@@ -51,7 +52,21 @@ public final class IslandRegistry {
     public static final class PIsland {
         public final long id;
         /** Main replaces the core membership; unclaimed readers may finish using the previous set. */
-        public volatile LongOpenHashSet cells = new LongOpenHashSet(0);
+        public volatile LongOpenHashSet cells = new LongOpenHashSet(8);
+        private long[] publishedBfsOrder;
+
+        private void publishCells(LongArrayList bfs) {
+            long[] previous = publishedBfsOrder;
+            if (previous != null && Arrays.equals(previous, 0, previous.length, bfs.elements(), 0, bfs.size())) {
+                return;
+            }
+            // Chunk passes consume hash encounter order, including the survivor's prior capacity.
+            LongOpenHashSet next = cells.clone();
+            next.clear();
+            for (int i = 0; i < bfs.size(); i++) next.add(bfs.getLong(i));
+            publishedBfsOrder = bfs.toLongArray();
+            cells = next;
+        }
         /** Logical tick (shadow in sync mode, real in async mode; single writer, volatile for readers). */
         public volatile long logicalTick;
         public volatile long lagNanos;
@@ -785,14 +800,8 @@ public final class IslandRegistry {
                 islands.put(id, p);
             }
             LongArrayList bfs = bfsIslands.get(i);
-            LongOpenHashSet before = p.cells;
-            boolean changed = before.size() != bfs.size();
-            for (int m = 0; m < bfs.size(); m++) {
-                long cell = bfs.getLong(m);
-                changed = changed || !before.contains(cell);
-                cellToIsland.put(cell, id);
-            }
-            if (changed) p.cells = new LongOpenHashSet(bfs);
+            p.publishCells(bfs);
+            for (int m = 0; m < bfs.size(); m++) cellToIsland.put(bfs.getLong(m), id);
         }
         var it = islands.long2ObjectEntrySet().fastIterator();
         while (it.hasNext()) {

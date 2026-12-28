@@ -11,6 +11,7 @@ import java.util.concurrent.FutureTask;
 
 import static com.axalotl.fabrolia.common.regions.CrossDimProjection.cellKey;
 import static java.util.concurrent.TimeUnit.SECONDS;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -18,6 +19,38 @@ class IslandCellPublicationTest {
     @BeforeAll
     static void bootstrapMinecraft() {
         TickDomainsProductionPathTest.bootstrapMinecraft();
+    }
+
+    @Test
+    void aShrinkingIslandKeepsItsRandomTickEncounterOrder() {
+        var registry = new IslandRegistry();
+        var memo = new NaturalSpawnChunks.Memo();
+        var small = List.of(LongArrayList.of(2, 4));
+        registry.applyRebuildCells(small, 100L);
+        var island = registry.byCell(2);
+        assertEquals(LongArrayList.of(4, 2),
+                memo.resolveCells(island.cells.iterator(), 2, cell -> true).ordered(), "a new island's order");
+
+        var large = new LongArrayList();
+        for (long cell = 2; cell <= 30; cell++) large.add(cell);
+        registry.applyRebuildCells(List.of(large), 101L);
+        registry.applyRebuildCells(small, 102L);
+        assertEquals(LongArrayList.of(2, 4),
+                memo.resolveCells(island.cells.iterator(), 2, cell -> true).ordered(), "order after growth and shrinkage");
+    }
+
+    @Test
+    void aChangedBfsOrderCanReorderCollidingCellsWithoutChangingMembership() {
+        var registry = new IslandRegistry();
+        var memo = new NaturalSpawnChunks.Memo();
+        registry.applyRebuildCells(List.of(LongArrayList.of(4, 5, 7, 9)), 100L);
+        var island = registry.byCell(4);
+        assertEquals(LongArrayList.of(7, 5, 9, 4),
+                memo.resolveCells(island.cells.iterator(), 4, cell -> true).ordered());
+
+        registry.applyRebuildCells(List.of(LongArrayList.of(9, 7, 5, 4)), 101L);
+        assertEquals(LongArrayList.of(7, 5, 4, 9),
+                memo.resolveCells(island.cells.iterator(), 4, cell -> true).ordered(), "the new BFS order wins collisions");
     }
 
     @Test
