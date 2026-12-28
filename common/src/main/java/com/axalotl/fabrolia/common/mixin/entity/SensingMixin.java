@@ -9,8 +9,7 @@ import org.spongepowered.asm.mixin.Shadow;
 
 @Mixin(Sensing.class)
 public class SensingMixin {
-    @Shadow
-    private final IntSet seen = IntSets.synchronize(new IntOpenHashSet());
-    @Shadow
-    private final IntSet unseen = IntSets.synchronize(new IntOpenHashSet());
+    // On one line: Mixin finds an initialiser by its line, and dropped the first of these when split.
+    @Shadow private final IntSet seen = IntSets.synchronize(new IntOpenHashSet());
+    @Shadow private final IntSet unseen = IntSets.synchronize(new IntOpenHashSet());
 }
