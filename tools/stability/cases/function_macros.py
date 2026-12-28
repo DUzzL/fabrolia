@@ -10,7 +10,9 @@ PACK = {
 def run(s):
     if s.profile != 'vanilla':
         s.cmd('fabrolia functions plan')
-    for x in (-1016, 1032):
+    # More islands than workers: the first macro runs before at least one selector opens.
+    sites = [8 + 768 * i for i in range(6)]
+    for x in sites:
         s.force(x, 24, x, 24)
         s.cmd(f'summon marker {x} -63 24')
     s.wait_ticks(10)
@@ -18,6 +20,6 @@ def run(s):
     try:
         s.cmd('tag @e[type=marker] add ready')
         s.step()
-        s.observe('selected-before-call', s.count('type=marker,tag=done'), 2)
+        s.observe('selected-before-call', s.count('type=marker,tag=done'), len(sites))
     finally:
         s.cmd('tick unfreeze')
