@@ -141,6 +141,7 @@ public final class RemoteLinks {
         List<IslandRegistry.PIsland> partners = all.length == 0 ? List.of() : partners(island, all);
         if (partners.isEmpty()) {
             if (island.linkedPartners.length != 0) island.linkedPartners = NO_ISLANDS;
+            if (island.linkWaitSince != 0L) island.linkWaitSince = 0L;
             return true;
         }
         long now = System.nanoTime();
@@ -156,14 +157,36 @@ public final class RemoteLinks {
                     return false;
                 }
             }
-            island.linkWaitSince = 0L;
         }
         synchronized (TABLE) {
-            // An expiring partner can release its claim between our graph walk and the claim check.
-            if (links != all) return false;
+            // Unrelated storage networks may change on every attempt.
+            Link[] current = links;
+            if (current != all && componentChanged(island, partners, all, current)) {
+                if (waits && island.linkWaitSince != 0L) island.linkWaitSeen = now;
+                return false;
+            }
         }
         island.linkedPartners = partners.toArray(NO_ISLANDS);
+        island.linkWaitSince = 0L;
         return true;
+    }
+
+    private static boolean componentChanged(IslandRegistry.PIsland source, List<IslandRegistry.PIsland> checked,
+                                            Link[] before, Link[] after) {
+        // Removal preserves order and new links append. Even a replacement with identical ends can
+        // hide a gap during which a checked partner restarted without seeing our claim.
+        int kept = 0;
+        for (Link link : before) {
+            if (kept < after.length && after[kept] == link) kept++;
+        }
+        for (int i = kept; i < after.length; i++) {
+            var user = after[i].user.owner();
+            var target = after[i].target.owner();
+            if (user == source || target == source || checked.contains(user) || checked.contains(target)) return true;
+        }
+        if (kept == before.length) return false;
+        var remaining = partners(source, after);
+        return remaining.size() != checked.size() || !remaining.containsAll(checked);
     }
 
     // Fairness: without it, an island that is always behind would never let its partner start.

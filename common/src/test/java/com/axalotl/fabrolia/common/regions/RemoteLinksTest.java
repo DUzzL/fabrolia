@@ -181,6 +181,69 @@ class RemoteLinksTest {
     }
 
     @Test
+    void unrelatedLinksCanChangeOnEveryAdmissionWithoutHoldingUpAFreePair() {
+        RemoteLinks.link(inA, inB);
+        int admitted = 0;
+        var inD = new Place(d);
+        for (int i = 0; i < 12; i++) {
+            boolean expire = i % 2 == 1;
+            if (expire) {
+                for (int idle = 0; idle < RemoteLinks.KEEP_UNITS; idle++) {
+                    assertTrue(startUnit(c));
+                    endUnit(c);
+                }
+                assertTrue(startUnit(c));
+            }
+            assertTrue(a.tryClaimAutonomousWork());
+            if (RemoteLinks.admits(a, true, partner -> {
+                if (expire) endUnit(c);
+                else RemoteLinks.link(inC, inD);
+                return false;
+            })) admitted++;
+            a.unitClaim.set(false);
+        }
+        assertEquals(12, admitted, "C and D cannot starve A");
+    }
+
+    @Test
+    void validationKeepsTheWaitingIslandsPlaceWhenItsComponentChanges() {
+        RemoteLinks.link(inA, inB);
+        assertTrue(startUnit(b));
+        assertFalse(startUnit(a));
+        endUnit(b);
+        long since = a.linkWaitSince;
+        assertTrue(a.tryClaimAutonomousWork());
+        assertFalse(RemoteLinks.admits(a, true, partner -> {
+            RemoteLinks.link(inC, inB);
+            return false;
+        }), "C was not among the partners checked");
+        a.unitClaim.set(false);
+        assertEquals(since, a.linkWaitSince, "only a successful admission ends the wait");
+        assertTrue(startUnit(a));
+        assertTrue(RemoteLinks.excludes(a, c));
+        assertEquals(0L, a.linkWaitSince);
+        endUnit(a);
+    }
+
+    @Test
+    void aReplacementLinkToTheSameIslandCannotReuseAClaimCheck() {
+        RemoteLinks.link(inA, inB);
+        RemoteLinks.link(inC, inB);
+        enterExpiringUnit();
+        assertTrue(b.tryClaimAutonomousWork());
+        assertFalse(RemoteLinks.admits(b, false, partner -> {
+            if (partner == a) endUnit(a);
+            if (partner == c) {
+                assertTrue(startUnit(a));
+                RemoteLinks.link(inA, inB);
+            }
+            return false;
+        }), "A restarted while detached, after B had checked its claim");
+        b.unitClaim.set(false);
+        endUnit(a);
+    }
+
+    @Test
     void admissionCannotAuthorizeAccessFromAnExpiredPartnerSnapshot() {
         var release = new java.util.concurrent.atomic.AtomicBoolean();
         RemoteLinks.link(inA, () -> {
