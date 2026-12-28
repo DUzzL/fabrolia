@@ -38,24 +38,29 @@ public class GossipSave {
             constructor.setAccessible(true);
             stamped.fabrolia$setTimerBasis(constructor.newInstance(1L, 24_099L));
             if (wall >= 23_999L) throw new AssertionError("expected wall time to trail the gossip interval");
-            timers.fabrolia$setLastGossipDecayTime(100L);
-            var output = TagValueOutput.createWithContext(ProblemReporter.DISCARDING, level.registryAccess());
-            villager.saveWithoutId(output);
-            long saved = output.buildResult().getLong("LastGossipDecay").orElseThrow();
-            long afterSave = timers.fabrolia$lastGossipDecayTime();
             var decay = Villager.class.getDeclaredMethod("maybeDecayGossip");
             decay.setAccessible(true);
-            data.setGameTime(24_099L);
-            decay.invoke(villager);
-            boolean early = timers.fabrolia$lastGossipDecayTime() != afterSave;
-            data.setGameTime(24_100L);
-            decay.invoke(villager);
-            long afterDue = timers.fabrolia$lastGossipDecayTime();
-            System.out.println("GOSSIP-SAVE saved=" + saved + " expected=" + (wall - 23_999L)
-                    + " restored=" + afterSave + " after-due=" + afterDue);
-            if (early || saved != wall - 23_999L || afterSave != 100L || afterDue != 24_100L) {
-                throw new AssertionError("saving changed the villager's decay interval");
+            boolean sameInterval = true;
+            for (long saveTime : new long[] {wall, 23_999L}) {
+                data.setGameTime(saveTime);
+                timers.fabrolia$setLastGossipDecayTime(100L);
+                var output = TagValueOutput.createWithContext(ProblemReporter.DISCARDING, level.registryAccess());
+                villager.saveWithoutId(output);
+                long saved = output.buildResult().getLong("LastGossipDecay").orElseThrow();
+                long afterSave = timers.fabrolia$lastGossipDecayTime();
+                data.setGameTime(24_099L);
+                decay.invoke(villager);
+                boolean early = timers.fabrolia$lastGossipDecayTime() != afterSave;
+                data.setGameTime(24_100L);
+                decay.invoke(villager);
+                long afterDue = timers.fabrolia$lastGossipDecayTime();
+                System.out.println("GOSSIP-SAVE wall=" + saveTime + " saved=" + saved
+                        + " restored=" + afterSave + " after-due=" + afterDue);
+                // A zero origin shares vanilla's uninitialized encoding; the live clock must still be exact.
+                sameInterval &= (saveTime == 23_999L || saved == saveTime - 23_999L)
+                        && !early && afterSave == 100L && afterDue == 24_100L;
             }
+            if (!sameInterval) throw new AssertionError("saving changed the villager's decay interval");
         } finally {
             data.setGameTime(wall);
             IslandCommands.releaseAllExcept();
