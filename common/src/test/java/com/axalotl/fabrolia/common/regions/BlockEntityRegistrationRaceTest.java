@@ -157,7 +157,7 @@ class BlockEntityRegistrationRaceTest {
             removed.removed = true;
             java.util.Queue<TickingBlockEntity> dead = new java.util.ArrayDeque<>();
             var gates = IslandBlockEntityTicks.ChunkTickGate.forLevel(f.level);
-            IslandBlockEntityTicks.tickMerged(f.runtime, captured, dead, gates, null, null);
+            IslandBlockEntityTicks.tickMerged(f.runtime, captured, dead, gates, null);
             assertEquals(java.util.List.of(0, 3), order);
             assertEquals(java.util.List.of(removed), new ArrayList<>(dead));
 
@@ -168,43 +168,21 @@ class BlockEntityRegistrationRaceTest {
             sleeping.sleeping = false; // same registered wrapper, rebound to its live ticker
             order.clear();
             gates = IslandBlockEntityTicks.ChunkTickGate.forLevel(f.level);
-            IslandBlockEntityTicks.tickMerged(f.runtime, captured, dead, gates, null, null);
+            IslandBlockEntityTicks.tickMerged(f.runtime, captured, dead, gates, null);
             assertEquals(java.util.List.of(0, 1, 3), order);
             order.clear();
             // The pass snapshot gates by the ticker's CHUNK: (65,64,1) and
             // (66,64,1) share chunk (4,0); only that chunk leaves block-ticking.
             f.level.blockTicking = chunkKey -> chunkKey != net.minecraft.world.level.ChunkPos.pack(4, 0);
             IslandBlockEntityTicks.tickMerged(f.runtime, captured, dead,
-                    IslandBlockEntityTicks.ChunkTickGate.forLevel(f.level), null, null);
+                    IslandBlockEntityTicks.ChunkTickGate.forLevel(f.level), null);
             assertEquals(java.util.List.of(0), order,
                     "a non-block-ticking chunk skips exactly its own tickers");
             f.level.blockTicking = null;
             order.clear();
             IslandBlockEntityTicks.tickMerged(f.runtime,
-                    new ArrayList<>(f.runtime.beCells.values()), dead, gates, null, null);
+                    new ArrayList<>(f.runtime.beCells.values()), dead, gates, null);
             assertEquals(java.util.List.of(0, 1, 3), order);
-        }
-    }
-
-    @Test
-    void indexedFoldMarksCarriedTickerSeenWithoutEnteringItTwice() throws Exception {
-        try (Fixture f = new Fixture()) {
-            CounterTicker carried = new CounterTicker(new BlockPos(1, 64, 1), f.level.lock);
-            CounterTicker ordinary = new CounterTicker(new BlockPos(65, 64, 1), f.level.lock);
-            f.register(carried);
-            f.register(ordinary);
-            IslandBlockEntityTicks.preUnitMaintenance(f.level, f.runtime);
-            java.util.Set<TickingBlockEntity> skip =
-                    java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
-            java.util.Set<TickingBlockEntity> seen =
-                    java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
-            skip.add(carried);
-            IslandBlockEntityTicks.tickMerged(f.runtime,
-                    new ArrayList<>(f.runtime.beCells.values()), new java.util.ArrayDeque<>(),
-                    IslandBlockEntityTicks.ChunkTickGate.forLevel(f.level), skip, seen);
-            assertEquals(0, carried.ticks);
-            assertEquals(1, ordinary.ticks);
-            assertEquals(skip, seen);
         }
     }
 
@@ -233,7 +211,7 @@ class BlockEntityRegistrationRaceTest {
             IslandBlockEntityTicks.tickMerged(f.runtime,
                     java.util.List.of(f.runtime.beCells.get(Long.MIN_VALUE)),
                     new java.util.ArrayDeque<>(),
-                    IslandBlockEntityTicks.ChunkTickGate.forLevel(f.level), null, null);
+                    IslandBlockEntityTicks.ChunkTickGate.forLevel(f.level), null);
             assertEquals(1, sleeper.ticks, "the unresolved registration must survive for Main");
         }
     }
@@ -290,6 +268,62 @@ class BlockEntityRegistrationRaceTest {
             IslandBlockEntityTicks.tickIslandCells(f.level, f.runtime, rejoined);
             assertEquals(expected, ran, "the regular fold keeps the same order and runs each wrapper once");
         }
+    }
+
+    @Test
+    void eachPassVisitsEligibleRegistrationsInOrderAcrossARebuildGap() throws Exception {
+        List<String> failures = new ArrayList<>();
+        // Bit i selects worker vs Main registration. Main-only additions become eligible on the fold.
+        for (int workers = 0; workers < 4; workers++) {
+            for (int leaving = 1; leaving <= 3; leaving++) {
+                for (int fold = 0; fold < 3; fold++) {
+                    try (Fixture f = new Fixture(); var active = enableTopology(f)) {
+                        enterCell(f, 0);
+                        enterCell(f, 2);
+                        f.runtime.rebuildIslandsIfDirty();
+                        var owner = f.runtime.islandOwnerOfChunk(0L);
+                        IslandBlockEntityTicks.preUnitMaintenance(f.level, f.runtime);
+                        List<Integer> visits = new ArrayList<>();
+                        List<Integer> eligible = new ArrayList<>();
+                        for (int i = 0; i < 2; i++) {
+                            int id = i;
+                            int x = ((leaving >> i) & 1) * 128 + i + 1;
+                            CounterTicker ticker = new CounterTicker(new BlockPos(x, 64, 1), f.level.lock);
+                            ticker.body = () -> visits.add(id);
+                            if ((workers & (1 << i)) != 0) {
+                                FutureTask<Void> add = new FutureTask<>(() -> { f.register(ticker); return null; });
+                                var worker = new RegionWorkerThread(add, "registration");
+                                worker.currentDomain = owner.domain;
+                                worker.start();
+                                add.get(5, TimeUnit.SECONDS);
+                                eligible.add(i);
+                            } else {
+                                f.register(ticker);
+                            }
+                        }
+                        long lost = ChunkPos.pack(2 << 2, 0);
+                        f.runtime.onChunkFullTransition(lost, false, null);
+                        f.level.gameTime += 100;
+                        f.runtime.rebuildIslandsIfDirty();
+                        assertNull(f.runtime.islandOwnerOfChunk(lost));
+                        if (fold == 0) IslandBlockEntityTicks.preUnitMaintenance(f.level, f.runtime);
+                        enterCell(f, 2);
+                        f.runtime.rebuildIslandsIfDirty();
+                        assertSame(owner, f.runtime.islandOwnerOfChunk(lost));
+                        if (fold == 1) IslandBlockEntityTicks.preUnitMaintenance(f.level, f.runtime);
+                        for (int pass = 0; pass < 2; pass++) {
+                            if (pass == 1 && fold == 2) IslandBlockEntityTicks.preUnitMaintenance(f.level, f.runtime);
+                            visits.clear();
+                            IslandBlockEntityTicks.tickIslandCells(f.level, f.runtime, owner);
+                            List<Integer> expected = pass == 0 && fold == 2 ? eligible : List.of(0, 1);
+                            if (!expected.equals(visits)) failures.add("workers=" + workers + ", leaving=" + leaving
+                                    + ", fold=" + fold + ", pass=" + pass + ": expected " + expected + ", ran " + visits);
+                        }
+                    }
+                }
+            }
+        }
+        assertTrue(failures.isEmpty(), () -> String.join("\n", failures));
     }
 
     private static AutoCloseable enableTopology(Fixture f) throws Exception {

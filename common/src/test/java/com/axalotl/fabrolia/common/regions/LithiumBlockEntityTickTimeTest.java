@@ -46,7 +46,7 @@ class LithiumBlockEntityTickTimeTest {
     }
 
     private static void pass(IslandBlockEntityTicks.ChunkTickGate gate, TickingBlockEntity... tickers) {
-        IslandBlockEntityTicks.tickMerged(null, List.of(List.of(tickers)), new ArrayDeque<>(), gate, null, null);
+        IslandBlockEntityTicks.tickMerged(null, List.of(List.of(tickers)), new ArrayDeque<>(), gate, null);
     }
 
     @Test
