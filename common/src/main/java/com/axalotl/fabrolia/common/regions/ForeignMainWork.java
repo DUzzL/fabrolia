@@ -97,6 +97,7 @@ public final class ForeignMainWork {
     }
 
     private record Place(ServerLevel level, long cell) {}
+    private record UnownedContainer(ServerLevel level, BlockPos pos) {}
 
     private static final class Window {
         private final Thread thread = Thread.currentThread();
@@ -124,8 +125,9 @@ public final class ForeignMainWork {
             this.sender = sender;
         }
 
-        private boolean isUnowned(Object what) {
-            return unowned != null && (unowned == what || unowned instanceof BlockPos && unowned.equals(what));
+        private boolean isUnowned(ServerLevel level, Object what) {
+            return unowned != null && (unowned == what || unowned instanceof UnownedContainer container
+                    && container.level == level && container.pos.equals(what));
         }
     }
 
@@ -331,7 +333,7 @@ public final class ForeignMainWork {
     public static void readsBlockEntity(Level level, BlockPos pos) {
         Window window = window();
         if (window != null && window.source.changes && level instanceof ServerLevel serverLevel) {
-            claim(window, serverLevel, cell(pos), !window.isUnowned(pos));
+            claim(window, serverLevel, cell(pos), !window.isUnowned(serverLevel, pos));
         }
     }
 
@@ -366,7 +368,7 @@ public final class ForeignMainWork {
     private static void takeForLook(Window window, Entity entity) {
         if (!(entity.level() instanceof ServerLevel level)) return;
         long cell = ((RegionKeyed) entity).fabrolia$getRegionKey();
-        if (cell != RegionKeyed.NO_REGION) claim(window, level, cell, !window.isUnowned(entity));
+        if (cell != RegionKeyed.NO_REGION) claim(window, level, cell, window.unowned != entity);
     }
 
     /** The open window of foreign code on this thread, or null. */
@@ -392,8 +394,10 @@ public final class ForeignMainWork {
         if (place != null && (source.places.size() < MOST_PLACES || source.places.containsKey(place))) {
             source.places.put(place, source.runs);
         }
-        window.ownCellChanged = claim(window, level, cell, always || known && !window.isUnowned(what));
-        if (!known && !window.ownCellChanged) window.unowned = what instanceof BlockPos pos ? pos.immutable() : what;
+        window.ownCellChanged = claim(window, level, cell, always || known && !window.isUnowned(level, what));
+        if (!known && !window.ownCellChanged) {
+            window.unowned = what instanceof BlockPos pos ? new UnownedContainer(level, pos.immutable()) : what;
+        }
     }
 
     private static void claimLastPlaces(Window window, ServerLevel level) {
