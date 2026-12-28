@@ -167,7 +167,7 @@ public abstract class ServerFunctionManagerMixin implements FunctionTickTagAcces
                 original.call();
                 IslandFunctionHead.endTickFunctions(plan, this.server);
             });
-            IslandFunctionHead.publishTickRoots(plan, runs && islands);
+            IslandFunctionHead.publishTickRoots(plan, runs && islands && !this.postReload);
         } catch (Throwable thrown) {
             failure = RegionScheduler.publishFatalAndSelectWinner(thrown);
         }
@@ -251,7 +251,9 @@ public abstract class ServerFunctionManagerMixin implements FunctionTickTagAcces
             allow = 1)
     private void fabrolia$partitionTickRoot(CommandFunction<CommandSourceStack> function,
                                             CommandSourceStack sender, Operation<Void> original) {
-        if (fabrolia$inTickFunctionsTag && IslandCommands.requiresMainFence()) {
+        // Vanilla clears postReload before #load. If it is set again, #load replaced the
+        // generation whose roots this tick can publish. Run the new tag here in full.
+        if (fabrolia$inTickFunctionsTag && !this.postReload && IslandCommands.requiresMainFence()) {
             FunctionPlan.RootPlan root = FunctionAnalyzer.plan().partitionedTickRoot(function);
             if (root != null && !IslandFunctionHead.wholeTick(this.server)) {
                 IslandFunctionHead.runMainPartition(root, this.server);
