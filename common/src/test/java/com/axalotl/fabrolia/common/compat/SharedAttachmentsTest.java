@@ -8,7 +8,9 @@ import java.util.ArrayList;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -98,6 +100,33 @@ class SharedAttachmentsTest {
             assertSame(map.get(types[i]), got[0][i]);
             assertSame(got[0][i], got[1][i]);
             assertSame(got[0][i], got[2][i]);
+        }
+    }
+
+    @Test
+    void finishingAListenerDoesNotReleaseTheNextIslandsReservation() throws Exception {
+        var map = new SharedAttachments<Type, Object>();
+        var type = new Type("score");
+        Object value = new Object();
+        assertNull(map.claimFirst(type, value));
+        map.put(type, value);
+        // A listener removes the first value. Another island reserves the very same default.
+        map.remove(type);
+        var reserved = new CompletableFuture<Object>();
+        var publish = new CompletableFuture<Void>();
+        var other = CompletableFuture.runAsync(() -> {
+            reserved.complete(map.claimFirst(type, value));
+            publish.orTimeout(5, TimeUnit.SECONDS).join();
+            map.put(type, value);
+            map.firstStored(type);
+        });
+        try {
+            assertNull(reserved.get(5, TimeUnit.SECONDS), "the removed value is no longer reserved");
+            map.firstStored(type);
+            assertSame(value, map.claimFirst(type, new Object()), "a later reservation still belongs to its maker");
+        } finally {
+            publish.complete(null);
+            other.get(5, TimeUnit.SECONDS);
         }
     }
 
