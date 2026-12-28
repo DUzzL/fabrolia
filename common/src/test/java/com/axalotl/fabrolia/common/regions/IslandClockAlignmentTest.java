@@ -1,9 +1,18 @@
 package com.axalotl.fabrolia.common.regions;
 
+import com.axalotl.fabrolia.common.testsupport.TestUnsafe;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.ServerTickRateManager;
+import net.minecraft.world.TickRateManager;
+import net.minecraft.world.level.Level;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -18,6 +27,42 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class IslandClockAlignmentTest {
     private static final long MS = 1_000_000L;
     private static final long P = 50 * MS;
+
+    @BeforeAll
+    static void bootstrap() {
+        net.minecraft.SharedConstants.tryDetectVersion();
+        net.minecraft.server.Bootstrap.bootStrap();
+    }
+
+    @Test
+    void frozenBirthInEveryDimensionLeavesTheFirstStepOnTheNextGameTick() throws Exception {
+        TestDedicatedServer server = TestUnsafe.allocate(TestDedicatedServer.class);
+        ServerTickRateManager rate = new ServerTickRateManager(server);
+        TestUnsafe.set(MinecraftServer.class, server, "tickRateManager", rate);
+        TestUnsafe.set(TickRateManager.class, rate, "isFrozen", true);
+        rate.tick();
+        ClockLevel level = TestUnsafe.allocate(ClockLevel.class);
+        level.server = server;
+        level.fabricatedGameTime = 100;
+        for (ResourceKey<Level> dimension : List.of(Level.OVERWORLD, Level.NETHER, Level.END)) {
+            level.key = dimension;
+            IslandRegistry registry = new IslandRegistry();
+            long lead = BirthClock.leadTicks(level);
+            registry.applyRebuild(List.of(new RegionizedServer.Island(0,
+                            new ArrayList<>(List.of(new Region(level, 0L))), 0L)),
+                    level.getGameTime(), lead, BirthClock.firstDeadline(level, lead));
+            assertEquals(101L, registry.byCell(0L).logicalTick + 1L,
+                    () -> dimension.identifier() + ": first manual step after a frozen birth");
+        }
+    }
+
+    private static final class ClockLevel extends TickDomainsProductionPathTest.TestLevel {
+        MinecraftServer server;
+        ResourceKey<Level> key;
+
+        @Override public MinecraftServer getServer() { return server; }
+        @Override public ResourceKey<Level> dimension() { return key; }
+    }
 
     /** Label of an island born at a level head that reads {@code headGameTime}. */
     private static long label(long headGameTime, boolean overworld, long behind) {
