@@ -6,6 +6,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.Isolated;
 
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.LongSupplier;
 
 import static com.axalotl.fabrolia.common.testsupport.TestSources.commonRegionsSource;
 import static com.axalotl.fabrolia.common.testsupport.TestSources.section;
@@ -124,14 +125,14 @@ class NetherArrivalTickTest {
             assertWait(schedule, 49_000L, -1_000_000L, 51_000L, "schedule ahead of elapsed");
             assertWait(schedule, 70_000L, 1_000L, 50_000L, "Main is late already");
             schedule.set(-1_000_000L);
-            var stalledClock = MainClock.rebuildWait(1_000L, 7L);
+            var stalledClock = MainClock.rebuildWait(7L, () -> 1_000L);
             assertFalse(stalledClock.expired(100_999L));
             assertTrue(stalledClock.expired(101_000L), "a stalled schedule cannot extend the elapsed cap");
         } finally {
             Util.setTimeSource(originalClock);
             MainClock.resetForTest();
         }
-        var noMainTick = MainClock.rebuildWait(1_000L, 7L);
+        var noMainTick = MainClock.rebuildWait(7L, () -> 1_000L);
         assertFalse(noMainTick.expired(1_006L));
         assertTrue(noMainTick.expired(1_007L), "no Main tick published");
     }
@@ -139,7 +140,7 @@ class NetherArrivalTickTest {
     private static void assertWait(AtomicLong schedule, long scheduleStart, long elapsedStart,
                                    long delay, String description) {
         schedule.set(scheduleStart);
-        var wait = MainClock.rebuildWait(elapsedStart, 7L);
+        var wait = MainClock.rebuildWait(7L, () -> elapsedStart);
         schedule.addAndGet(delay - 1);
         assertFalse(wait.expired(elapsedStart + delay - 1), description);
         schedule.incrementAndGet();
@@ -147,19 +148,34 @@ class NetherArrivalTickTest {
     }
 
     @Test
-    void preemptionBetweenTheClockSamplesDoesNotShortenTheWait() throws Exception {
+    void preemptionBetweenSameOriginSamplesCannotChangeTheBound() throws Exception {
         var originalClock = (TimeSource.NanoTimeSource) field(Util.class, "timeSource").get(null);
+        long ms = 1_000_000L;
+        // First sample and expected original deadline, in ms. Due time and period are both 50 ms.
+        long[][] windows = {{-20, 80}, {0, 100}, {1, 100}, {49, 100}, {50, 100}, {51, 101}, {99, 149}};
+        AtomicLong clock = new AtomicLong();
+        AtomicLong afterFirstSample = new AtomicLong();
+        LongSupplier sample = () -> clock.getAndAdd(afterFirstSample.getAndSet(0L));
         try {
-            MainClock.publishForTest(100L, 50_000L, 50_000L);
-            // These clocks have the same origin. The attempt started at 1 ms but
-            // was suspended before taking the schedule-clock sample at 49 ms.
-            AtomicLong clock = new AtomicLong(49_000L);
-            Util.setTimeSource(clock::get);
-            var wait = MainClock.rebuildWait(1_000L, 7L);
-            clock.set(53_000L);
-            assertFalse(wait.expired(53_000L), "the rebuild scheduled for 50 ms still gets its full period");
-            clock.set(100_000L);
-            assertTrue(wait.expired(100_000L));
+            MainClock.publishForTest(100L, 50 * ms, 50 * ms);
+            Util.setTimeSource(sample::getAsLong);
+            for (long[] window : windows) {
+                for (int pause = 0; pause <= 110; pause++) {
+                    clock.set(window[0] * ms);
+                    afterFirstSample.set(pause * ms);
+                    var wait = MainClock.rebuildWait(7L, sample);
+                    long resumed = clock.get();
+                    long deadline = window[1] * ms;
+                    String description = "started at " + window[0] + " ms, paused " + pause + " ms";
+                    if (resumed < deadline) {
+                        clock.set(deadline - 1);
+                        assertFalse(wait.expired(deadline - 1), description);
+                    }
+                    long due = Math.max(resumed, deadline);
+                    clock.set(due);
+                    assertTrue(wait.expired(due), description);
+                }
+            }
         } finally {
             Util.setTimeSource(originalClock);
             MainClock.resetForTest();

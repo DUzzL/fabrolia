@@ -768,7 +768,7 @@ public final class NetherPortalTransfers {
         /** Attempt-owned: the first refused attempt. */
         void noteDueWait() {
             if (dueWait != null) return;
-            dueWait = MainClock.rebuildWait(System.nanoTime(), TemporalControl.globalIslandTargetNanos);
+            dueWait = MainClock.rebuildWait(TemporalControl.globalIslandTargetNanos);
             DUE_WAITS.increment();
         }
 

@@ -7,6 +7,7 @@ import net.minecraft.util.Util;
 
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.function.LongSupplier;
 
 /**
  * Bounds island clocks by Main's game time ({@code -Dfabrolia.islandClock.main=false} restores wall-clock pacing).
@@ -133,11 +134,20 @@ public final class MainClock {
     }
 
     /** Wait through Main's next scheduled rebuild, but not indefinitely if its clock stalls. */
-    static RebuildWait rebuildWait(long elapsedStart, long fallback) {
+    static RebuildWait rebuildWait(long fallback) {
+        return rebuildWait(fallback, System::nanoTime);
+    }
+
+    static RebuildWait rebuildWait(long fallback, LongSupplier elapsedClock) {
         Published p = published;
-        if (p == null) return new RebuildWait(elapsedStart, elapsedStart + fallback, 0L, false);
+        if (p == null) {
+            long elapsedStart = elapsedClock.getAsLong();
+            return new RebuildWait(elapsedStart, elapsedStart + fallback, 0L, false);
+        }
+        // With one clock, the cap sampled later cannot end before the schedule deadline.
         long scheduleStart = Util.getNanos();
         long scheduleEnd = scheduleStart + Math.clamp(p.dueNext - scheduleStart, 0L, p.period) + p.period;
+        long elapsedStart = elapsedClock.getAsLong();
         return new RebuildWait(elapsedStart, elapsedStart + 2 * p.period, scheduleEnd, true);
     }
 
