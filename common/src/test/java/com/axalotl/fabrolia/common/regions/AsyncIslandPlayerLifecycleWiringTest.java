@@ -551,11 +551,18 @@ final class AsyncIslandPlayerLifecycleWiringTest {
         }
     }
 
-    private enum AdvanceAt { HEAD_GAP, EARLY, LATE }
+    private enum AdvanceAt {
+        HEAD_GAP, HEAD_GAP_THEN_EVICTION, EARLY, LATE;
+
+        boolean atHead() {
+            return this == HEAD_GAP || this == HEAD_GAP_THEN_EVICTION;
+        }
+    }
 
     @ParameterizedTest
     @CsvSource({"false,false,LATE", "true,false,LATE", "true,true,LATE", "true,false,EARLY", "true,true,EARLY",
-            "true,false,HEAD_GAP", "false,false,HEAD_GAP"})
+            "true,false,HEAD_GAP", "false,false,HEAD_GAP",
+            "true,false,HEAD_GAP_THEN_EVICTION", "false,false,HEAD_GAP_THEN_EVICTION"})
     void routedKickWaitsForTheExactEarlyDoneTurn(boolean loopSawOpen, boolean ridden, AdvanceAt advance) throws Exception {
         try (Fixture f = new Fixture()) {
             var channel = new EmbeddedChannel();
@@ -573,7 +580,7 @@ final class AsyncIslandPlayerLifecycleWiringTest {
                     var entered = new java.util.concurrent.CountDownLatch(1);
                     var observed = new java.util.concurrent.CountDownLatch(1);
                     var packets = new AtomicInteger();
-                    if (advance == AdvanceAt.HEAD_GAP) {
+                    if (advance.atHead()) {
                         AsyncIslandPlayerTicks.classifyAsRealPlayerForTest(TestPlayer.class);
                         f.level.rate = new net.minecraft.server.ServerTickRateManager(f.level.getServer());
                         f.island.logicalTick = t - 1L;
@@ -583,7 +590,7 @@ final class AsyncIslandPlayerLifecycleWiringTest {
                                 new NestedMainCommandTaskTest.InProcess(packets::incrementAndGet), listener)).isPresent());
                     }
                     var worker = f.submitWorker(owner -> f.withCoordinatorClaim(owner, () -> {
-                        if (advance == AdvanceAt.HEAD_GAP) {
+                        if (advance.atHead()) {
                             AsyncIslandPlayerTicks.replayHeadPackets(f.runtime, f.island);
                             assertEquals(1, packets.get());
                             assertEquals(IslandPlayerTurnSession.Phase.ISLAND_READY, f.player.state.session.phase());
@@ -612,6 +619,12 @@ final class AsyncIslandPlayerLifecycleWiringTest {
                                 MainClock.publishForTest(t + 1, 0L, 50_000_000L);
                                 assertTrue(AsyncIslandPlayerTicks.connectedForConnectionTick(wire, true, true),
                                         "a newer open check must not replace the outstanding slot's receipt");
+                            }
+                            if (advance == AdvanceAt.HEAD_GAP_THEN_EVICTION) {
+                                for (long l = t + 2L; l <= t + Long.SIZE + 2L; l++) {
+                                    MainClock.publishForTest(l, 0L, 50_000_000L);
+                                    assertTrue(AsyncIslandPlayerTicks.connectedForConnectionTick(wire, true, true));
+                                }
                             }
                             wire.disconnect(new DisconnectionDetails(Component.literal("kicked")));
                             wire.handleDisconnection();
