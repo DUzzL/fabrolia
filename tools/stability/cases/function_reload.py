@@ -26,8 +26,12 @@ def run(s):
         s.cmd('data modify storage generation:state armed set value 1b')
         s.cmd('reload')
         trace = []
-        for _ in range(3):
-            s.step()
+        start = s.ticks()
+        for tick in range(start + 1, start + 4):
+            s.cmd('tick step 1')
+            # During the nested reload the server pumps RCON into the open function context.
+            # Wait for the complete tick, not an empty mid-reload command response.
+            s.until(lambda: s.cmd('time query gametime') == f'The game time is {tick} tick(s)', 'reload tick')
             trace.append([s.score('#loads', 'heads'), s.score('@e[type=marker,limit=1]', 'heads')])
         s.observe('loads-and-heads', trace, [[1, 1], [2, 2], [2, 3]])
     finally:
