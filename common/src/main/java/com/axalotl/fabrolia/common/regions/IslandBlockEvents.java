@@ -10,6 +10,7 @@ import net.minecraft.world.level.ChunkPos;
 
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.List;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.Predicate;
 
@@ -73,6 +74,7 @@ public final class IslandBlockEvents {
                 return true;
             }
         }
+        if (rs != null && rs.captureTopologyBlockEvent(ev)) return true;
         IslandRegistry.PIsland ctx = null;
         if (CAPTURING.get()) {
             ctx = CAPTURING_ISLAND.get();
@@ -169,6 +171,19 @@ public final class IslandBlockEvents {
             if (acc.fabrolia$pendingBlockEventIdentities().get(event.ev()) != event.ev()) return;
             if (owner == null) acc.fabrolia$blockEvents().add(event.ev());
             else owner.stashStamped(event);
+        }
+    }
+
+    /** Append replayed posts after the carried stash, retaining their original admission and FIFO order. */
+    static void finishTopologyReplay(RegionizedServer rs, List<BlockEventData> events) {
+        BlockEventQueueAccess acc = (BlockEventQueueAccess) rs.level;
+        synchronized (acc.fabrolia$blockEventLock()) {
+            for (BlockEventData event : events) {
+                if (acc.fabrolia$pendingBlockEventIdentities().get(event) != event) continue;
+                IslandRegistry.PIsland owner = rs.asyncActive ? ownerIsland(rs, event) : null;
+                if (owner == null) acc.fabrolia$blockEvents().add(event);
+                else owner.stashNextUnitEvent(event);
+            }
         }
     }
 
