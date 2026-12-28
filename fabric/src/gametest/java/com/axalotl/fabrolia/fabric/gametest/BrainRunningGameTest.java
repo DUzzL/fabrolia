@@ -37,8 +37,8 @@ public final class BrainRunningGameTest {
         brain.addActivity(Activity.CORE, ImmutableList.of(Pair.of(0, starter)), Set.of(), Set.of());
         brain.addActivity(Activity.REST, ImmutableList.of(Pair.of(1, shot), Pair.of(1, gate)), Set.of(), Set.of());
         brain.setCoreActivities(Set.of(Activity.CORE));
-        brain.setDefaultActivity(Activity.CORE);
-        brain.useDefaultActivity();
+        brain.getActiveActivities().clear();
+        brain.getActiveActivities().add(Activity.CORE);
 
         brain.tick(test.getLevel(), subject);
         armed[0] = true;
@@ -65,10 +65,11 @@ public final class BrainRunningGameTest {
         brain.addActivity(Activity.REST, ImmutableList.of(Pair.of(1, gate)), Set.of(), Set.of());
         brain.addActivity(Activity.WORK, ImmutableList.of(Pair.of(1, gate)), Set.of(), Set.of());
         brain.setCoreActivities(Set.of(Activity.CORE));
-        brain.setDefaultActivity(Activity.CORE);
-        brain.useDefaultActivity();
+        brain.getActiveActivities().clear();
+        brain.getActiveActivities().add(Activity.CORE);
 
         brain.tick(test.getLevel(), subject);
+        test.assertValueEqual(child.ticks, 0, "neither gate entry is active during warm-up");
         armed[0] = true;
         brain.tick(test.getLevel(), subject);
         test.assertValueEqual(child.ticks, 2, "a running gate in two entries ticks at both positions");
