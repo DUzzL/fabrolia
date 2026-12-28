@@ -2865,9 +2865,9 @@ public final class AsyncIslandPlayerTicks {
      * claiming any listener tick left to the island for that tick behind this body on Main.
      */
     public static void noteMainEntityBody(ServerPlayer player) {
-        if (!(player instanceof AsyncIslandPlayerAccess access) || !enabledForAsync()
+        if (!(player instanceof AsyncIslandPlayerAccess) || !enabledForAsync()
                 || physicalMain(player) != MinecraftThreadCheck.YES) return;
-        PlayerState state = access.fabrolia$asyncIslandPlayerState();
+        PlayerState state = state(player);
         if (state == null) return;
         long routed = IslandClock.routedOwnerTick();
         synchronized (state) {

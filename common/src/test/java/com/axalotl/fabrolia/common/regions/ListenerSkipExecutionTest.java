@@ -416,15 +416,33 @@ class ListenerSkipExecutionTest {
     /** A rider left its vehicle in the body Main ran; no island ticks the player again in this tick. */
     @Test
     void theListenerTickFollowsTheBodyMainRanWithTheVehicle() throws Exception {
-        AsyncIslandPlayerTicks.PlayerState rider = keep("unitEnded", island);
-        rider.mainIngressScheduled = true;
-        rider.mainBodies.add(T);
-        island.logicalTick = T;
         long lost = AsyncIslandPlayerTicks.SKIP_LOST.sum();
-        resolveAtLanding(rider);
-        assertEquals(lost, AsyncIslandPlayerTicks.SKIP_LOST.sum());
-        assertEquals(1, rider.mainIngress.size());
-        assertSame(body, accessor(rider.mainIngress.peekFirst(), "listenerTick"));
+        try (var f = new NestedMainCommandTaskTest.Fixture()) {
+            f.withIngressMain(() -> {
+                f.b.connection = f.a.connection;
+                f.a.connection.player = f.b;
+                var rider = f.a.state;
+                List<Long> ticks = new ArrayList<>();
+                synchronized (rider) {
+                    call("noteConnSkipLocked", new Class<?>[]{AsyncIslandPlayerTicks.PlayerState.class,
+                            ServerGamePacketListenerImpl.class, Runnable.class, IslandPlayerTurnSession.Phase.class},
+                            rider, f.b.connection, (Runnable) () -> ticks.add(T), IslandPlayerTurnSession.Phase.MAIN);
+                    call("lateSkipLocked", new Class<?>[]{AsyncIslandPlayerTicks.PlayerState.class,
+                            IslandRegistry.PIsland.class, String.class}, rider, f.island, "unitEnded");
+                    call("clearConnSkipLocked", new Class<?>[]{AsyncIslandPlayerTicks.PlayerState.class}, rider);
+                }
+                AsyncIslandPlayerTicks.noteMainEntityBody(f.b);
+                assertTrue(rider.mainBodies.contains(T));
+                assertFalse(f.b.state.mainBodies.contains(T));
+                f.island.logicalTick = T;
+                resolveAtLanding(rider);
+                resolveAtLanding(rider);
+                f.runAll(List.of());
+                assertEquals(List.of(T), ticks, "the landing recovers exactly one listener tick");
+                assertEquals(lost, AsyncIslandPlayerTicks.SKIP_LOST.sum());
+            });
+        }
+        island.logicalTick = T;
 
         // The island's pass came to the player behind the vehicle and ran the whole turn.
         AsyncIslandPlayerTicks.PlayerState again = keep("unitEnded", island);
@@ -547,6 +565,31 @@ class ListenerSkipExecutionTest {
                 AsyncIslandPlayerTicks.noteRespawn(f.b);
                 assertEquals(Long.MIN_VALUE, f.b.state.handoffSourceL);
                 f.b.state.mainIngress.clear();
+            });
+        }
+    }
+
+    @Test
+    void aRidersMainBodyAfterRespawnKeepsTheExistingListenersTurn() throws Exception {
+        try (var f = new NestedMainCommandTaskTest.Fixture()) {
+            f.withIngressMain(() -> {
+                f.b.connection = f.a.connection;
+                f.a.connection.player = f.b;
+                var rider = f.a.state;
+                var ticks = new ArrayList<Long>();
+                AsyncIslandPlayerTicks.runMainListenerTick(f.b.connection, () -> ticks.add(T));
+                assertEquals(List.of(T), ticks, "control: Main can tick the replacement's listener");
+
+                MainClock.publishForTest(T + 1, 0L, 50_000_000L);
+                rider.islandListener = f.b.connection;
+                rider.islandListenerBody = () -> ticks.add(T + 1);
+                rider.islandListeners.add(T + 1);
+                AsyncIslandPlayerTicks.noteMainEntityBody(f.b);
+                f.runAll(List.of());
+
+                assertEquals(List.of(T, T + 1), ticks, "the vehicle body must bring the owed listener tick");
+                assertTrue(rider.mainBodies.contains(T + 1), "the listener owns the body receipt");
+                assertFalse(f.b.state.mainBodies.contains(T + 1), "the replacement's fresh state is not used");
             });
         }
     }
