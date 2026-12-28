@@ -288,6 +288,14 @@ class FunctionOrderRulesTest {
     }
 
     @Test
+    void aMacroMayRemoveOtherIslandsFromTheSelector() {
+        FunctionPlan plan = pack("p:run")
+                .function("p:run", "execute as @e[tag=ready] run function p:consume {t:\"done\"}")
+                .function("p:consume", "$tag @s add $(t)", "tag @e[tag=ready] remove ready").plan();
+        assertFalse(root(plan, "p:run").partitioned(), "select all subjects before the macro removes ready");
+    }
+
+    @Test
     void nobodyLooksIntoAMacro() {
         FunctionPlan plan = pack("p:run", "p:own")
                 .function("p:run", "function p:macro {n:\"x\"}")
