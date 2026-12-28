@@ -102,6 +102,21 @@ class EntitySaveNetherAdmissionTest {
     }
 
     @Test
+    void theSaveRunsUnderAClaimOfMainsOwn() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            fixture.releaseClaim();
+
+            // An unload listener of another mod may take a fence or this claim again.
+            assertTrue(IslandUnitAdmission.saveUnderMainClaim(fixture.manager, 0L, fixture.owner, () -> {
+                assertTrue(IslandCommands.mainHolds(fixture.owner), "a listener would wait for this claim");
+                return true;
+            }));
+
+            assertFalse(fixture.owner.unitClaim.get());
+        }
+    }
+
+    @Test
     void capturedSourceDefersWithoutConsumingTheUnloadRetryLease() throws Exception {
         try (Fixture fixture = new Fixture()) {
             var reservation = NetherPortalPlayerAccess.reserve(fixture.root, new Object());
