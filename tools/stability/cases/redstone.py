@@ -297,6 +297,29 @@ def _impulse_order(s):
     s.observe("same-priority-impulses-in-scheduling-order", scores, [2, 30, 30, 2, 21, 21])
 
 
+def _fresh_hoppers(s):
+    # Both hoppers must get their first turn now. The local one wins the last
+    # slot, and a second, uncontested routed hopper proves Main's turn ran.
+    stock = ",".join(f"{{Slot:{slot}b,id:'minecraft:stone',count:64}}" for slot in range(8))
+    _put(s, (-138, 20), f"dropper{{Items:[{stock}]}}")
+    _put(s, (-138, 23), "dropper")
+    for i, (x, z, facing, item) in enumerate(((-139, 20, "east", "gold_ingot"),
+                                              (-137, 20, "west", "iron_ingot"),
+                                              (-137, 23, "west", "diamond"))):
+        command = (f"setblock {_at((x, z))} hopper[facing={facing}]"
+                   f"{{Items:[{{Slot:0b,id:'minecraft:{item}',count:1}}]}}")
+        if i:
+            command = "execute in minecraft:overworld run " + command
+        _impulse(s, (-142, 20 + 3*i), command)
+        _put(s, (-143, 20 + 3*i), "redstone_block")
+    yield 1
+    s.observe("first-registered-hopper-wins-last-slot",
+              s.test("if items block -138 80 20 container.8 gold_ingot "
+                     "if items block -137 80 20 container.0 iron_ingot"), True)
+    s.observe("routed-hopper-ticks-on-placement",
+              s.test("if items block -138 80 23 container.0 diamond"), True)
+
+
 def _observer_clock(s):
     a, b, impulse = (-129, 18), (-128, 18), (-130, 18)
     _put(s, a, "observer[facing=east]", strict=True)
@@ -346,4 +369,5 @@ def stages(s):
     yield from _comparators(s)
     yield from _repeater_priority(s)
     yield from _impulse_order(s)
+    yield from _fresh_hoppers(s)
     yield from _observer_clock(s)

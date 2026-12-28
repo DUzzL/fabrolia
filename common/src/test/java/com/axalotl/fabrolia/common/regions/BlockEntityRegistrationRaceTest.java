@@ -105,6 +105,41 @@ class BlockEntityRegistrationRaceTest {
         }
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void claimedMainRegistrationFollowsEarlierWorkerEvenBeforeFold(boolean fold) throws Exception {
+        try (Fixture f = new Fixture()) {
+            IslandBlockEntityTicks.preUnitMaintenance(f.level, f.runtime);
+            var order = new ArrayList<String>();
+            var first = new CounterTicker(new BlockPos(1, 64, 1), f.level.lock);
+            var second = new CounterTicker(new BlockPos(2, 64, 1), f.level.lock);
+            first.body = () -> order.add("worker");
+            second.body = () -> order.add("Main");
+            var registration = new java.util.concurrent.FutureTask<Void>(() -> f.register(first), null);
+            var worker = new RegionWorkerThread(registration, "register-first");
+            worker.currentDomain = f.island.domain;
+            worker.start();
+            registration.get(5, TimeUnit.SECONDS);
+
+            Object fence = new Object();
+            f.runtime.installGlobalFenceIntent(fence);
+            f.runtime.publishGlobalAllClaimsOwnership(fence);
+            try {
+                f.register(second);
+            } finally {
+                f.runtime.clearGlobalAllClaimsOwnership(fence);
+                f.runtime.clearGlobalFenceIntent(fence);
+            }
+            if (fold) IslandBlockEntityTicks.preUnitMaintenance(f.level, f.runtime);
+            IslandBlockEntityTicks.tickIslandCells(f.level, f.runtime, f.island);
+            assertEquals(java.util.List.of("worker", "Main"), order);
+            order.clear();
+            IslandBlockEntityTicks.preUnitMaintenance(f.level, f.runtime);
+            IslandBlockEntityTicks.tickIslandCells(f.level, f.runtime, f.island);
+            assertEquals(java.util.List.of("worker", "Main"), order);
+        }
+    }
+
     @Test
     void coldRebuildNeverPublishesAnEmptyOrPartialIndexToAnEnteredUnit() throws Exception {
         try (Fixture f = new Fixture()) {
