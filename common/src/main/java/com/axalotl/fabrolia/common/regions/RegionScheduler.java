@@ -3461,6 +3461,11 @@ public final class RegionScheduler {
         if (p != null) p.drainMainSafeAll(physicalMain);
     }
 
+    static boolean pollMainTicketRequest() {
+        RegionWorkerPool p = pool;
+        return p != null && p.pollMainTicketRequest();
+    }
+
     /** See {@link RegionWorkerPool#drainMainOnlyBefore}. */
     static void drainMainOnlyBefore(long tick, IslandRegistry.PIsland island) {
         RegionWorkerPool p = pool;

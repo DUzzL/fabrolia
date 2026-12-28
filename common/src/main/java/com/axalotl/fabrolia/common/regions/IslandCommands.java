@@ -1977,13 +1977,13 @@ public final class IslandCommands {
     static final long FENCE_PUMP_MAX_NANOS = 2_000_000L;
 
     /**
-     * Services level chunk executors round-robin during Main claim spins so a worker parked on a
+     * Services ticket requests and level chunk executors during Main claim spins so a worker parked on a
      * main-serviced chunk load while holding its island claim cannot ABBA-deadlock with Main.
      * Bounded by {@link #FENCE_PUMP_MAX_TASKS}/{@link #FENCE_PUMP_MAX_NANOS}; never pumps
      * {@code MinecraftServer.pollTask}. Server-thread-only because {@code pollTask} runs distance
      * manager updates.
      *
-     * @return number of chunk-executor tasks run
+     * @return number of ticket and chunk-executor tasks run
      */
     public static int drainMainChunkServices() {
         var server = RegionScheduler.getServer();
@@ -2002,7 +2002,9 @@ public final class IslandCommands {
         int ran = 0;
         boolean progressed;
         do {
-            progressed = false;
+            progressed = RegionScheduler.pollMainTicketRequest();
+            if (progressed && (++ran >= FENCE_PUMP_MAX_TASKS
+                    || System.nanoTime() - startNanos >= FENCE_PUMP_MAX_NANOS)) return ran;
             for (ServerLevel lvl : levels) {
                 if (RegionScheduler.callSuccessBooleanIfHealthy(
                         () -> lvl.getChunkSource().mainThreadProcessor.pollTask())) {

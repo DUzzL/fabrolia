@@ -1241,6 +1241,7 @@ public final class RegionWorkerPool {
     private Throwable cancelFailedGenerationQueues(Throwable primary) {
         Throwable failure = cancelQueueEntries(globalTasks, primary);
         failure = cancelQueueEntries(mainOnlyTasks, failure);
+        mainTicketTasks.clear();
         failure = cancelQueueEntries(mainSafeTasks, failure);
         failure = cancelQueueEntries(unitTasks, failure);
         failure = cancelQueueEntries(retainedTails, failure);
@@ -2395,12 +2396,26 @@ public final class RegionWorkerPool {
     }
 
     /** A root of the Main-only lane, with the island tick that left it to Main. */
-    private final class MainOnlyTask extends QueuedRootTask {
+    private class MainOnlyTask extends QueuedRootTask {
         private final HandedOver from;
 
         private MainOnlyTask(Runnable body, HandedOver from) {
             super(() -> from.run(body), body);
             this.from = from;
+        }
+    }
+
+    private final class MainTicketTask extends MainOnlyTask {
+        private MainTicketTask(Runnable body, HandedOver from) {
+            super(body, from);
+        }
+
+        @Override
+        public void run() {
+            // A regular drain can find the root before its service index has been published.
+            publication.awaitAccepted();
+            mainTicketTasks.remove(this);
+            super.run();
         }
     }
 
@@ -2477,9 +2492,15 @@ public final class RegionWorkerPool {
                 if (deferred != null) {
                     accepted = true;
                 } else if (acceptSubmissionLocked()) {
-                    queued = mainOnly ? new MainOnlyTask(task, HandedOver.here())
-                            : new QueuedRootTask(task);
+                    if (mainOnly) {
+                        HandedOver from = HandedOver.here();
+                        queued = task instanceof TicketsOnTheWay.Signal ? new MainTicketTask(task, from)
+                                : new MainOnlyTask(task, from);
+                    } else {
+                        queued = new QueuedRootTask(task);
+                    }
                     lane.add(queued);
+                    if (queued instanceof MainTicketTask ticket) mainTicketTasks.add(ticket);
                     accepted = true;
                 }
             }
@@ -2593,6 +2614,18 @@ public final class RegionWorkerPool {
      */
     private final ConcurrentLinkedQueue<Runnable> mainOnlyTasks =
             new ConcurrentLinkedQueue<>();
+
+    /** Index into mainOnlyTasks: claim waits run tickets, never arbitrary Main work. */
+    private final ConcurrentLinkedQueue<MainTicketTask> mainTicketTasks = new ConcurrentLinkedQueue<>();
+
+    boolean pollMainTicketRequest() {
+        MainTicketTask ticket = mainTicketTasks.peek();
+        if (ticket == null) return false;
+        // Both queues have one consumer. Preserve the root and its usual admission/provenance.
+        mainOnlyTasks.remove(ticket);
+        ticket.run();
+        return true;
+    }
 
     /**
      * Main-safe global lane polled by both Main and workers. Entity GROUP tasks stay out:

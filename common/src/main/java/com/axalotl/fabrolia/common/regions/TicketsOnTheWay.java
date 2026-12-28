@@ -17,7 +17,21 @@ public final class TicketsOnTheWay {
             changes.add(change);
             return changes;
         });
-        return () -> makeNext(ticket);
+        return new Signal(ticket);
+    }
+
+    /** Only these Main-lane signals can be serviced during a claim wait. */
+    final class Signal implements Runnable {
+        private final Object ticket;
+
+        private Signal(Object ticket) {
+            this.ticket = ticket;
+        }
+
+        @Override
+        public void run() {
+            makeNext(ticket);
+        }
     }
 
     /** Physical Main: drains all handed-over changes for {@code ticket} before Main modifies it. */
