@@ -461,16 +461,22 @@ public final class TickDomains {
             return wall; // proto/worldgen chunks: vanilla wall semantics
         }
         long saveChunkKey = chunk.getPos().pack();
+        var tag = (FabroliaTickDomain) (Object) c;
+        long b = tag.fabrolia$domainIsland();
+        long basis = resolveNow(level, c, saveChunkKey, "block");
+        // The packet's island has a candidate tick but has not advanced yet. Peers can already be there.
+        var sender = IslandClock.mainBeforeTick() ? IslandBlockEvents.routedOwner() : null;
+        if (sender != null && sender.level == level && sender.id == b && sender.gen == tag.fabrolia$domainGen()) {
+            basis = IslandClock.routedOwnerTime();
+        }
         var ft = chunk.getFluidTicks();
         if (ft instanceof LevelChunkTicks<?> fc) {
-            long b = ((FabroliaTickDomain) (Object) c).fabrolia$domainIsland();
             long f = ((FabroliaTickDomain) (Object) fc).fabrolia$domainIsland();
             if (b != f) {
-                long bNow = resolveNow(level, c, saveChunkKey, "block");
                 LevelTicksIslandAccess<?> fa = (LevelTicksIslandAccess<?>) level.getFluidTicks();
                 fa.fabrolia$tickStripes().lock(saveChunkKey);
                 try {
-                    rebaseTo(level, fc, b, ((FabroliaTickDomain) (Object) c).fabrolia$domainGen(), bNow);
+                    rebaseTo(level, fc, b, tag.fabrolia$domainGen(), basis);
                 } finally {
                     fa.fabrolia$tickStripes().unlock(saveChunkKey);
                 }
@@ -479,8 +485,6 @@ public final class TickDomains {
                         chunk.getPos(), b, f);
             }
         }
-        long now = resolveNow(level, c, saveChunkKey, "block");
-        long basis = now;
         fabrolia$warnDelayOverflow(level, c, basis, "block");
         if (ft instanceof LevelChunkTicks<?> fscan) {
             fabrolia$warnDelayOverflow(level, fscan, basis, "fluid");
