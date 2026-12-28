@@ -14,6 +14,7 @@ import net.minecraft.nbt.NbtOps;
 import net.minecraft.nbt.NbtUtils;
 import net.minecraft.nbt.Tag;
 import net.minecraft.network.chat.Component;
+import net.minecraft.network.chat.MutableComponent;
 import net.minecraft.network.chat.numbers.FixedFormat;
 import net.minecraft.resources.RegistryOps;
 import net.minecraft.server.Bootstrap;
@@ -128,7 +129,8 @@ class DeferredSavedDataEncodesTest {
         });
         assertTrue(encoded.isEmpty(), "scoreboard encode must not run at collect time");
 
-        // The next store() swaps a new snapshot into the live SavedData before the write runs.
+        // Mutating the old component before replacing it must not change the pending write.
+        ((MutableComponent) board.getPlayerTeam("red").getDisplayName()).append(" changed");
         mutate(board);
         saveData.setData(board.store());
 
