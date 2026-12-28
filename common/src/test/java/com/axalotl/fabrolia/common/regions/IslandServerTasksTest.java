@@ -108,6 +108,14 @@ final class IslandServerTasksTest {
     }
 
     @Test
+    void anAsyncContinuationDoesNotWaitForMainToPollServerTasks() {
+        var continuation = CompletableFuture.completedFuture(1).thenApplyAsync(value -> value + 1, task -> {
+            if (IslandServerTasks.isAwaited(task)) IslandServerTasks.run(task);
+        });
+        assertEquals(2, continuation.resultNow());
+    }
+
+    @Test
     void onlyTheTasksOfCompletableFuturesCountAsAwaited() {
         List<Runnable> given = new CopyOnWriteArrayList<>();
         CompletableFuture<Integer> supplied = CompletableFuture.supplyAsync(() -> 42, given::add);
