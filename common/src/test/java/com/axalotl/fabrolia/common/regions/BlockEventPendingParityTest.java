@@ -218,13 +218,7 @@ class BlockEventPendingParityTest {
     @ValueSource(booleans = {false, true})
     void replayedEventsFollowTheCellThatChangedOwners(boolean split) throws Exception {
         try (Fixture f = new Fixture(false)) {
-            MinecraftServer server = TestUnsafe.allocate(DedicatedServer.class);
-            field(MinecraftServer.class, "serverThread").set(server, Thread.currentThread());
-            field(MinecraftServer.class, "tickRateManager").set(server, new ServerTickRateManager(server));
-            field(MinecraftServer.class, "levels").set(server, Map.of(Level.OVERWORLD, f.level));
-            f.level.server = server;
-            f.level.fabricatedBlockTicks = new TickDomainsProductionPathTest.TestLevelTicks<>();
-            f.level.fabricatedFluidTicks = new TickDomainsProductionPathTest.TestLevelTicks<>();
+            f.enableTopology();
             f.fullCell(0, true);
             f.fullCell(4, true);
             f.fullCell(5, true);
@@ -257,6 +251,31 @@ class BlockEventPendingParityTest {
             IslandBlockEvents.runPartitioned(f.level);
             IslandBlockEvents.runIslandEvents(f.runtime, newOwner, newOwner.domain);
             assertEquals(List.of(0, 2, 1, 1), f.level.ran);
+        }
+    }
+
+    @Test
+    void aMigrationPostCannotOvertakeAnOlderSharedEvent() throws Exception {
+        try (Fixture f = new Fixture(false)) {
+            f.enableTopology();
+            f.fullCell(0, true);
+            f.fullCell(4, true);
+            f.runtime.rebuildIslandsIfDirty();
+            long chunk = ChunkPos.pack(2 << 3, 0);
+            Region bridge = f.runtime.regionizer().regionForChunk(chunk);
+            BlockPos pos = new BlockPos(256, 64, 0);
+            assertNull(f.runtime.islandOwnerOfChunk(chunk));
+            f.level.blockEvent(pos, f.level.block, 1, 0);
+            bridge.queue().submit(() -> f.level.blockEvent(pos, f.level.block, 2, 0));
+
+            f.fullCell(2, true);
+            f.runtime.rebuildIslandsIfDirty();
+            IslandRegistry.PIsland adopted = f.runtime.islandOwnerOfChunk(chunk);
+            assertNotNull(adopted);
+            IslandBlockEvents.runIslandEvents(f.runtime, adopted, adopted.domain);
+            IslandBlockEvents.runPartitioned(f.level);
+            IslandBlockEvents.runIslandEvents(f.runtime, adopted, adopted.domain);
+            assertEquals(List.of(1, 2), f.level.ran, "the older shared event must run before the migration post");
         }
     }
 
@@ -570,6 +589,15 @@ class BlockEventPendingParityTest {
             oldActive = field(RegionScheduler.class, "active").getBoolean(null);
             runtimes.put(level, runtime);
             field(RegionScheduler.class, "active").setBoolean(null, true);
+        }
+        void enableTopology() throws Exception {
+            MinecraftServer server = TestUnsafe.allocate(DedicatedServer.class);
+            field(MinecraftServer.class, "serverThread").set(server, Thread.currentThread());
+            field(MinecraftServer.class, "tickRateManager").set(server, new ServerTickRateManager(server));
+            field(MinecraftServer.class, "levels").set(server, Map.of(Level.OVERWORLD, level));
+            level.server = server;
+            level.fabricatedBlockTicks = new TickDomainsProductionPathTest.TestLevelTicks<>();
+            level.fabricatedFluidTicks = new TickDomainsProductionPathTest.TestLevelTicks<>();
         }
         void fullCell(int cell, boolean full) {
             runtime.onChunkFullTransition(ChunkPos.pack(cell << 3, 0), full, null);

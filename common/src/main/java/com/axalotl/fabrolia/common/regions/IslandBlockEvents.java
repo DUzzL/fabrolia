@@ -10,7 +10,10 @@ import net.minecraft.world.level.ChunkPos;
 
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.Predicate;
 
@@ -174,15 +177,38 @@ public final class IslandBlockEvents {
         }
     }
 
-    /** Append replayed posts after the carried stash, retaining their original admission and FIFO order. */
+    /** Append the replay and any older shared admissions after the carried stash. */
     static void finishTopologyReplay(RegionizedServer rs, List<BlockEventData> events) {
         BlockEventQueueAccess acc = (BlockEventQueueAccess) rs.level;
         synchronized (acc.fabrolia$blockEventLock()) {
+            var pending = acc.fabrolia$pendingBlockEventIdentities();
+            var shared = acc.fabrolia$blockEvents();
+            IdentityHashMap<IslandRegistry.PIsland, BlockEventData> through = new IdentityHashMap<>();
+            Set<BlockEventData> replay = Collections.newSetFromMap(new IdentityHashMap<>());
             for (BlockEventData event : events) {
-                if (acc.fabrolia$pendingBlockEventIdentities().get(event) != event) continue;
+                if (pending.get(event) != event) continue;
                 IslandRegistry.PIsland owner = rs.asyncActive ? ownerIsland(rs, event) : null;
-                if (owner == null) acc.fabrolia$blockEvents().add(event);
-                else owner.stashNextUnitEvent(event);
+                if (owner == null) {
+                    shared.add(event);
+                } else {
+                    replay.add(event);
+                    through.put(owner, event);
+                }
+            }
+            // The admission set orders the two queues without re-admitting either. Leave each newer suffix alone.
+            if (through.isEmpty()) return;
+            for (BlockEventData event : pending) {
+                boolean replayed = replay.contains(event);
+                if (!replayed && !shared.contains(event)) continue;
+                IslandRegistry.PIsland owner = ownerIsland(rs, event);
+                BlockEventData tail = through.get(owner);
+                if (tail == null) continue;
+                if (!replayed) shared.remove(event);
+                owner.stashNextUnitEvent(event);
+                if (event == tail) {
+                    through.remove(owner);
+                    if (through.isEmpty()) break;
+                }
             }
         }
     }
