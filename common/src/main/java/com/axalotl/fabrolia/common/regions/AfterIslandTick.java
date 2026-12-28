@@ -67,7 +67,19 @@ public final class AfterIslandTick {
         IslandRegistry.PIsland owner = runtime == null || !runtime.asyncActive ? null : runtime.islandOwnerOfChunk(chunkKey);
         boolean take = owner != null && !runtime.currentThreadHoldsAllClaims()
                 && !IslandCommands.mainHolds(owner) && !IslandCommands.mainFenceOwns(owner);
-        if (take && !IslandCommands.tryMainClaim(owner, "C2ME unload")) return false;
+        if (take) {
+            try {
+                if (!IslandCommands.tryMainClaim(owner, "C2ME unload")) return false;
+            } catch (Throwable failure) {
+                // Completion has not entered; retire FlowSched's observer before the fatal escapes.
+                try {
+                    onClaimFailure.accept(failure);
+                } catch (Throwable notification) {
+                    FailStops.mergeFailure(failure, notification);
+                }
+                throw failure;
+            }
+        }
         try {
             // The previous light wait may predate the last unit's changes.
             if (OwedLight.tellOfChunk(level, chunkKey)) return false;
