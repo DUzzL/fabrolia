@@ -50,7 +50,7 @@ final class CommandMainPublicationFailStopWiringTest {
                 "private static void showGeneralStats(");
         assertTrue(recording.contains("RegionScheduler.callSuccessBooleanIfHealthy(() -> TickStats.startRecording("),
                 "a recording may not start past a peer W");
-        assertTrue(recording.contains("ticks, () -> showEntityStats(source, topCount, true, ticks))"),
+        assertTrue(recording.contains("ticks, recording -> showEntityStats(source, topCount, recording))"),
                 "the report is the recording's own end");
         assertFalse(recording.contains("server.execute("), "nothing may poll for the end of a recording");
 
@@ -68,17 +68,13 @@ final class CommandMainPublicationFailStopWiringTest {
         int scanCut = entity.indexOf("RegionScheduler.runSuccessBodyIfHealthy(() -> {",
                 scanEntry);
         int scan = entity.indexOf("server.getAllLevels().forEach", scanCut);
-        int resetCut = entity.indexOf("RegionScheduler.runSuccessBodyIfHealthy",
-                scan + 1);
-        int reset = entity.indexOf("resetEntityTickStats()", resetCut);
-        int replyCut = entity.indexOf("RegionScheduler.runSuccessBodyIfHealthy", reset + 1);
+        int replyCut = entity.indexOf("RegionScheduler.runSuccessBodyIfHealthy", scan + 1);
         // The reply is a system message: sendSuccess is dropped for players
         // while the sendCommandFeedback gamerule is off.
         int reply = entity.indexOf("source.sendSystemMessage", replyCut);
         assertTrue(entityPublishCut >= 0 && entityExecute > entityPublishCut
                         && scanEntry > entityExecute && scanCut > scanEntry && scan > scanCut
-                        && resetCut > scan && reset > resetCut
-                        && replyCut > reset && reply > replyCut,
-                "scan, reset and reply must not collapse into one post-W continuation");
+                        && replyCut > scan && reply > replyCut,
+                "scan and reply must not collapse into one post-W continuation");
     }
 }
