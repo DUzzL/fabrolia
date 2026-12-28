@@ -320,6 +320,19 @@ class FunctionOrderRulesTest {
     }
 
     @Test
+    void aScheduledReaderMustFollowTheLoopEvenWithoutATickTag() {
+        FunctionPlan plan = new FunctionPlanFixture()
+                .function("p:loop", "execute as @e[type=marker] run tag @s add ready", "schedule function p:loop 1t")
+                .function("p:read", "execute if entity @e[type=marker,tag=ready] run say ready")
+                .function("p:other", "scoreboard players add #independent n 1")
+                .function("p:start", "schedule function p:loop 2t", "schedule function p:read 2t",
+                        "schedule function p:other 2t").plan();
+        islands(plan, "p:loop");
+        assertFalse(plan.looseTimer(Identifier.parse("p:read"), false));
+        assertTrue(plan.looseTimer(Identifier.parse("p:other"), false));
+    }
+
+    @Test
     void loopsOfEveryTickFollowTheSameRules() {
         FunctionPlan plan = pack("p:reset")
                 .function("p:reset", "scoreboard players set @a used 0")
