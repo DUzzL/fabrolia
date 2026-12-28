@@ -1,6 +1,7 @@
 package com.axalotl.fabrolia.common.mixin.server;
 
 import com.axalotl.fabrolia.common.ParallelProcessor;
+import com.axalotl.fabrolia.common.compat.OtherModOptions;
 import com.axalotl.fabrolia.common.config.FabroliaConfig;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
@@ -788,6 +789,13 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
 
     @Unique
     private static @Nullable ChunkAccess fabrolia$fromHolder(@Nullable ChunkAccess chunk, ChunkStatus status) {
+        return fabrolia$earlyFull ? fabrolia$registeredChunk(chunk, status) : chunk;
+    }
+
+    @Unique private static final boolean fabrolia$earlyFull = OtherModOptions.modernFixPublishesFullEarly();
+
+    @Unique
+    private static @Nullable ChunkAccess fabrolia$registeredChunk(@Nullable ChunkAccess chunk, ChunkStatus status) {
         // ModernFix completes FULL before post-load. A worker writing there would lose scheduled
         // ticks. The fluid container is installed last; an older chunk at this position doesn't count.
         if (status == ChunkStatus.FULL && chunk instanceof LevelChunk full

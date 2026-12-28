@@ -1,5 +1,6 @@
 package com.axalotl.fabrolia.common.compat;
 
+import com.axalotl.fabrolia.common.platform.PlatformUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.spongepowered.asm.mixin.extensibility.IMixinConfigPlugin;
@@ -30,9 +31,15 @@ public final class OtherModOptions {
         return applies("com.ishland.vmp.mixins.VMPMixinPlugin", "com.ishland.vmp.mixins." + mixin);
     }
 
+    public static boolean modernFixPublishesFullEarly() {
+        return PlatformUtils.isModLoaded("modernfix") && applies("org.embeddedt.modernfix.core.ModernFixMixinPlugin",
+                "org.embeddedt.modernfix.common.mixin.bugfix.chunk_deadlock.ChunkMapLoadMixin"
+                        + (PlatformUtils.isModLoaded("neoforge") ? "_NeoForge" : ""));
+    }
+
     /**
      * Mixin creates and loads the plugins of all configs before it applies the first mixin, so the settings are
-     * there; both plugins keep them in static fields and look at the mixin's name only. A plugin that cannot be
+     * there; these plugins keep them in static fields and look at the mixin's name only. A plugin that cannot be
      * asked (a version that moved it) counts as "applies", the normal case.
      */
     private static boolean applies(String plugin, String mixin) {

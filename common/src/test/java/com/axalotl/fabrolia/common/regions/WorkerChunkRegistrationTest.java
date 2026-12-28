@@ -20,6 +20,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReferenceArray;
 
 import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.allocate;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.method;
 import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.set;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
@@ -49,15 +50,16 @@ class WorkerChunkRegistrationTest {
 
         var check = new FutureTask<Void>(() -> {
             for (String name : new String[]{"fabrolia$extractReady", "fabrolia$extractCompleted"}) {
-                var probe = ServerChunkCacheMixin.class.getDeclaredMethod(name, ChunkHolder.class, ChunkStatus.class);
-                probe.setAccessible(true);
-                lane.containers.clear();
-                assertNull(probe.invoke(null, holder, full), name);
-                lane.containers.put(pos.pack(), new LevelChunkTicks<>());
-                assertNull(probe.invoke(null, holder, full), "previous occupant at the same position");
-                lane.containers.put(pos.pack(), ticks);
-                assertSame(chunk, probe.invoke(null, holder, full));
+                var probe = method(ServerChunkCacheMixin.class, name, ChunkHolder.class, ChunkStatus.class);
+                assertSame(chunk, probe.invoke(null, holder, full), "without ModernFix the holder is enough");
             }
+
+            var checked = method(ServerChunkCacheMixin.class, "fabrolia$registeredChunk", ChunkAccess.class, ChunkStatus.class);
+            assertNull(checked.invoke(null, chunk, full));
+            lane.containers.put(pos.pack(), new LevelChunkTicks<>());
+            assertNull(checked.invoke(null, chunk, full), "previous occupant at the same position");
+            lane.containers.put(pos.pack(), ticks);
+            assertSame(chunk, checked.invoke(null, chunk, full));
             return null;
         });
         new RegionWorkerThread(check, "registration").start();
