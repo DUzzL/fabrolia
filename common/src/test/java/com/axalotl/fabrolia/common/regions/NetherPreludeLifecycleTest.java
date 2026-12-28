@@ -63,6 +63,25 @@ class NetherPreludeLifecycleTest {
     }
 
     @Test
+    void anAgedEntityUnloadStillYieldsToANetherPrelude() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            IslandRegistry.PIsland destination = fixture.island(fixture.destination);
+            Object token = fixture.notice(destination);
+            Object manager = new Object();
+            var attempt = IslandUnitAdmission.beginEntityUnloadAttempt(manager, 0L, true);
+            try {
+                assertFalse(IslandUnitAdmission.saveUnderMainClaim(manager, 0L, destination, () -> true));
+                assertTrue(IslandUnitAdmission.entityUnloadOwnershipYielded(attempt));
+                assertFalse(destination.unitClaim.get());
+                fixture.clearNotice(token);
+                assertTrue(IslandUnitAdmission.saveUnderMainClaim(manager, 0L, destination, () -> true));
+            } finally {
+                IslandUnitAdmission.endEntityUnloadAttempt(attempt);
+            }
+        }
+    }
+
+    @Test
     void sourceUnloadRemovesTerminalHeadPriorityFromItsSurvivingDestination() throws Exception {
         try (Fixture fixture = new Fixture()) {
             IslandRegistry.PIsland destination = fixture.island(fixture.destination);

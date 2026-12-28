@@ -70,8 +70,16 @@ public final class IslandUnitAdmission {
         boolean saved = false;
         Throwable failure = null;
         try {
-            if (entityUnloadSaveMayClaim(manager, chunkPos, owner.submitQueued.get())) saved = save.getAsBoolean();
-            else noteEntityUnloadOwnershipYield(manager, chunkPos);
+            // Unlike an ordinary Main claim, an optional save must still yield to an incoming transfer.
+            boolean transferPending;
+            synchronized (owner.unitAdmissionLock) {
+                transferPending = NetherPortalTransfers.blocksAutonomousUnit(owner);
+            }
+            if (!transferPending && entityUnloadSaveMayClaim(manager, chunkPos, owner.submitQueued.get())) {
+                saved = save.getAsBoolean();
+            } else {
+                noteEntityUnloadOwnershipYield(manager, chunkPos);
+            }
         } catch (Throwable thrown) {
             failure = RegionScheduler.publishFatalAndSelectWinner(thrown);
         }
