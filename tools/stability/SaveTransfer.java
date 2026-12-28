@@ -64,7 +64,6 @@ public class SaveTransfer {
         if (owner == null) return;
         if (!server.saveEverything(true, true, true)) throw new AssertionError("no world saved");
         owner = null;
-        move.get(5, TimeUnit.SECONDS);
         var player = server.getPlayerList().getPlayers().getFirst();
         var file = server.getWorldPath(LevelResource.PLAYER_DATA_DIR).resolve(player.getStringUUID() + ".dat");
         var inventory = NbtIo.readCompressed(file, NbtAccounter.unlimitedHeap());

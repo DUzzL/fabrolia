@@ -24,7 +24,9 @@ def run(server):
     server.wait_ticks(20)
     for i, destination in enumerate(('chest', 'player'), 1):
         Path('transfer').touch()
-        server.until(lambda: server.log.read_text().count('DIAMOND saved') == i, 'save after ' + destination)
+        # A unit stopped by the save may need another Main tick before its player can run.
+        server.until(lambda: server.log.read_text().count('DIAMOND saved') == i and
+                     server.log.read_text().count('DIAMOND transfer') == i, 'save and transfer to ' + destination)
         server.observe(destination, 'DIAMOND transfer to ' + destination in server.log.read_text(), True)
 
 
