@@ -1,6 +1,11 @@
 package com.axalotl.fabrolia.common.regions;
 
+import com.axalotl.fabrolia.common.mixin.commands.TimerQueueMixin;
+import com.axalotl.fabrolia.common.testsupport.TestUnsafe;
 import net.minecraft.resources.Identifier;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.world.level.timers.FunctionCallback;
+import net.minecraft.world.level.timers.TimerQueue;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -317,6 +322,25 @@ class FunctionOrderRulesTest {
         assertFalse(plan.looseTimer(Identifier.parse("p:unknown"), false));
         assertTrue(plan.notes.contains("Scheduled functions that must follow the tick functions (all of these run on Main"
                 + " in their ticks): p:second, #p:group"), String.join("\n", plan.notes));
+    }
+
+    @Test
+    void aDormantLoopDoesNotFenceAnIndependentDueLoop() throws Exception {
+        FunctionPlan plan = new FunctionPlanFixture()
+                .function("p:d", "execute as @e[type=marker] run tag @s add ready", "schedule function p:d 1t")
+                .function("p:e", "execute as @a run scoreboard players add @s hits 1", "schedule function p:e 1t")
+                .function("p:read", "execute if entity @e[type=marker,tag=ready] run say ready")
+                .function("p:start", "schedule function p:d 3t", "schedule function p:e 2t",
+                        "schedule function p:read 2t").plan();
+        islands(plan, "p:d", "p:e");
+        TimerQueue<MinecraftServer> queue = new TimerQueue<>();
+        TimerQueueMixin<MinecraftServer> timers = new TimerQueueMixin<>() {};
+        TestUnsafe.set(TimerQueueMixin.class, timers, "queue", TestUnsafe.get(TimerQueue.class, queue, "queue"));
+        queue.schedule("p:e", 2, new FunctionCallback(Identifier.parse("p:e")));
+        queue.schedule("p:read", 2, new FunctionCallback(Identifier.parse("p:read")));
+        queue.schedule("p:d", 3, new FunctionCallback(Identifier.parse("p:d")));
+        assertFalse(timers.fabrolia$orderedFunctionDue(plan, 2), "the timer reads only the dormant loop's tag");
+        assertTrue(timers.fabrolia$orderedFunctionDue(plan, 3), "both the tag writer and reader are now due");
     }
 
     @Test
