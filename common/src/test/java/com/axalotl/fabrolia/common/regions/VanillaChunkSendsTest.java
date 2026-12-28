@@ -4,17 +4,28 @@ import com.axalotl.fabrolia.common.regions.ChunkDelivery.St;
 import com.axalotl.fabrolia.common.regions.RegionPreparationRoutedCommandTest.Fixture;
 import com.axalotl.fabrolia.common.testsupport.TestUnsafe;
 import example.foreignmod.ForeignMod;
+import io.netty.channel.ChannelFutureListener;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+import net.minecraft.network.Connection;
+import net.minecraft.network.protocol.Packet;
+import net.minecraft.network.protocol.PacketFlow;
+import net.minecraft.network.protocol.game.ClientboundChunkBatchFinishedPacket;
+import net.minecraft.network.protocol.game.ClientboundChunkBatchStartPacket;
+import net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket;
 import net.minecraft.server.TickTask;
+import net.minecraft.server.level.ChunkHolder;
 import net.minecraft.server.level.ChunkMap;
+import net.minecraft.server.level.ChunkResult;
 import net.minecraft.server.level.ServerChunkCache;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.network.PlayerChunkSender;
+import net.minecraft.server.network.ServerCommonPacketListenerImpl;
 import net.minecraft.server.network.ServerGamePacketListenerImpl;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.LevelHeightAccessor;
 import net.minecraft.world.level.chunk.LevelChunk;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -25,6 +36,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -212,6 +224,57 @@ final class VanillaChunkSendsTest {
     }
 
     @Test
+    void unreadyNearestChunkConsumesTheVanillaBatchLimit() throws Exception {
+        try (World world = new World()) {
+            world.tracked(HOME_FAR);
+            world.tracked(HOME);
+            TestChunkMap map = (TestChunkMap) world.level.source.chunkMap;
+            var dependency = new CompletableFuture<Void>();
+            map.holders.get(HOME.pack()).addSendDependency(dependency);
+            var packets = new ArrayList<Packet<?>>();
+            var connection = new Connection(PacketFlow.SERVERBOUND) {
+                @Override
+                public void send(Packet<?> packet, ChannelFutureListener listener, boolean flush) {
+                    packets.add(packet);
+                }
+            };
+            TestUnsafe.set(ServerCommonPacketListenerImpl.class, world.player.connection, "connection", connection);
+
+            var vanilla = new PlayerChunkSender(false);
+            vanilla.markChunkPendingToSend(world.chunks.get(HOME.pack()));
+            vanilla.markChunkPendingToSend(world.chunks.get(HOME_FAR.pack()));
+            TestUnsafe.set(PlayerChunkSender.class, vanilla, "batchQuota", 1.0F);
+            var collect = TestUnsafe.method(PlayerChunkSender.class,
+                    "collectChunksToSend", ChunkMap.class, ChunkPos.class);
+
+            for (int pass = 0; pass < 3; pass++) {
+                @SuppressWarnings("unchecked")
+                List<LevelChunk> expected = (List<LevelChunk>) TestUnsafe.invoke(collect, vanilla, map, HOME);
+                sendSelection(world.player.connection, expected);
+                var vanillaPackets = List.copyOf(packets);
+                packets.clear();
+
+                VanillaChunkSends.sendBatch(world.player, world.level,
+                        body -> sendSelection(world.player.connection, body.chunks(1.0F)));
+                assertEquals(vanillaPackets, packets, "chunk batch " + pass + " must match vanilla");
+                packets.clear();
+                dependency.complete(null);
+            }
+        }
+    }
+
+    /** Packet construction is the loader's body; the selector and recipient connection are real. */
+    private static void sendSelection(ServerGamePacketListenerImpl listener, List<LevelChunk> chunks) {
+        if (chunks.isEmpty()) return;
+        listener.send(ClientboundChunkBatchStartPacket.INSTANCE);
+        for (LevelChunk chunk : chunks) {
+            ChunkPos pos = chunk.getPos();
+            listener.send(new ClientboundLevelChunkWithLightPacket(pos.x(), pos.z(), null, null));
+        }
+        listener.send(new ClientboundChunkBatchFinishedPacket(chunks.size()));
+    }
+
+    @Test
     void aFailureOfTheModGoesOutLikeInVanillaAndTheClaimsAreGivenBack() throws Exception {
         try (World world = new World()) {
             world.sent(OTHER);
@@ -251,7 +314,7 @@ final class VanillaChunkSendsTest {
         World() throws Exception {
             f.pool.start();
             TestChunkMap map = TestUnsafe.allocate(TestChunkMap.class);
-            map.chunks = chunks;
+            map.holders = new HashMap<>();
             level.source = TestUnsafe.allocate(ServerChunkCache.class);
             TestUnsafe.set(ServerChunkCache.class, level.source, "chunkMap", map);
             Long2ObjectOpenHashMap<EpochDomain> cells = new Long2ObjectOpenHashMap<>();
@@ -284,6 +347,10 @@ final class VanillaChunkSendsTest {
             chunk.localLevel = level;
             chunk.position = pos;
             chunks.put(pos.pack(), chunk);
+            var holder = new ChunkHolder(pos, 32, LevelHeightAccessor.create(0, 16), null, null, null);
+            TestUnsafe.set(ChunkHolder.class, holder, "tickingChunkFuture",
+                    CompletableFuture.completedFuture(ChunkResult.of(chunk)));
+            ((TestChunkMap) level.source.chunkMap).holders.put(pos.pack(), holder);
             ChunkDelivery.track(player, chunk);
             return session.records.get(pos.pack());
         }
@@ -338,12 +405,15 @@ final class VanillaChunkSendsTest {
     }
 
     private static final class TestChunkMap extends ChunkMap {
-        Map<Long, TestChunk> chunks;
+        Map<Long, ChunkHolder> holders;
 
         private TestChunkMap() {
             super(null, null, null, null, null, null, null, null, null, null, 0, false);
         }
-        @Override public LevelChunk getChunkToSend(long key) { return chunks.get(key); }
+        @Override public LevelChunk getChunkToSend(long key) {
+            ChunkHolder holder = holders.get(key);
+            return holder == null ? null : holder.getChunkToSend();
+        }
     }
 
     private static final class TestChunk extends LevelChunk {
