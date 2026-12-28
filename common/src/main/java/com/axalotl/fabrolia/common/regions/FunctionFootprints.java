@@ -305,7 +305,10 @@ final class FunctionFootprints {
                 FunctionIR.Node operation = command.arg("operation");
                 if (lits.get(2).equals("set")) {
                     addFake(command.arg("targets"), command.arg("objective"));
-                } else if (operation != null && operation.text().equals("=")) {
+                } else if (operation != null && operation.text().equals("=")
+                        && textOf(command.arg("source")).startsWith("#")
+                        && textOf(command.arg("sourceObjective")).equals(textOf(command.arg("targetObjective")))) {
+                    // An empty selector or missing source objective leaves the old target intact.
                     addFake(command.arg("targets"), command.arg("targetObjective"));
                 }
             }
