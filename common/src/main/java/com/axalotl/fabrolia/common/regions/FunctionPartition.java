@@ -449,7 +449,10 @@ public abstract class FunctionPartition {
         protected List<Entity> candidates() {
             ArrayList<Entity> out = new ArrayList<>(2);
             root.getSelfAndPassengers().forEach(e -> {
-                if (live(e) && !RestingEntities.holds(e)) out.add(e);
+                // One lagging member does not make a newborn passenger owe a pass.
+                if (live(e) && !RestingEntities.holds(e) && ((FunctionPassMark) e).fabrolia$functionPassOwed()) {
+                    out.add(e);
+                }
             });
             return out;
         }

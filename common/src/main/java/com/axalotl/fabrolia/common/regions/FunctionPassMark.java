@@ -11,10 +11,12 @@ import java.util.concurrent.atomic.AtomicLong;
 public interface FunctionPassMark {
 
     long OWED = 0L;
+    /** A normal head can claim a new entity, but there is no older tick to catch up. */
+    long FRESH = Long.MAX_VALUE;
 
     enum Claim { NEW, SAME, TAKEN }
 
-    /** Move {@code OWED -> passId}; SAME when this exact pass already holds it. */
+    /** Claim a fresh or owed entity; SAME when this exact pass already holds it. */
     Claim fabrolia$claimFunctionPass(long passId);
 
     Claim fabrolia$claimRestingPass(long passId);
@@ -25,7 +27,7 @@ public interface FunctionPassMark {
     /** Tick boundary: the next interval owes a pass again. */
     void fabrolia$functionPassTick();
 
-    /** Whether no pass took this entity since its last tick (plain read). */
+    /** Whether the entity has ticked and no pass has taken it since (plain read). */
     boolean fabrolia$functionPassOwed();
 
     /**
@@ -38,6 +40,10 @@ public interface FunctionPassMark {
 
     static Claim claim(AtomicLong mark, long passId) {
         long observed = mark.get();
+        if (observed == FRESH) {
+            observed = mark.compareAndExchange(FRESH, passId);
+            if (observed == FRESH) return Claim.NEW;
+        }
         if (observed == OWED) observed = mark.compareAndExchange(OWED, passId);
         if (observed == OWED) return Claim.NEW;
         return observed == passId ? Claim.SAME : Claim.TAKEN;
@@ -52,6 +58,7 @@ public interface FunctionPassMark {
     }
 
     static void restingEnds(AtomicLong mark) {
-        if (mark.get() > OWED) mark.set(OWED);
+        long observed = mark.get();
+        if (observed > OWED && observed != FRESH) mark.set(OWED);
     }
 }
