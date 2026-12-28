@@ -3,10 +3,10 @@ package com.axalotl.fabrolia.common.regions;
 import net.minecraft.server.level.ServerPlayer;
 
 import java.util.Comparator;
-import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Set;
+import java.util.TreeSet;
 
 /**
  * Immutable copy of {@code PlayerList.players}, republished by Main after every
@@ -28,13 +28,14 @@ public final class FunctionPlayerSnapshot {
     public static void publish(List<ServerPlayer> live) {
         List<ServerPlayer> copy = List.copyOf(live);
         IdentityHashMap<ServerPlayer, Integer> rank = new IdentityHashMap<>(copy.size() * 2);
-        HashSet<String> names = new HashSet<>(copy.size() * 2);
+        // ScoreHolderArgument resolves literal names through PlayerList.getPlayerByName.
+        Set<String> names = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
         for (int i = 0; i < copy.size(); i++) {
             ServerPlayer p = copy.get(i);
             rank.put(p, i);
             names.add(p.getScoreboardName());
         }
-        current = new Snapshot(copy, rank, Set.copyOf(names));
+        current = new Snapshot(copy, rank, names);
     }
 
     public static List<ServerPlayer> players() {
