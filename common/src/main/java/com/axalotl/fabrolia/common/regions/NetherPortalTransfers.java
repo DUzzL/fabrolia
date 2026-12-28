@@ -493,10 +493,8 @@ public final class NetherPortalTransfers {
      * keeps Main's pace counts; unlike there also one held for Main's pending rebuild, because a held tick
      * runs that rebuild ({@code RegionScheduler.rebuildPendingTopologyWhileHeld}).
      *
-     * <p>{@code keepsPace} reads the island's cells for temporal sessions, and without the claims a rebuild
-     * can rewrite them. With sessions on the level an unclaimed check therefore answers
-     * {@code unclaimedAnswer}. A session added right after that test still reaches the cells unclaimed; closing
-     * this needs copy-on-write cells.
+     * <p>With temporal sessions on the level, defer the definitive pacing decision to the
+     * claimed check, when session remapping and the destination's ownership agree.
      */
     private static boolean behind(IslandRegistry.PIsland owner, ServerLevel destination, long through,
                                   boolean claimed, boolean unclaimedAnswer) {

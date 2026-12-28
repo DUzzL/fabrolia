@@ -1169,8 +1169,9 @@ public final class TemporalControl {
     public static boolean isCoherent(RegionizedServer rs, IslandRegistry.PIsland island) {
         List<Session> sessions = rs.temporalSessions;
         if (sessions.isEmpty()) return false;
+        LongOpenHashSet cells = island.cells;
         for (Session s : sessions) {
-            if (s.coherent && intersects(s.cells, island.cells)) return true;
+            if (s.coherent && intersects(s.cells, cells)) return true;
         }
         return false;
     }
@@ -1269,30 +1270,28 @@ public final class TemporalControl {
         long best = 0;
         List<Session> sessions = rs.temporalSessions;
         if (!sessions.isEmpty()) {
+            LongOpenHashSet cells = island.cells;
             for (Session s : sessions) {
                 // A pinned island always runs at the wall rate.
-                if (s.coherent && intersects(s.cells, island.cells)) {
+                if (s.coherent && intersects(s.cells, cells)) {
                     return 50_000_000L;
                 }
-                if (s.rateNanos > best && intersects(s.cells, island.cells)) best = s.rateNanos;
+                if (s.rateNanos > best && intersects(s.cells, cells)) best = s.rateNanos;
             }
         }
         return best != 0 ? best : globalIslandTargetNanos;
     }
 
     public static boolean isSprinting(RegionizedServer rs, IslandRegistry.PIsland island) {
-        if (isCoherent(rs, island)) return false; // pinned: sprint sessions inert
-
         List<Session> sessions = rs.temporalSessions;
-        if (sessions.isEmpty()) {
-            return false;
-        }
+        if (sessions.isEmpty()) return false;
+        LongOpenHashSet cells = island.cells;
+        boolean sprinting = false;
         for (Session s : sessions) {
-            if (s.sprintRemaining.get() > 0 && intersects(s.cells, island.cells)) {
-                return true;
-            }
+            if (s.coherent && intersects(s.cells, cells)) return false;
+            if (!sprinting && s.sprintRemaining.get() > 0 && intersects(s.cells, cells)) sprinting = true;
         }
-        return false;
+        return sprinting;
     }
 
     /** The part of a unit's completion that can fail, done before the unit publishes anything. */

@@ -50,7 +50,8 @@ public final class IslandRegistry {
 
     public static final class PIsland {
         public final long id;
-        public final LongOpenHashSet cells = new LongOpenHashSet(8);
+        /** Main replaces the core membership; unclaimed readers may finish using the previous set. */
+        public volatile LongOpenHashSet cells = new LongOpenHashSet(0);
         /** Logical tick (shadow in sync mode, real in async mode; single writer, volatile for readers). */
         public volatile long logicalTick;
         public volatile long lagNanos;
@@ -672,10 +673,8 @@ public final class IslandRegistry {
             LongArrayList bfs = bfsIslands.get(i);
             Long2LongOpenHashMap votes = new Long2LongOpenHashMap();
             votes.defaultReturnValue(0);
-            LongOpenHashSet cells = new LongOpenHashSet(bfs.size());
             for (int m = 0; m < bfs.size(); m++) {
                 long cell = bfs.getLong(m);
-                cells.add(cell);
                 long prior = cellToIsland.get(cell);
                 if (prior >= 0) votes.addTo(prior, 1);
             }
@@ -706,7 +705,7 @@ public final class IslandRegistry {
                 BirthClock.noteBirth(birthLead);
                 if (ClockTrace.ENABLED) ClockTrace.birth(String.valueOf(dim), best, gameTime, birthLead);
                 if (restarted < 0) {
-                    logEvent(gameTime, "BORN", best, new long[0], cells.size(), "new populated area");
+                    logEvent(gameTime, "BORN", best, new long[0], bfs.size(), "new populated area");
                 } else {
                     // New identity moves timers onto the new clock via assignDomain, preserving delays.
                     PIsland from = islands.get(restarted);
@@ -714,7 +713,7 @@ public final class IslandRegistry {
                     born.alias = from.alias;
                     born.backlogSkippedNanos = from.backlogSkippedNanos;
                     born.domain.adoptTickIdentityFrom(from.domain);
-                    logEvent(gameTime, "RESTART", best, contributors.toLongArray(), cells.size(),
+                    logEvent(gameTime, "RESTART", best, contributors.toLongArray(), bfs.size(),
                             "clock back on the server's tick");
                 }
             } else if (contributors.size() > 1) {
@@ -729,7 +728,7 @@ public final class IslandRegistry {
                         CouplingGroups.noteMergeClock(survivor.logicalTick - gone.logicalTick);
                     }
                 }
-                logEvent(gameTime, "MERGE", best, merged, cells.size(), "cell adjacency (≤2-cell gap closed)");
+                logEvent(gameTime, "MERGE", best, merged, bfs.size(), "cell adjacency (≤2-cell gap closed)");
             }
             chosen[i] = best;
         }
@@ -785,12 +784,15 @@ public final class IslandRegistry {
                 p = new PIsland(id, gameTime);
                 islands.put(id, p);
             }
-            p.cells.clear();
-            for (int m = 0; m < bfsIslands.get(i).size(); m++) {
-                long cell = bfsIslands.get(i).getLong(m);
-                p.cells.add(cell);
+            LongArrayList bfs = bfsIslands.get(i);
+            LongOpenHashSet before = p.cells;
+            boolean changed = before.size() != bfs.size();
+            for (int m = 0; m < bfs.size(); m++) {
+                long cell = bfs.getLong(m);
+                changed = changed || !before.contains(cell);
                 cellToIsland.put(cell, id);
             }
+            if (changed) p.cells = new LongOpenHashSet(bfs);
         }
         var it = islands.long2ObjectEntrySet().fastIterator();
         while (it.hasNext()) {
