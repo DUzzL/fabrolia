@@ -1,6 +1,7 @@
 package com.axalotl.fabrolia.common.regions;
 
 import com.axalotl.fabrolia.common.mixin.server.MinecraftServerMixin;
+import com.axalotl.fabrolia.common.save.AsyncSaveWriter;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
@@ -19,11 +20,16 @@ import net.minecraft.world.item.Items;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.entity.ChestBlockEntity;
 import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.Isolated;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.nio.file.Path;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.Executor;
 
 import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.*;
 import static org.junit.jupiter.api.Assertions.*;
@@ -61,12 +67,47 @@ class SaveTransferTest {
         }
     }
 
+    @Test
+    void thePreviousPlayerWriteRunsBeforeTheWorldSaveStopsTheIslands() throws Exception {
+        try (var f = new RegionPreparationRoutedCommandTest.Fixture()) {
+            var server = allocate(SavingServer.class);
+            server.list = allocate(SavingPlayers.class);
+            server.list.island = f.island;
+            set(PlayerList.class, server.list, "players", List.of());
+            server.chest = new ChestBlockEntity(BlockPos.ZERO, Blocks.CHEST.defaultBlockState());
+            server.from = server.to = server.chest;
+
+            var writer = AsyncSaveWriter.INSTANCE;
+            writer.awaitAll();
+            var scheduled = new ArrayDeque<Runnable>();
+            var previousExecutor = get(AsyncSaveWriter.class, writer, "executor");
+            set(AsyncSaveWriter.class, writer, "executor", (Executor) scheduled::add);
+            try {
+                Path file = Path.of("players/data/save-transfer-test.dat");
+                var oldWriteSawStoppedIsland = new ArrayList<Boolean>();
+                writer.submit(file, () -> oldWriteSawStoppedIsland.add(f.island.mainInterest()
+                        || f.island.unitClaim.get()));
+                server.list.beforeSnapshots = () -> writer.submit(file, () -> {});
+                var save = method(MinecraftServerMixin.class, "fabrolia$saveFromIslandTick",
+                        boolean.class, boolean.class, boolean.class, Operation.class);
+                Operation<Boolean> vanilla = args -> server.saveEverything((boolean) args[0], (boolean) args[1], (boolean) args[2]);
+                assertEquals(true, invoke(save, new MinecraftServerMixin(), true, false, false, vanilla));
+                assertEquals(List.of(false), oldWriteSawStoppedIsland, "old player I/O must finish before the cut");
+            } finally {
+                while (!scheduled.isEmpty()) scheduled.remove().run();
+                set(AsyncSaveWriter.class, writer, "executor", previousExecutor);
+            }
+        }
+    }
+
     private static class SavingPlayers extends DedicatedPlayerList {
         IslandRegistry.PIsland island;
         ItemStack saved;
+        Runnable beforeSnapshots;
         private SavingPlayers() { super(null, null, null); }
 
         @Override public void saveAll() {
+            if (beforeSnapshots != null) beforeSnapshots.run();
             var group = IslandSaveGroup.open(List.of(island), owner -> owner);
             try {
                 super.saveAll();
