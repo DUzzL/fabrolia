@@ -22,9 +22,14 @@ import net.minecraft.world.entity.ai.Brain;
 import net.minecraft.world.entity.animal.golem.CopperGolem;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.BaseCommandBlock;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.gamerules.GameRules;
 import net.minecraft.world.phys.Vec2;
 import net.minecraft.world.phys.Vec3;
+import net.minecraft.world.ticks.LevelChunkTicks;
+import net.minecraft.world.ticks.ScheduledTick;
+import net.minecraft.world.ticks.TickPriority;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.Isolated;
@@ -1681,6 +1686,39 @@ class RegionPreparationRoutedCommandTest {
         @Override public BlockPos fabrolia$openCopperContainerPos() { return null; }
     }
 
+    @Test
+    void routedCommandsSeeTheComparatorOnlyUntilItsCollectedTickRuns() throws Exception {
+        try (Fixture f = new Fixture()) {
+            f.pool.start();
+            var ticks = new TickDomainsProductionPathTest.TestLevelTicks<Block>();
+            var container = new LevelChunkTicks<Block>();
+            var comparator = new BlockPos(2, 64, 1);
+            container.schedule(new ScheduledTick<>(Blocks.COMMAND_BLOCK, comparator.west(), 40, TickPriority.NORMAL, 1));
+            container.schedule(new ScheduledTick<>(Blocks.COMPARATOR, comparator, 40, TickPriority.NORMAL, 2));
+            container.schedule(new ScheduledTick<>(Blocks.COMMAND_BLOCK, comparator.east(), 40, TickPriority.NORMAL, 3));
+            ticks.containers.put(0L, container);
+            ticks.next.put(0L, 40L);
+            var seen = new java.util.ArrayList<Boolean>();
+            var failure = new AtomicReference<Throwable>();
+            var command = new CommandBlock(null, "execute in minecraft:overworld run setblock 1 64 1 redstone_block");
+            runOnIsland(f, "scheduled commands", 40, () -> {
+                ScheduledTickSliceRegistryTest.runSliceCaptured(ticks, LongArrayList.of(0L), 40, (pos, type) -> {
+                    if (type == Blocks.COMMAND_BLOCK) {
+                        IslandCommands.routeCommandBlock(command, f.level, () -> {
+                            assertSame(f.main, Thread.currentThread());
+                            seen.add(IslandScheduledTicks.willTickCollected(ticks, comparator, Blocks.COMPARATOR));
+                            return true;
+                        });
+                    }
+                }, failure);
+                return true;
+            }, null);
+            assertNull(failure.get());
+            assertEquals(List.of(true, false), seen);
+            assertNull(IslandScheduledTicks.willTickCollected(ticks, comparator, Blocks.COMPARATOR));
+        }
+    }
+
     private static boolean routeFromIslandUnit(Fixture f, String command,
                                                java.util.function.BooleanSupplier body) throws Exception {
         return routeFromIslandUnit(f, command, 0L, body);
@@ -1704,6 +1742,13 @@ class RegionPreparationRoutedCommandTest {
     private static boolean routeFromIslandUnit(Fixture f, CommandBlock block, long unitGameTime,
                                                java.util.function.BooleanSupplier body, Runnable waitingMainTurn) throws Exception {
         String command = block == null ? null : block.getCommand();
+        return runOnIsland(f, command, unitGameTime, () -> command == null
+                ? IslandCommands.routeFencedIslandBody(f.runtime, f.island, "routed-clock-regression", body)
+                : IslandCommands.routeCommandBlock(block, f.level, body), waitingMainTurn);
+    }
+
+    private static boolean runOnIsland(Fixture f, String command, long unitGameTime,
+                                       java.util.function.BooleanSupplier work, Runnable waitingMainTurn) throws Exception {
         CountDownLatch done = new CountDownLatch(1);
         AtomicReference<Boolean> result = new AtomicReference<>();
         AtomicReference<Throwable> failure = new AtomicReference<>();
@@ -1716,10 +1761,7 @@ class RegionPreparationRoutedCommandTest {
                 f.island.noteClaim("routed-command-regression");
                 f.island.domain.unitGameTime = unitGameTime;
                 worker.currentDomain = f.island.domain;
-                result.set(command == null
-                        ? IslandCommands.routeFencedIslandBody(f.runtime, f.island,
-                                "routed-clock-regression", body)
-                        : IslandCommands.routeCommandBlock(block, f.level, body));
+                result.set(work.getAsBoolean());
             } catch (Throwable problem) {
                 failure.set(problem);
             } finally {
