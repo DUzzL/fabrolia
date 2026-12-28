@@ -233,6 +233,37 @@ class BlockEventPendingParityTest {
     }
 
     @Test
+    void heldHeadCannotOvertakeThePreviousTailAtMainPartition() throws Exception {
+        for (boolean repost : List.of(false, true)) {
+            try (Fixture f = new Fixture(true)) {
+                routed(f.island, () -> f.post(0)); // Tail of the previous unit.
+                IslandBlockEvents.beginUnitCapture(f.island);
+                try {
+                    f.post(1);
+                    f.post(2);
+                } finally {
+                    IslandBlockEvents.endUnitCapture(f.level); // Scheduled admission refused.
+                }
+                assertTrue(IslandBlockEvents.runPartitioned(f.level));
+                assertFalse(IslandBlockEvents.enqueue(f.level, f.event(1)));
+                IslandBlockEvents.beginUnitCapture(f.island);
+                try {
+                    if (repost) {
+                        f.clear(1);
+                        f.post(1);
+                    }
+                    f.post(3);
+                    IslandBlockEvents.runIslandEvents(f.runtime, f.island, f.island.domain);
+                } finally {
+                    IslandBlockEvents.endUnitCapture(f.level);
+                }
+                assertEquals(repost ? List.of(0, 2, 1, 3) : List.of(0, 1, 2, 3), f.level.ran);
+                assertTrue(f.level.pending.isEmpty());
+            }
+        }
+    }
+
+    @Test
     void abortedCaptureRetainsItsUnconsumedRolloverExactlyOnce() throws Exception {
         try (Fixture f = new Fixture(true)) {
             IslandBlockEvents.beginUnitCapture(f.island);
