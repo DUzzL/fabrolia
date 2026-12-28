@@ -64,7 +64,8 @@ public final class IslandRegistry {
             LongOpenHashSet next = cells.clone();
             next.clear();
             for (int i = 0; i < bfs.size(); i++) next.add(bfs.getLong(i));
-            publishedBfsOrder = bfs.toLongArray();
+            // Growth may rehash collisions in a different order from the next refill at full capacity.
+            publishedBfsOrder = bfs.size() > cells.size() ? null : bfs.toLongArray();
             cells = next;
         }
         /** Logical tick (shadow in sync mode, real in async mode; single writer, volatile for readers). */

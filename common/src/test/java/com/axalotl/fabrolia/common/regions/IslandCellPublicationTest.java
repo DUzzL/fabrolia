@@ -6,6 +6,7 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
+import java.util.Random;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
 
@@ -51,6 +52,34 @@ class IslandCellPublicationTest {
         registry.applyRebuildCells(List.of(LongArrayList.of(9, 7, 5, 4)), 101L);
         assertEquals(LongArrayList.of(7, 5, 4, 9),
                 memo.resolveCells(island.cells.iterator(), 4, cell -> true).ordered(), "the new BFS order wins collisions");
+    }
+
+    @Test
+    void growthAndIdenticalRefillsKeepTheOriginalChunkPassOrder() {
+        var random = new Random(26_04L);
+        for (int trial = 0; trial < 16; trial++) {
+            var registry = new IslandRegistry();
+            var memo = new NaturalSpawnChunks.Memo();
+            var original = new LongOpenHashSet(8);
+            var bfs = new LongArrayList();
+            for (int step = 0; step < 100; step++) {
+                if (step == 0 || step > 1 && random.nextBoolean()) {
+                    int size = step == 0 ? 13 : 1 + random.nextInt(256);
+                    bfs.clear();
+                    for (int i = 0; i < size; i++) bfs.add(i);
+                    if (step > 1) java.util.Collections.shuffle(bfs, random);
+                }
+
+                // The original registry cleared the survivor's table and inserted one key at a time.
+                original.clear();
+                for (int i = 0; i < bfs.size(); i++) original.add(bfs.getLong(i));
+                registry.applyRebuildCells(List.of(bfs), step + 1L);
+                var cells = registry.byCell(0L).cells;
+                var ordered = memo.resolveCells(cells.iterator(), cells.size(), cell -> true).ordered();
+                assertEquals(new LongArrayList(original.iterator()), ordered,
+                        "chunk pass after trial " + trial + ", step " + step);
+            }
+        }
     }
 
     @Test
