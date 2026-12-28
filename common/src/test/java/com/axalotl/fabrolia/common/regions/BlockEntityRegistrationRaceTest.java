@@ -89,11 +89,9 @@ class BlockEntityRegistrationRaceTest {
             // The same-island registration ticks before Main has folded it.
             IslandBlockEntityTicks.tickIslandCells(f.level, f.runtime, f.island);
             assertEquals(1, late.ticks);
-            assertTrue(f.island.carryBes.contains(late));
             IslandBlockEntityTicks.preUnitMaintenance(f.level, f.runtime);
             IslandBlockEntityTicks.tickIslandCells(f.level, f.runtime, f.island);
             assertEquals(2, late.ticks, "folded and carried ticker must not tick twice");
-            assertFalse(f.island.carryBes.contains(late));
             assertTrue(f.level.blockEntityTickers.contains(late));
             IslandBlockEntityTicks.setTickingBlockEntities(f.level, false);
             f.level.tickBlockEntities();
@@ -240,41 +238,72 @@ class BlockEntityRegistrationRaceTest {
         }
     }
 
-    @Test
-    void rebuildTakesTickedButUnfoldedWrappersBeforeNewOnes() throws Exception {
-        try (Fixture f = new Fixture()) {
-            CounterTicker moving = new CounterTicker(new BlockPos(1, 64, 1), f.level.lock);
-            CounterTicker fresh = new CounterTicker(new BlockPos(2, 64, 1), f.level.lock);
-            f.island.carryBes.add(moving);
-            f.island.pendingUnitBes.add(fresh);
-            ArrayList<TickingBlockEntity> taken = new ArrayList<>();
-            f.island.takeFreshBes(taken);
-            assertEquals(java.util.List.of(moving, fresh), taken);
-            assertTrue(f.island.carryBes.isEmpty());
-            assertTrue(f.island.pendingUnitBes.isEmpty());
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void aMovingPistonKeepsTickingAcrossTwoCutsBeforeTheNextFold(boolean ownerless) throws Exception {
+        try (Fixture f = new Fixture(); var active = enableTopology(f)) {
+            assertPistonProgressAcrossTwoCuts(f, ownerless);
         }
     }
 
     @ParameterizedTest
-    @ValueSource(booleans = {true, false})
-    void aMovingPistonKeepsTickingAcrossTwoCutsBeforeTheNextFold(boolean ownerless) throws Exception {
-        try (Fixture f = new Fixture()) {
-            MinecraftServer server = TestUnsafe.allocate(DedicatedServer.class);
-            TestUnsafe.setUnchecked(MinecraftServer.class, server, "serverThread", Thread.currentThread());
-            TestUnsafe.setUnchecked(MinecraftServer.class, server, "tickRateManager", f.level.rate);
-            TestUnsafe.setUnchecked(MinecraftServer.class, server, "levels", Map.of(Level.OVERWORLD, f.level));
-            f.level.server = server;
-            f.level.fabricatedBlockTicks = new TickDomainsProductionPathTest.TestLevelTicks<>();
-            f.level.fabricatedFluidTicks = new TickDomainsProductionPathTest.TestLevelTicks<>();
-            var active = TestUnsafe.field(RegionScheduler.class, "active");
-            boolean wasActive = active.getBoolean(null);
-            active.setBoolean(null, true);
-            try {
-                assertPistonProgressAcrossTwoCuts(f, ownerless);
-            } finally {
-                active.setBoolean(null, wasActive);
-            }
+    @ValueSource(booleans = {false, true})
+    void rejoiningTickerKeepsItsOrderWithATickerThatStayedOwned(boolean lostFirst) throws Exception {
+        try (Fixture f = new Fixture(); var active = enableTopology(f)) {
+            enterCell(f, 0);
+            enterCell(f, 2);
+            f.runtime.rebuildIslandsIfDirty();
+            var firstOwner = f.runtime.islandOwnerOfChunk(0L);
+            long leavingChunk = ChunkPos.pack(2 << 2, 0);
+            assertSame(firstOwner, f.runtime.islandOwnerOfChunk(leavingChunk));
+            IslandBlockEntityTicks.preUnitMaintenance(f.level, f.runtime);
+
+            List<String> ran = new ArrayList<>();
+            CounterTicker retained = new CounterTicker(new BlockPos(1, 64, 1), f.level.lock);
+            CounterTicker rejoining = new CounterTicker(new BlockPos(129, 64, 1), f.level.lock);
+            retained.body = () -> ran.add("retained");
+            rejoining.body = () -> ran.add("rejoining");
+            FutureTask<Void> registration = new FutureTask<>(() -> {
+                f.register(lostFirst ? rejoining : retained);
+                f.register(lostFirst ? retained : rejoining);
+                return null;
+            });
+            RegionWorkerThread worker = new RegionWorkerThread(registration, "ordered-tickers");
+            worker.currentDomain = firstOwner.domain;
+            worker.start();
+            registration.get(5, TimeUnit.SECONDS);
+
+            f.runtime.onChunkFullTransition(leavingChunk, false, null);
+            f.level.gameTime += 100;
+            f.runtime.rebuildIslandsIfDirty();
+            assertNull(f.runtime.islandOwnerOfChunk(leavingChunk));
+            enterCell(f, 2);
+            f.runtime.rebuildIslandsIfDirty();
+            var rejoined = f.runtime.islandOwnerOfChunk(leavingChunk);
+            assertSame(firstOwner, rejoined);
+
+            IslandBlockEntityTicks.tickIslandCells(f.level, f.runtime, rejoined);
+            var expected = lostFirst ? List.of("rejoining", "retained") : List.of("retained", "rejoining");
+            assertEquals(expected, ran, "a global interval must not reorder two registrations from one unit");
+            ran.clear();
+            IslandBlockEntityTicks.preUnitMaintenance(f.level, f.runtime);
+            IslandBlockEntityTicks.tickIslandCells(f.level, f.runtime, rejoined);
+            assertEquals(expected, ran, "the regular fold keeps the same order and runs each wrapper once");
         }
+    }
+
+    private static AutoCloseable enableTopology(Fixture f) throws Exception {
+        MinecraftServer server = TestUnsafe.allocate(DedicatedServer.class);
+        TestUnsafe.setUnchecked(MinecraftServer.class, server, "serverThread", Thread.currentThread());
+        TestUnsafe.setUnchecked(MinecraftServer.class, server, "tickRateManager", f.level.rate);
+        TestUnsafe.setUnchecked(MinecraftServer.class, server, "levels", Map.of(Level.OVERWORLD, f.level));
+        f.level.server = server;
+        f.level.fabricatedBlockTicks = new TickDomainsProductionPathTest.TestLevelTicks<>();
+        f.level.fabricatedFluidTicks = new TickDomainsProductionPathTest.TestLevelTicks<>();
+        var active = TestUnsafe.field(RegionScheduler.class, "active");
+        boolean wasActive = active.getBoolean(null);
+        active.setBoolean(null, true);
+        return () -> active.setBoolean(null, wasActive);
     }
 
     private static void assertPistonProgressAcrossTwoCuts(Fixture f, boolean ownerless) throws Exception {

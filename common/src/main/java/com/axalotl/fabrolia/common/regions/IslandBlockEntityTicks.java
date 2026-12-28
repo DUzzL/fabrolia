@@ -191,16 +191,13 @@ public final class IslandBlockEntityTicks {
         // them into beCells mid-unit. Drain fresh into carryBes, skip carried wrappers during the
         // cell pass (recording seen), and tick them once at the tail until a cell pass observes them
         // (keeps fast-paced islands ticking fresh BEs every unit even before Main folds).
-        ArrayList<TickingBlockEntity> fresh = island.drainPendingUnitBes();
-        ArrayList<TickingBlockEntity> pendingTail = island.carryBes;
-        if (fresh != null) {
-            pendingTail.addAll(fresh);
-        }
+        island.foldPendingUnitBes();
+        var pendingTail = island.carryBes;
         Set<TickingBlockEntity> pendingSet = null;
         Set<TickingBlockEntity> seen = null;
         if (!pendingTail.isEmpty()) {
             pendingSet = Collections.newSetFromMap(new IdentityHashMap<>());
-            pendingSet.addAll(pendingTail);
+            for (var receipt : pendingTail) pendingSet.add(receipt.ticker());
             seen = Collections.newSetFromMap(new IdentityHashMap<>());
         }
         ArrayList<BlockEntityTickerList> unitLists = new ArrayList<>(keys.length);
@@ -214,17 +211,12 @@ public final class IslandBlockEntityTicks {
         tickMerged(rs, unitLists, rs.unitRemovedBes, tickable, pendingSet, seen);
         if (!pendingTail.isEmpty()) {
             // Drop carried wrappers whose chunk was reassigned to another island on rebuild.
-            pendingTail.removeIf(t -> {
-                if (t.isRemoved()) return true;
-                BlockPos tp = t.getPos();
-                if (tp == null) return false; // posless stub: keep
-                return rs.islandOwnerOfChunk(ChunkPos.pack(tp)) != island;
-            });
-            if (!pendingTail.isEmpty()) {
-                tickSlice(pendingTail, rs.unitRemovedBes, tickable, null, null);
+            pendingTail.removeIf(p -> p.ticker().isRemoved() || rs.islandOwnerOfCell(p.cellKey()) != island);
+            for (var receipt : pendingTail) {
+                tickOne(receipt.ticker(), rs.unitRemovedBes, tickable, null, null);
             }
             final Set<TickingBlockEntity> seenF = seen;
-            pendingTail.removeIf(t -> t.isRemoved() || (seenF != null && seenF.contains(t)));
+            pendingTail.removeIf(p -> p.ticker().isRemoved() || (seenF != null && seenF.contains(p.ticker())));
         }
     }
 
