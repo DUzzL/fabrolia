@@ -29,8 +29,6 @@ final class FunctionFootprint {
 
     /** One piece of state. The name {@code *} stands for every name of the family, the family {@code *} for everything. */
     record Key(String family, String name) {
-        static final Key EVERYTHING = new Key(ANY, ANY);
-
         Key {
             if (family.equals(STORAGE) || family.equals(ADVANCEMENT)) name = id(name);
         }

@@ -90,10 +90,9 @@ final class FunctionFootprints {
          * Returns why the line cannot run island-by-island without changing cross-island effects, or null.
          */
         String dependsOnItself(Set<Key> scratch) {
-            // The blocks beside an entity are not those at a fixed place, and code nobody can look into says nothing.
+            // Nearby blocks are distinct from fixed blocks. An opaque call can change any selector.
             Set<Key> ignored = new HashSet<>(scratch);
             ignored.add(BLOCK);
-            ignored.add(Key.EVERYTHING);
             for (int i = 0; i < conditions.size(); i++) {
                 FunctionFootprint condition = conditions.get(i);
                 if (sameBlocks(condition, command)) return "it changes blocks that both its condition and its command use";
