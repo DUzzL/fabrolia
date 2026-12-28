@@ -79,6 +79,7 @@ class RestingEntitiesTest {
         Mob here = rest(8.5), there = rest(FAR);
 
         assertEquals(List.of(here), island.open(1, false).entities);
+        f.island.domain.unitGameTime++;
         assertEquals(List.of(here), island.open(2, false).entities, "nobody ticks it: every head takes it");
         assertEquals(List.of(there), other.open(3, false).entities);
         assertTrue(island.owns(here));
@@ -93,7 +94,9 @@ class RestingEntitiesTest {
         island.open(1, false);
 
         assertEquals(FunctionPassMark.Claim.NEW, mob.fabrolia$claimRestingPass(-8), "Main ran the functions of this tick");
+        f.island.domain.unitGameTime++;
         assertTrue(island.open(2, false).isEmpty());
+        f.island.domain.unitGameTime++;
         assertEquals(List.of(mob), island.open(3, false).entities);
     }
 
@@ -201,16 +204,19 @@ class RestingEntitiesTest {
         private final AtomicLong mark = new AtomicLong();
         private final EntityTickLease lease = new EntityTickLease();
         private RestingEntities.Spot spot;
+        private long restingHead = Long.MIN_VALUE;
         private long key = NO_REGION;
 
         Mob(ServerLevel level) { super(EntityTypes.MARKER, level); }
 
+        @Override public long fabrolia$restingHead() { return restingHead; }
+        @Override public void fabrolia$restingHead(long tick) { restingHead = tick; }
         @Override public RestingEntities.Spot fabrolia$restingSpot() { return spot; }
         @Override public void fabrolia$restingSpot(RestingEntities.Spot spot) { this.spot = spot; }
         @Override public Claim fabrolia$claimFunctionPass(long id) { return FunctionPassMark.claim(mark, id); }
         @Override public Claim fabrolia$claimRestingPass(long id) { return FunctionPassMark.claimResting(mark, id); }
         @Override public void fabrolia$restingEnds() { FunctionPassMark.restingEnds(mark); }
-        @Override public void fabrolia$functionPassTick() { mark.set(OWED); }
+        @Override public void fabrolia$functionPassTick() { restingHead = Long.MIN_VALUE; mark.set(OWED); }
         @Override public boolean fabrolia$functionPassOwed() { return mark.get() == OWED; }
         @Override public long fabrolia$visibleOrder() { return getId(); }
         @Override public void fabrolia$visibleOrder(long number) {}

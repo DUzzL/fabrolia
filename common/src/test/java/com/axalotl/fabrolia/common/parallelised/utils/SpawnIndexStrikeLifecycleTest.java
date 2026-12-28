@@ -481,6 +481,7 @@ class SpawnIndexStrikeLifecycleTest {
      *  is implemented here: an eligible monster at chunk 0. */
     private static final class LedgerZombie extends Cow implements SpawnCensus.Ledger, RestingEntities.Rests {
         RestingEntities.Spot restingSpot;
+        long restingHead = Long.MIN_VALUE;
         Object lock;
         ServerLevel trackedLevel;
         long chunk;
@@ -511,6 +512,8 @@ class SpawnIndexStrikeLifecycleTest {
         @Override public boolean isAlwaysTicking() { return alwaysTicking; }
         @Override public BlockPos blockPosition() { return position; }
         @Override public ChunkPos chunkPosition() { return ChunkPos.containing(position); }
+        @Override public long fabrolia$restingHead() { return restingHead; }
+        @Override public void fabrolia$restingHead(long tick) { restingHead = tick; }
         @Override public RestingEntities.Spot fabrolia$restingSpot() { return restingSpot; }
         @Override public void fabrolia$restingSpot(RestingEntities.Spot spot) { restingSpot = spot; }
         @Override public boolean isPersistenceRequired() { return false; }
