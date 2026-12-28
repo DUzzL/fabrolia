@@ -41,7 +41,7 @@ public class ScoreboardSave {
         } finally {
             prior.complete(null);
         }
-        storage.saveAndJoin();
+        ((CompletableFuture<?>) chain.get(storage)).get(10, java.util.concurrent.TimeUnit.SECONDS);
         var path = server.getWorldPath(LevelResource.DATA).resolve("minecraft/scoreboard.dat");
         var root = NbtIo.readCompressed(path, NbtAccounter.unlimitedHeap());
         var ops = server.registryAccess().createSerializationContext(NbtOps.INSTANCE);
