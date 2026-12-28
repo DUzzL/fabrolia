@@ -214,7 +214,7 @@ public final class FunctionPlanner {
             }
         }
 
-        // Vanilla runs the timers of a tick after its tick functions (IslandFunctionHead.beginTickFunctions).
+        // A timer on Main can overtake both tick roots and earlier loop callbacks.
         Set<String> loose = new HashSet<>();
         List<String> bound = new ArrayList<>();
         for (Draft d : islands) if (d.partitioned && d.role == FunctionPlan.Role.LOOP) timers.remove(d.id.toString());
@@ -223,8 +223,10 @@ public final class FunctionPlanner {
             for (Identifier id : members(sources, timer)) touched.addAll(footprints.of(id));
             boolean apart = true;
             for (Draft d : islands) {
-                if (!d.partitioned || d.role != FunctionPlan.Role.TICK) continue;
-                for (DraftLine dl : d.lines) apart &= dl.touched.dependsOn(touched, scratch) == null;
+                if (!d.partitioned) continue;
+                for (DraftLine dl : d.lines) {
+                    if (dl.touched != null) apart &= dl.touched.dependsOn(touched, scratch) == null;
+                }
             }
             (apart ? loose : bound).add(timer);
         }

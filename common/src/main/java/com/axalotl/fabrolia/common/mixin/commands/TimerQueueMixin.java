@@ -119,12 +119,17 @@ public abstract class TimerQueueMixin<T> implements IslandFunctionHead.Timers {
     public boolean fabrolia$orderedFunctionDue(FunctionPlan plan, long time) {
         TimerQueue.Event<T> head = this.queue.peek();
         if (head == null || head.triggerTime() > time) return false;
+        boolean islandWork = plan.anyPartitionedTickRoot();
+        boolean ordered = false;
         for (TimerQueue.Event<T> event : this.queue) {
             if (event.triggerTime() > time) continue;
-            if (event.callback() instanceof FunctionCallback fc && !plan.looseTimer(fc.functionId(), false)
-                    || event.callback() instanceof FunctionTagCallback tag && !plan.looseTimer(tag.tagId(), true)) {
-                return true;
+            if (event.callback() instanceof FunctionCallback fc) {
+                if (plan.partitionedLoop(fc.functionId()) != null) islandWork = true;
+                else if (!plan.looseTimer(fc.functionId(), false)) ordered = true;
+            } else if (event.callback() instanceof FunctionTagCallback tag && !plan.looseTimer(tag.tagId(), true)) {
+                ordered = true;
             }
+            if (islandWork && ordered) return true;
         }
         return false;
     }

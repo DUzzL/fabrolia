@@ -121,7 +121,7 @@ public final class IslandFunctionHead {
      */
     public static boolean beginTickFunctions(FunctionPlan plan, MinecraftServer server) {
         born = null;
-        boolean whole = plan.anyPartitionedTickRoot()
+        boolean whole = (!plan.loops.isEmpty() || plan.anyPartitionedTickRoot())
                 && ((Timers) server.getScheduledEvents())
                         .fabrolia$orderedFunctionDue(plan, server.overworld().getGameTime() + 1L);
         wholeTick = whole ? server.getTickCount() : Long.MIN_VALUE;
