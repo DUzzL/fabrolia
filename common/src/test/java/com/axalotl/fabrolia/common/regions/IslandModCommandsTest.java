@@ -60,6 +60,12 @@ final class IslandModCommandsTest {
     }
 
     @Test
+    void aSlotConditionCanUnpackAnUnopenedLootChestBeforeSendingTheMessage() {
+        assertFalse(stays("execute if items block 2048 64 0 container.* minecraft:diamond run say found", true));
+        assertFalse(stays("execute unless items block 2048 64 0 container.* minecraft:diamond run say missing", true));
+    }
+
+    @Test
     void whateverCanReachFartherGoesToMain() {
         for (String command : List.of("give @a minecraft:stone", "give Steve minecraft:stone", "clear @a",
                 "effect give @e[distance=..5] minecraft:speed", "xp add @p 5", "tag @e add x",
