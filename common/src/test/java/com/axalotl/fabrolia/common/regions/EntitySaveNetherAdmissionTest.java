@@ -102,17 +102,33 @@ class EntitySaveNetherAdmissionTest {
     }
 
     @Test
-    void theSaveRunsUnderAClaimOfMainsOwn() throws Exception {
+    void anUnloadListenerCanFenceTheWorldWithoutGivingAwayTheSaveClaim() throws Exception {
         try (Fixture fixture = new Fixture()) {
             fixture.releaseClaim();
-
-            // An unload listener of another mod may take a fence or this claim again.
             assertTrue(IslandUnitAdmission.saveUnderMainClaim(fixture.manager, 0L, fixture.owner, () -> {
                 assertTrue(IslandCommands.mainHolds(fixture.owner), "a listener would wait for this claim");
-                return true;
+                assertFalse(IslandCommands.mainClaimScoped(fixture.owner));
+                assertTrue(IslandCommands.quiesceAllExcept(null));
+                IslandCommands.releaseAllExcept();
+                return fixture.owner.unitClaim.get() && IslandCommands.mainHolds(fixture.owner);
             }));
-
             assertFalse(fixture.owner.unitClaim.get());
+            assertFalse(IslandCommands.mainHoldsAnyClaim());
+        }
+    }
+
+    @Test
+    void aThrowingUnloadListenerStopsTheServerAndReleasesTheClaim() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            fixture.releaseClaim();
+            IllegalStateException broken = new IllegalStateException("unload listener");
+            assertSame(broken, assertThrows(IllegalStateException.class, () ->
+                    IslandUnitAdmission.saveUnderMainClaim(fixture.manager, 0L, fixture.owner, () -> {
+                        throw broken;
+                    })));
+            assertSame(broken, RegionScheduler.workerFailureOrNull());
+            assertFalse(fixture.owner.unitClaim.get());
+            assertFalse(IslandCommands.mainHoldsAnyClaim());
         }
     }
 
