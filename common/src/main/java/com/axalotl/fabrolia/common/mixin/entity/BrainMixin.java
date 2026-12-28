@@ -2,6 +2,7 @@ package com.axalotl.fabrolia.common.mixin.entity;
 
 import com.axalotl.fabrolia.api.utils.AtomicMemoryStorage;
 import com.axalotl.fabrolia.common.regions.CopperContainerFootprint;
+import com.axalotl.fabrolia.common.utils.RunningBehaviorMarks;
 import com.axalotl.fabrolia.common.utils.JobSiteRivals;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
@@ -15,8 +16,6 @@ import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.ai.Brain;
 import net.minecraft.world.entity.ai.behavior.Behavior;
 import net.minecraft.world.entity.ai.behavior.BehaviorControl;
-import net.minecraft.world.entity.ai.behavior.GateBehavior;
-import net.minecraft.world.entity.ai.behavior.OneShot;
 import net.minecraft.world.entity.ai.memory.MemoryModuleType;
 import net.minecraft.world.entity.ai.memory.MemorySlot;
 import net.minecraft.world.entity.schedule.Activity;
@@ -30,7 +29,6 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -38,29 +36,10 @@ import java.util.Set;
 @Mixin(value = Brain.class, priority = 1500)
 public class BrainMixin<E extends LivingEntity> implements CopperContainerFootprint.RetainedTarget {
 
-    // Flattened (activity, behaviors[], mayRun[]) snapshot in vanilla iteration order (priority, activity, insertion).
-    // Rebuilt lazily after addActivity/removeAllBehaviors; activeActivities and STOPPED status stay live.
-    // A behavior only begins to run in tryStart, so one without mayRun is not asked: most belong to idle activities.
+    // Flattened (activity, behaviors[], marks[]) snapshot in vanilla iteration order.
+    // Rebuilt lazily after addActivity/removeAllBehaviors; activity and status stay live.
     @Unique
     private volatile Object[] fabrolia$flatBehaviors;
-
-    // Whether the starts since the last look at the running behaviors went through fabrolia$startEachFlat.
-    @Unique
-    private boolean fabrolia$startsSeen;
-
-    // Behaviors whose status is their own business are asked every tick.
-    @Unique
-    private static final ClassValue<Boolean> fabrolia$PLAIN_STATUS = new ClassValue<>() {
-        @Override
-        protected Boolean computeValue(Class<?> type) {
-            try {
-                Class<?> owner = type.getMethod("getStatus").getDeclaringClass();
-                return owner == Behavior.class || owner == OneShot.class || owner == GateBehavior.class;
-            } catch (NoSuchMethodException e) {
-                return false;
-            }
-        }
-    };
 
     @Shadow
     @Final
@@ -72,12 +51,23 @@ public class BrainMixin<E extends LivingEntity> implements CopperContainerFootpr
 
     @Inject(method = "addActivity*", at = @At("RETURN"))
     private void fabrolia$invalidateFlatOnAdd(CallbackInfo ci) {
-        fabrolia$flatBehaviors = null;
+        fabrolia$invalidateFlat();
     }
 
     @Inject(method = "removeAllBehaviors", at = @At("RETURN"))
     private void fabrolia$invalidateFlatOnClear(CallbackInfo ci) {
+        fabrolia$invalidateFlat();
+    }
+
+    @Unique
+    private void fabrolia$invalidateFlat() {
+        Object[] old = fabrolia$flatBehaviors;
         fabrolia$flatBehaviors = null;
+        if (old != null) {
+            for (int i = 1; i < old.length; i += 3) {
+                RunningBehaviorMarks.unbind((BehaviorControl<?>[]) old[i], (int[]) old[i + 1]);
+            }
+        }
     }
 
     @WrapMethod(method = "startEachNonRunningBehavior")
@@ -88,15 +78,11 @@ public class BrainMixin<E extends LivingEntity> implements CopperContainerFootpr
             if (this.activeActivities.contains((Activity) flat[i])) {
                 @SuppressWarnings("unchecked")
                 var behaviors = (BehaviorControl<? super E>[]) flat[i + 1];
-                boolean[] mayRun = (boolean[]) flat[i + 2];
-                for (int j = 0; j < behaviors.length; j++) {
-                    if (behaviors[j].getStatus() != Behavior.Status.STOPPED || behaviors[j].tryStart(level, body, time)) {
-                        mayRun[j] = true;
-                    }
+                for (var behavior : behaviors) {
+                    if (behavior.getStatus() == Behavior.Status.STOPPED) behavior.tryStart(level, body, time);
                 }
             }
         }
-        fabrolia$startsSeen = true;
     }
 
     @Unique
@@ -106,11 +92,10 @@ public class BrainMixin<E extends LivingEntity> implements CopperContainerFootpr
             ArrayList<Object> tmp = new ArrayList<>();
             for (var byActivity : this.availableBehaviorsByPriority.values()) {
                 for (var entry : byActivity.entrySet()) {
+                    var behaviors = entry.getValue().toArray(new BehaviorControl<?>[0]);
                     tmp.add(entry.getKey());
-                    tmp.add(entry.getValue().toArray(new BehaviorControl<?>[0]));
-                    boolean[] mayRun = new boolean[entry.getValue().size()];
-                    Arrays.fill(mayRun, true);
-                    tmp.add(mayRun);
+                    tmp.add(behaviors);
+                    tmp.add(RunningBehaviorMarks.bind(behaviors));
                 }
             }
             flat = tmp.toArray();
@@ -145,17 +130,16 @@ public class BrainMixin<E extends LivingEntity> implements CopperContainerFootpr
             Brain<E> self, Operation<List<BehaviorControl<? super E>>> original) {
         Object[] flat = fabrolia$flat();
         ObjectArrayList<BehaviorControl<? super E>> running = new ObjectArrayList<>();
-        boolean askAll = !fabrolia$startsSeen;
-        fabrolia$startsSeen = false;
         for (int i = 1, n = flat.length; i < n; i += 3) {
             @SuppressWarnings("unchecked")
             var behaviors = (BehaviorControl<? super E>[]) flat[i];
-            boolean[] mayRun = (boolean[]) flat[i + 1];
+            int[] marks = (int[]) flat[i + 1];
             for (int j = 0; j < behaviors.length; j++) {
-                if (!mayRun[j] && !askAll) continue;
-                boolean runs = behaviors[j].getStatus() == Behavior.Status.RUNNING;
-                if (runs) running.add(behaviors[j]);
-                mayRun[j] = runs || !fabrolia$PLAIN_STATUS.get(behaviors[j].getClass());
+                int state = RunningBehaviorMarks.state(marks, j);
+                if ((state & 1) == 0) continue;
+                var behavior = behaviors[j];
+                if (behavior.getStatus() == Behavior.Status.RUNNING) running.add(behavior);
+                else RunningBehaviorMarks.observedStopped(marks, j, state);
             }
         }
         return running;

@@ -49,6 +49,7 @@
     "entity.AttributeMapMixin",
     "entity.BeeMixin",
     "entity.BeehiveBlockEntityBeeMixin",
+    "entity.BehaviorRunningMarkMixin",
     "entity.BrainMixin",
     "entity.CombatTrackerMixin",
     "entity.CopperGolemMixin",
