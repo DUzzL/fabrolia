@@ -1047,22 +1047,21 @@ public final class RegionizedServer {
         long cell = pos == null || fabroliaIsMainOnlyTicker(ticker) ? Long.MIN_VALUE : beCellKeyFor(pos);
         var receipt = new PendingBeAdd(ticker, cell, nextBeAdmission++);
         boolean pendingOverflow = pendingBeAdds.offer(receipt);
-        // Route same-tick BE additions by position (not creating context) so a same-island BE ticks this unit
-        // like vanilla, while cross-island/frontier/posless BEs wait for the fold and tick with their owner.
-        if (asyncActive && cell != Long.MIN_VALUE
-                && Thread.currentThread() instanceof RegionWorkerThread w) {
-            Region cur = w.currentRegion;
-            EpochDomain d = cur != null ? cur.domain : w.currentDomain;
-            IslandRegistry.PIsland p = d != null ? d.owner : null;
-            if (p != null && islandOwnerOfCell(cell) == p) {
-                synchronized (p.pendingUnitBes) {
-                    p.pendingUnitBes.add(receipt);
-                }
-            }
+        if (pendingOverflow) beCellsValid = false;
+        if (!asyncActive || cell == Long.MIN_VALUE) return;
+        IslandRegistry.PIsland owner = islandOwnerOfCell(cell);
+        if (owner == null) return;
+        // A command on Main can still be part of the parked owner's current unit.
+        if (Thread.currentThread() instanceof RegionWorkerThread worker) {
+            Region cur = worker.currentRegion;
+            EpochDomain domain = cur != null ? cur.domain : worker.currentDomain;
+            if (domain != owner.domain) return;
+        } else if (!currentThreadHoldsAllClaims() && !IslandCommands.mainHolds(owner)
+                && !IslandCommands.mainFenceOwns(owner)) {
+            return;
         }
-        // The bounded queue dropped its backlog.
-        if (pendingOverflow) {
-            beCellsValid = false;
+        synchronized (owner.pendingUnitBes) {
+            owner.pendingUnitBes.add(receipt);
         }
     }
 

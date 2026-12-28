@@ -195,11 +195,12 @@ public final class IslandBlockEntityTicks {
                 ? null : Collections.newSetFromMap(new IdentityHashMap<>());
         for (var receipt : pendingTail) unindexed.add(receipt.ticker());
         ArrayList<BlockEntityTickerList> unitLists = new ArrayList<>(keys.length);
-        var cells = rs.beCells;
-        for (long key : keys) {
-            BlockEntityTickerList cell = cells.get(key);
-            if (cell != null && !cell.isEmpty()) {
-                unitLists.add(cell);
+        if (unindexed == null || keys.length == 1) {
+            collectUnitLists(rs, keys, unitLists);
+        } else {
+            // A fold between two cell reads could expose the later ticker but leave the earlier one at the tail.
+            synchronized (registryLock(level)) {
+                collectUnitLists(rs, keys, unitLists);
             }
         }
         tickMerged(rs, unitLists, rs.unitRemovedBes, tickable, unindexed);
@@ -388,6 +389,14 @@ public final class IslandBlockEntityTicks {
             return true;
         } finally {
             setTickingBlockEntities(level, false);
+        }
+    }
+
+    private static void collectUnitLists(RegionizedServer rs, long[] keys, ArrayList<BlockEntityTickerList> lists) {
+        var cells = rs.beCells;
+        for (long key : keys) {
+            BlockEntityTickerList cell = cells.get(key);
+            if (cell != null && !cell.isEmpty()) lists.add(cell);
         }
     }
 

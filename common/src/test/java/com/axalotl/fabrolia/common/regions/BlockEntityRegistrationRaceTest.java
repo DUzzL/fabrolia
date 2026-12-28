@@ -105,17 +105,20 @@ class BlockEntityRegistrationRaceTest {
         }
     }
 
-    @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
     void claimedMainRegistrationFollowsEarlierWorkerEvenBeforeFold(boolean fold) throws Exception {
         try (Fixture f = new Fixture()) {
             IslandBlockEntityTicks.preUnitMaintenance(f.level, f.runtime);
+            Region adjacent = f.runtime.regionizer().regionForChunk(ChunkPos.pack(4, 0));
+            adjacent.domain = f.island.domain;
+            f.island.cells.add(adjacent.gridKey);
             var order = new ArrayList<String>();
-            var first = new CounterTicker(new BlockPos(1, 64, 1), f.level.lock);
-            var second = new CounterTicker(new BlockPos(2, 64, 1), f.level.lock);
+            var first = new CounterTicker(new BlockPos(63, 64, 1), f.level.lock);
+            var second = new CounterTicker(new BlockPos(65, 64, 1), f.level.lock);
             first.body = () -> order.add("worker");
             second.body = () -> order.add("Main");
-            var registration = new java.util.concurrent.FutureTask<Void>(() -> f.register(first), null);
+            var registration = new FutureTask<Void>(() -> f.register(first), null);
             var worker = new RegionWorkerThread(registration, "register-first");
             worker.currentDomain = f.island.domain;
             worker.start();
@@ -132,11 +135,11 @@ class BlockEntityRegistrationRaceTest {
             }
             if (fold) IslandBlockEntityTicks.preUnitMaintenance(f.level, f.runtime);
             IslandBlockEntityTicks.tickIslandCells(f.level, f.runtime, f.island);
-            assertEquals(java.util.List.of("worker", "Main"), order);
+            assertEquals(List.of("worker", "Main"), order);
             order.clear();
             IslandBlockEntityTicks.preUnitMaintenance(f.level, f.runtime);
             IslandBlockEntityTicks.tickIslandCells(f.level, f.runtime, f.island);
-            assertEquals(java.util.List.of("worker", "Main"), order);
+            assertEquals(List.of("worker", "Main"), order);
         }
     }
 
