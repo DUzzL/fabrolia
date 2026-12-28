@@ -19,8 +19,8 @@ public final class IslandModCommands {
     /** Commands that only send packets, whomever they select. */
     private static final Set<String> MESSAGES = Set.of("particle", "playsound", "stopsound", "title", "tellraw",
             "msg", "tell", "w", "say", "me", "tm", "teammsg");
-    /** Parts of {@code execute} that write. Its conditions, positions and selectors only read. */
-    private static final List<String> EXECUTE_WRITES = List.of("store", "summon", "function");
+    /** Reading slots for an item condition can generate a container's loot. */
+    private static final List<String> EXECUTE_WRITES = List.of("store", "summon", "function", "items", "slots");
     /** Commands that change nothing but the entities they select. */
     private static final Set<String> SELECTED = Set.of("give", "clear", "effect", "xp", "experience", "attribute",
             "enchant", "tag");

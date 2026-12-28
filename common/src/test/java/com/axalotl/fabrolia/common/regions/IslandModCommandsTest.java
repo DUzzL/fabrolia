@@ -63,6 +63,7 @@ final class IslandModCommandsTest {
     void aSlotConditionCanUnpackAnUnopenedLootChestBeforeSendingTheMessage() {
         assertFalse(stays("execute if items block 2048 64 0 container.* minecraft:diamond run say found", true));
         assertFalse(stays("execute unless items block 2048 64 0 container.* minecraft:diamond run say missing", true));
+        assertFalse(stays("execute if slots block 2048 64 0 container.* run say found", true));
     }
 
     @Test
