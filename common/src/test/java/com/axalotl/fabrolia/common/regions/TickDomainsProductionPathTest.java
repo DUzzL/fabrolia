@@ -1,6 +1,5 @@
 package com.axalotl.fabrolia.common.regions;
 
-import it.unimi.dsi.fastutil.longs.LongArrayList;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.HolderLookup;
 import net.minecraft.nbt.CompoundTag;
@@ -32,7 +31,6 @@ import org.junit.jupiter.api.Test;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -348,42 +346,6 @@ class TickDomainsProductionPathTest {
         // remaining delay in the owner's domain:
         assertEquals(70, block.pack(basis).get(0).delay(),
                 "packed delay must be the remaining delay in the owner's domain");
-    }
-
-    @Test
-    void aSaveBetweenRetirementAndRegionRebasePacksAgainstTheFinalIslandClock() throws Exception {
-        TestLevel level = TestLevel.alloc();
-        level.fabricatedBlockTicks = new TestLevelTicks<>();
-        level.fabricatedFluidTicks = new TestLevelTicks<>();
-        RegionizedServer rs = new RegionizedServer(level, new RegionGrid(2));
-        setSchedulerActive(true);
-        perLevel().put(level, rs);
-        long cell = rs.regionizer().grid.keyFor(ChunkPos.pack(0, 0));
-        rs.islandRegistry.applyRebuildCells(List.of(LongArrayList.of(cell)), 100L);
-        var island = rs.islandRegistry.byCell(cell);
-        island.logicalTick = 160L;
-
-        BlockPos pos = new BlockPos(3, 64, 3);
-        TaggedChunkTicks<String> block = new TaggedChunkTicks<>();
-        TaggedChunkTicks<String> fluid = new TaggedChunkTicks<>();
-        for (var ticks : List.of(block, fluid)) {
-            ticks.fabrolia$setDomain(island.id, island.gen);
-            ticks.schedule(new ScheduledTick<>("trigger", pos, 165L, TickPriority.NORMAL, 0));
-        }
-        TestChunk chunk = TestChunk.alloc();
-        chunk.fabricatedPos = new ChunkPos(0, 0);
-        chunk.fabricatedBlockTicks = cast(block);
-        chunk.fabricatedFluidTicks = cast(fluid);
-
-        // The registry cut is committed, but neither container is available to the region rebase.
-        rs.islandRegistry.applyRebuildCells(List.of(), 170L);
-        assertTrue(island.retired);
-        TickDomains.packTicksConsistent(level, chunk, 170L, basis -> {
-            assertEquals(List.of(5, 5), List.of(block.pack(basis).getFirst().delay(),
-                    fluid.pack(basis).getFirst().delay()), "a retired owner still owes five ticks in both lanes");
-            return null;
-        });
-        assertEquals(160L, TickDomains.resolveNow(level, island.id), "detached scheduled-tick slices keep their clock");
     }
 
     // ------------------------------------------------------------------

@@ -524,6 +524,12 @@ public final class IslandRegistry {
 
         /** Owning level (set by RegionizedServer at domain assignment). */
         volatile ServerLevel level;
+        private boolean publishedTickDomain;
+
+        void bindTickDomain(ServerLevel level) {
+            this.level = level;
+            publishedTickDomain = true;
+        }
 
         public ServerLevel domainLevel() {
             return level;
@@ -802,8 +808,10 @@ public final class IslandRegistry {
             var e = it.next();
             if (!live.contains(e.getLongKey())) {
                 PIsland retired = e.getValue();
-                synchronized (retiredClocks) {
-                    retiredClocks.put(retired.id, retired.logicalTick);
+                if (retired.publishedTickDomain) {
+                    synchronized (retiredClocks) {
+                        retiredClocks.put(retired.id, retired.logicalTick);
+                    }
                 }
                 logEvent(gameTime, "RETIRE", retired.id, new long[0],
                         retired.cells.size(), "no populated cells left");

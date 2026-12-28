@@ -1382,7 +1382,7 @@ public final class RegionizedServer {
                 List<Region> members = result.get(ii).members();
                 IslandRegistry.PIsland p = members.isEmpty()
                         ? null : islandRegistry.byCell(members.get(0).gridKey);
-                if (p != null) p.level = level;
+                if (p != null) p.bindTickDomain(level);
             }
             // 1-cell frontier halo around each island's core shares its domain so edge mechanics
             // (fluids, fire, pistons) stay in-domain. haloCells tracks all closure cells, present or not: a region
