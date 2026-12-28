@@ -326,8 +326,9 @@ public class MinecraftServerMixin {
     @WrapMethod(method = "saveEverything(ZZZ)Z")
     private boolean fabrolia$saveFromIslandTick(
             boolean silent, boolean flush, boolean force, Operation<Boolean> original) {
-        if (IslandMainCall.inIslandTick()) {
-            return IslandMainCall.call("a save", () -> original.call(silent, flush, force), () -> true);
+        if (IslandMainCall.besideMain()) {
+            return IslandMainCall.call("a save",
+                    () -> fabrolia$saveFromIslandTick(silent, flush, force, original), IslandMainCall::inIslandTick);
         }
         return original.call(silent, flush, force);
     }

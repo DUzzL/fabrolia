@@ -169,6 +169,7 @@ class ForeignThreadHandoffTest {
             var players = new PlayerListMixin() {};
             set(PlayerListMixin.class, players, "server", f.server);
             set(PlayerListMixin.class, players, "playersByUUID", Map.of(player.getUUID(), player));
+            set(PlayerListMixin.class, players, "players", List.of(player));
             var writes = new ArrayList<Thread>();
             Operation<Void> write = args -> {
                 assertTrue(IslandCommands.mainHolds(f.island));
@@ -177,20 +178,34 @@ class ForeignThreadHandoffTest {
             };
             var save = TestUnsafe.method(PlayerListMixin.class, "fabrolia$ownerSafePlayerSave",
                     ServerPlayer.class, Operation.class);
-            var call = CompletableFuture.runAsync(() -> {
+            var saveAll = TestUnsafe.method(PlayerListMixin.class, "fabrolia$deferPlayerFileWrites", Operation.class);
+            Operation<Void> pass = args -> {
+                assertSame(f.main, Thread.currentThread());
                 try {
                     TestUnsafe.invoke(save, players, player, write);
                 } catch (Exception failure) {
                     throw new AssertionError(failure);
                 }
-            });
-            call.whenComplete((unused, failure) -> f.published.countDown());
-            assertTrue(f.published.await(5, TimeUnit.SECONDS));
-            TickTask task = f.tasks.poll();
-            if (task != null) task.run();
-            call.get(5, TimeUnit.SECONDS);
-            assertEquals(List.of(Thread.currentThread()), writes);
-            assertFalse(f.island.unitClaim.get());
+                return null;
+            };
+            for (boolean all : new boolean[] {false, true}) {
+                writes.clear();
+                var queue = new java.util.concurrent.LinkedBlockingQueue<TickTask>();
+                set(net.minecraft.util.thread.BlockableEventLoop.class, f.server, "pendingRunnables", queue);
+                var call = CompletableFuture.runAsync(() -> {
+                    try {
+                        if (all) TestUnsafe.invoke(saveAll, players, pass);
+                        else TestUnsafe.invoke(save, players, player, write);
+                    } catch (Exception failure) {
+                        throw new AssertionError(failure);
+                    }
+                });
+                TickTask task = queue.poll(5, TimeUnit.SECONDS);
+                if (task != null) task.run();
+                call.get(5, TimeUnit.SECONDS);
+                assertEquals(List.of(Thread.currentThread()), writes);
+                assertFalse(f.island.unitClaim.get());
+            }
         }
     }
 
