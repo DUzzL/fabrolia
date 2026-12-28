@@ -256,6 +256,17 @@ class FunctionPlanVerdictTest {
     }
 
     @Test
+    void returnBeforeFanOutEndsTheRootButNotItsCaller() {
+        FunctionPlan plan = new FunctionPlanFixture()
+                .function("pack:direct", "return run execute as @e[type=marker] run tag @s add returned")
+                .function("pack:wrapper", "execute as @e[type=marker] run function pack:callee")
+                .function("pack:callee", "return run tag @s add returned")
+                .tag("minecraft:tick", "pack:direct", "pack:wrapper").plan();
+        assertFalse(plan.tickRoots.getFirst().partitioned());
+        assertTrue(plan.tickRoots.getLast().partitioned());
+    }
+
+    @Test
     void selfRearmRecognitionIsExact() {
         FunctionPlanFixture f = new FunctionPlanFixture()
                 .function("pack:append", "schedule function pack:append 1t append",
