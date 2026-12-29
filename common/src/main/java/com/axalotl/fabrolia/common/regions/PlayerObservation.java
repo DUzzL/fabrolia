@@ -116,7 +116,9 @@ final class PlayerObservation {
         boolean same = current.size() == 2 * list.size();
         if (same) {
             for (int i = 0; i < list.size(); i++) {
-                if (!current.contains(list.get(i).getGameProfile().name().toLowerCase(Locale.ROOT))) {
+                ServerPlayer player = list.get(i);
+                if (!current.contains(player.getGameProfile().name().toLowerCase(Locale.ROOT))
+                        || !current.contains(player.getStringUUID())) {
                     same = false;
                     break;
                 }
