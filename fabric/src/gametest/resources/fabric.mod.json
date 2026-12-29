@@ -7,7 +7,8 @@
     "fabric-gametest": [
       "com.axalotl.fabrolia.fabric.gametest.PerPlayerSpawnGameTest",
       "com.axalotl.fabrolia.fabric.gametest.FirstAttachmentGameTest",
-      "com.axalotl.fabrolia.fabric.gametest.BrainRunningGameTest"
+      "com.axalotl.fabrolia.fabric.gametest.BrainRunningGameTest",
+      "com.axalotl.fabrolia.fabric.gametest.PoiCompetitorGameTest"
     ]
   },
   "mixins": ["fabrolia.spawn-test.mixins.json"],
