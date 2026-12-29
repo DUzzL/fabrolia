@@ -68,30 +68,44 @@ class MobBatchTest {
         return turn;
     }
 
-    @Test void twoIndependentPushersFeedOneMoveInListOrderEvenWhenTheSecondFinishesFirst() throws Exception {
-        var turns = new MobTurn[10];
-        for (int i = 1; i < 8; i++) turns[i] = cow(i * 10);
-        turns[0] = cow(.85);
-        turns[8] = cow(-.85);
-        turns[9] = cow(0);
+    @Test void aBridgingCowJoinsTwoGroupsAndReceivesBothPushesBeforeItMoves() {
+        var turns = new MobTurn[]{cow(.85), cow(10), cow(-.85), cow(0)};
         var plan = new MobContacts();
         plan.plan(turns, turns.length);
-        var second = new CountDownLatch(1);
         var impulses = new ArrayList<Integer>();
+        var scene = new Scene() {
+            @Override public MobContacts contacts() { return plan; }
+            @Override public void run(int index, Consumer<String> gate) {
+                if (index == 3) turns[index].contact.apply();
+                else turns[3].contact.receive(turns[index].contact, () -> impulses.add(index));
+            }
+        };
+        new MobBatch(scene, SPARES, turns.length).finish(null);
+        assertEquals(List.of(0, 2), impulses);
+    }
+
+    @Test void independentEndsOfALargeHerdPushInRankOrderAcrossAWordBoundary() throws Exception {
+        var turns = new MobTurn[66];
+        for (int i = 0; i < 64; i++) turns[i] = cow(-.85 - i * .82);
+        turns[64] = cow(.85);
+        turns[65] = cow(0);
+        var plan = new MobContacts();
+        plan.plan(turns, turns.length);
+        var right = new CountDownLatch(1);
+        var pushes = new ArrayList<Integer>();
         var scene = new Scene() {
             @Override public MobContacts contacts() { return plan; }
             @Override public void run(int index, Consumer<String> gate) {
                 if (index == 0) {
                     try {
-                        assertTrue(second.await(3, TimeUnit.SECONDS));
+                        assertTrue(right.await(3, TimeUnit.SECONDS));
                     } catch (InterruptedException interrupted) { throw new AssertionError(interrupted); }
                 }
-                if (index == 0 || index == 8) {
-                    turns[9].contact.receive(turns[index].contact, () -> impulses.add(index));
-                    if (index == 8) second.countDown();
-                } else if (index == 9) {
-                    turns[index].contact.apply();
-                    assertEquals(List.of(0, 8), impulses);
+                if (index == 0 || index == 64) {
+                    turns[65].contact.receive(turns[index].contact, () -> pushes.add(index));
+                    if (index == 64) right.countDown();
+                } else if (index == 65) {
+                    turns[65].contact.apply();
                 }
             }
         };
@@ -100,20 +114,42 @@ class MobBatchTest {
         batch.finish(null);
         helper.join(3000);
         assertFalse(helper.isAlive());
-        assertEquals(List.of(0, 8), impulses);
+        assertEquals(List.of(0, 64), pushes);
     }
 
-    @Test void aGateHoldsOnlyItsContactChainAndDoesNotResumeAtItsQueueIndex() {
-        var turns = new MobTurn[]{cow(-.93), cow(0), cow(1.01), cow(10)};
+    @Test void aStoppedFrontHoldsItsDescendantsButNotTheOtherEndOfTheHerd() {
+        var turns = new MobTurn[66];
+        for (int i = 0; i < 64; i++) turns[i] = cow(-.85 - i * .82);
+        turns[64] = cow(.85);
+        turns[65] = cow(0);
         var plan = new MobContacts();
         plan.plan(turns, turns.length);
-        // The first push extends the second cow's sweep far enough to reach the third.
-        assertTrue(turns[2].contact.follows(turns[1].contact));
         var scene = new Scene() {
             @Override public MobContacts contacts() { return plan; }
             @Override public void run(int index, Consumer<String> gate) {
-                if (index == 2) fail("the third cow moved before its stopped predecessor");
-                if (index == 1 || index == 3) {
+                if (index == 0) gate.accept("hurt");
+                else assertEquals(64, index);
+            }
+            @Override public void apply(int index, String reason) {
+                assertEquals(index != 0 && index != 64, turns[index].contact.blocked());
+                if (reason != null) history.add(reason + index);
+            }
+        };
+        new MobBatch(scene, SPARES, turns.length).finish(null);
+        assertEquals(List.of("hurt0"), scene.history);
+    }
+
+    @Test void aGateHoldsOnlyItsContactChainAndDoesNotResumeAtItsQueueIndex() {
+        var turns = new MobTurn[]{cow(-.93), cow(10), cow(0), cow(1.01)};
+        var plan = new MobContacts();
+        plan.plan(turns, turns.length);
+        // The first push extends the second cow's sweep far enough to reach the third.
+        assertTrue(turns[3].contact.follows(turns[2].contact));
+        var scene = new Scene() {
+            @Override public MobContacts contacts() { return plan; }
+            @Override public void run(int index, Consumer<String> gate) {
+                if (index == 3) fail("the third cow moved before its stopped predecessor");
+                if (index == 1 || index == 2) {
                     gate.accept("hurt");
                     history.add("resume" + index);
                 }
@@ -124,7 +160,7 @@ class MobBatchTest {
             }
         };
         new MobBatch(scene, SPARES, turns.length).finish(null);
-        assertEquals(List.of("effects0", "effects1", "resume1", "move2", "effects3", "resume3"), scene.history);
+        assertEquals(List.of("effects0", "effects1", "resume1", "effects2", "resume2", "move3"), scene.history);
     }
 
     @Test void exceptionUnwindsOtherStoppedStacksBeforeReturning() {

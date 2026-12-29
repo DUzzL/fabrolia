@@ -5,21 +5,26 @@ import net.minecraft.world.phys.Vec3;
 
 import java.util.Arrays;
 
-/** Only physical contact orders turns. The owner builds the graph in list order before dispatch. */
+/** Only physical contact joins groups. A single large component can still have independent fronts. */
 final class MobContacts {
+    private static final int GROUP_LIMIT = 64;
+    private static final int WORDS = MobBatch.WAVE / Long.SIZE;
     private static final double PUSH = 0.05000000074505806;
-    private static final int[] NO_EDGES = new int[0];
     private static final Runnable[] NO_IMPULSES = new Runnable[0];
     private final int[] heads = new int[MobBatch.WAVE * 2];
     private final int[] candidates = new int[MobBatch.WAVE];
     private final Contact[] rows = new Contact[MobBatch.WAVE];
-    private final int[] ready = new int[MobBatch.WAVE];
-    private int available;
+    private final int[] parent = new int[MobBatch.WAVE];
+    private final int[] order = new int[MobBatch.WAVE];
+    private final int[] end = new int[MobBatch.WAVE];
+    private final long[] unfinished = new long[WORDS];
+    private int splitAt;
 
     static final class Contact {
         private double x, z, bottom, top, radius, travel;
-        private int rank, next, pending, incoming, outgoing;
-        private int[] earlier = NO_EDGES, later = NO_EDGES;
+        private int rank, next, incoming, cellX, cellZ;
+        private final long[] before = new long[WORDS];
+        private boolean blocked;
         private Runnable[] impulses = NO_IMPULSES;
 
         void include(AABB box, Vec3 velocity, double speed) {
@@ -43,27 +48,23 @@ final class MobContacts {
                     && Math.max(Math.abs(x - other.x), Math.abs(z - other.z)) <= radius + other.radius;
         }
 
-        private void follow(Contact source) {
-            if (incoming == earlier.length) {
-                earlier = Arrays.copyOf(earlier, Math.max(4, incoming * 2));
-                impulses = new Runnable[earlier.length];
-            }
-            earlier[incoming++] = source.rank;
-            if (source.outgoing == source.later.length) {
-                source.later = Arrays.copyOf(source.later, Math.max(4, source.outgoing * 2));
-            }
-            source.later[source.outgoing++] = rank;
-        }
-
         boolean follows(Contact source) {
-            return source.rank < rank && Arrays.binarySearch(earlier, 0, incoming, source.rank) >= 0;
+            return (before[source.rank >>> 6] & (1L << source.rank)) != 0;
         }
 
-        // Each edge has one writer. Two unrelated sources can push the same later mob concurrently.
+        private boolean ready(long[] unfinished) {
+            for (int word = rank >>> 6; word >= 0; word--) {
+                if ((before[word] & unfinished[word]) != 0) return false;
+            }
+            return true;
+        }
+
+        // One slot per earlier contact. Its rank in the bit set is independent of completion order.
         void receive(Contact source, Runnable push) {
-            if (source.rank >= rank) return;
-            int slot = Arrays.binarySearch(earlier, 0, incoming, source.rank);
-            if (slot < 0) return;
+            if (!follows(source)) return;
+            int word = source.rank >>> 6;
+            int slot = Long.bitCount(before[word] & ((1L << source.rank) - 1));
+            for (int i = 0; i < word; i++) slot += Long.bitCount(before[i]);
             Runnable prior = impulses[slot];
             impulses[slot] = prior == null ? push : () -> { prior.run(); push.run(); };
         }
@@ -72,11 +73,15 @@ final class MobContacts {
             for (int i = 0; i < incoming; i++) if (impulses[i] != null) impulses[i].run();
         }
 
-        boolean blocked() { return pending != 0; }
+        boolean blocked() { return blocked; }
 
         void clear() {
-            Arrays.fill(impulses, 0, incoming, null);
-            incoming = outgoing = pending = 0;
+            if (incoming != 0) {
+                Arrays.fill(impulses, 0, incoming, null);
+                Arrays.fill(before, 0L);
+                incoming = 0;
+            }
+            blocked = false;
             radius = travel = 0;
         }
     }
@@ -86,25 +91,30 @@ final class MobContacts {
         return (hash ^ hash >>> 16) & (heads.length - 1);
     }
 
+    private int root(int rank) {
+        while (parent[rank] != rank) {
+            parent[rank] = parent[parent[rank]];
+            rank = parent[rank];
+        }
+        return rank;
+    }
+
     void plan(MobTurn[] turns, int size) {
         Arrays.fill(heads, -1);
         int wide = -1;
-        available = 0;
         for (int i = 0; i < size; i++) {
             Contact row = rows[i] = turns[i].contact;
-            row.rank = i;
-            if (row.radius == 0) { // Not admitted at publication.
-                ready[available++] = i;
-                continue;
-            }
-            int x = (int) Math.floor(row.x) >> 2, z = (int) Math.floor(row.z) >> 2;
+            parent[i] = row.rank = i;
+            if (row.radius == 0) continue;
+            int x = row.cellX = (int) Math.floor(row.x) >> 2;
+            int z = row.cellZ = (int) Math.floor(row.z) >> 2;
             int n = 0;
             // Two sweeps of radius <= 2 meet only in the same or adjacent four-block cells.
             for (int a = x - 1; a <= x + 1; a++) {
                 for (int b = z - 1; b <= z + 1; b++) {
                     for (int j = heads[bucket(a, b)]; j >= 0; j = rows[j].next) {
                         Contact peer = rows[j];
-                        if ((int) Math.floor(peer.x) >> 2 == a && (int) Math.floor(peer.z) >> 2 == b) candidates[n++] = j;
+                        if (peer.cellX == a && peer.cellZ == b) candidates[n++] = j;
                     }
                 }
             }
@@ -119,9 +129,18 @@ final class MobContacts {
             row.radius += row.travel;
             large = row.radius > 2;
             end = large ? i : n;
+            int group = i;
             for (int k = 0; k < end; k++) {
                 Contact peer = rows[large ? k : candidates[k]];
-                if (row.meets(peer)) row.follow(peer);
+                if (!row.meets(peer)) continue;
+                row.before[peer.rank >>> 6] |= 1L << peer.rank;
+                row.incoming++;
+                int other = root(peer.rank);
+                parent[Math.max(group, other)] = Math.min(group, other);
+                group = Math.min(group, other);
+            }
+            if (row.incoming > row.impulses.length) {
+                row.impulses = new Runnable[Integer.highestOneBit(row.incoming) * 2];
             }
             if (large) {
                 row.next = wide;
@@ -131,22 +150,77 @@ final class MobContacts {
                 row.next = heads[slot];
                 heads[slot] = i;
             }
-            row.pending = row.incoming;
-            if (row.pending == 0) ready[available++] = i;
-            else Arrays.sort(row.earlier, 0, row.incoming);
+        }
+        // Reuse the cell chains for a stable grouping. A group's root is its first list rank.
+        Arrays.fill(heads, 0, size, -1);
+        int[] sizes = candidates;
+        Arrays.fill(sizes, 0, size, 0);
+        for (int i = size - 1; i >= 0; i--) {
+            int group = parent[i] = root(i);
+            sizes[group]++;
+            rows[i].next = heads[group];
+            heads[group] = i;
+        }
+        int at = 0;
+        for (int group = 0; group < size; group++) {
+            if (sizes[group] == 0 || sizes[group] > GROUP_LIMIT) continue;
+            int start = at;
+            for (int i = heads[group]; i >= 0; i = rows[i].next) order[at++] = i;
+            Arrays.fill(end, start, at, at);
+        }
+        splitAt = at;
+        if (at == size) return;
+        Arrays.fill(unfinished, 0L);
+        for (int i = 0; i < size; i++) {
+            if (sizes[parent[i]] <= GROUP_LIMIT) continue;
+            order[at++] = i;
+            rows[i].blocked = true;
+            unfinished[i >>> 6] |= 1L << i;
         }
     }
 
-    int available() { return available; }
-    int rank(int index) { return ready[index]; }
-    boolean hasFollowers(int rank) { return rows[rank].outgoing != 0; }
+    int rank(int index) { return order[index]; }
 
-    /** Under the batch monitor: the last predecessor publishes all incoming pushes. */
+    /** Under the batch monitor. An unclaimed member behind a gate stays blocked for the owner. */
+    int claim(int start, int size) {
+        if (start < splitAt) return start;
+        for (int i = start; i < size; i++) {
+            Contact row = rows[order[i]];
+            if (row.blocked && row.ready(unfinished)) {
+                row.blocked = false;
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    int sliceEnd(int start) {
+        if (start >= splitAt) return start + 1;
+        int to = end[start];
+        while (to < splitAt && end[to] - start <= 8) to = end[to];
+        return to;
+    }
+
+    int unclaimed(int start, int size) {
+        if (start >= splitAt) while (start < size && !blocked(start)) start++;
+        return start;
+    }
+
+    boolean split(int index) { return index >= splitAt; }
+
     void completed(int rank) {
-        Contact row = rows[rank];
-        for (int i = 0; i < row.outgoing; i++) {
-            int target = row.later[i];
-            if (--rows[target].pending == 0) ready[available++] = target;
+        unfinished[rank >>> 6] &= ~(1L << rank);
+    }
+
+    boolean blocked(int index) { return rows[order[index]].blocked; }
+
+    /** A gate holds only its downstream contacts, not earlier or independent branches of the group. */
+    void holdFollowers(int index) {
+        if (split(index)) return;
+        Contact source = rows[order[index]];
+        for (int j = index + 1; j < end[index]; j++) {
+            Contact target = rows[order[j]];
+            if (target.follows(source)) target.blocked = true;
         }
     }
 }

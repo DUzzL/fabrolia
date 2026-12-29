@@ -37,15 +37,11 @@ final class MobBatch {
         this.stopped = new Drain[size];
     }
 
-    private int available() {
-        return contacts == null ? size : contacts.available();
-    }
-
     /** A late region signal is harmless: it cannot reopen a cut which the owner has joined. */
     void help() {
         Drain drain = new Drain(0, 0);
         synchronized (this) {
-            if (sealed && running == 0 || next == available()) return;
+            if (sealed && running == 0 || next == size) return;
             running++;
         }
         drain.run();
@@ -55,7 +51,7 @@ final class MobBatch {
     void finish(Throwable dispatchFailure) {
         if (dispatchFailure != null) fail(dispatchFailure);
         synchronized (this) {
-            if (failure == null && next < available()) {
+            if (failure == null && next < size) {
                 running++;
                 try {
                     spares.execute(new Drain(0, 0));
@@ -68,7 +64,7 @@ final class MobBatch {
             if (running == 0) quiet.complete(null);
         }
         quiet.join();
-        // A stopped predecessor holds its successors out of the ready queue until this ordered pass.
+        // Groups can run out of rank order, but effects and stopped stacks must not.
         for (int i = 0; i < size; i++) {
             Drain drain = stopped[i];
             if (failure == null) {
@@ -106,18 +102,28 @@ final class MobBatch {
                 while (failure == null) {
                     if (index == end) {
                         synchronized (MobBatch.this) {
-                            int limit = available();
-                            if (next == limit) return;
-                            index = next;
-                            end = next = Math.min(limit, next + 8);
+                            if (next == size) return;
+                            if (contacts == null) {
+                                index = next;
+                                end = next = Math.min(size, next + 8);
+                            } else {
+                                index = contacts.claim(next, size);
+                                if (index < 0) return;
+                                end = contacts.sliceEnd(index);
+                                if (index == next) next = contacts.unclaimed(end, size);
+                            }
                         }
                     }
                     rank = contacts == null ? index : contacts.rank(index);
-                    turns.run(rank, this);
-                    if (resume != null) return;
-                    if (contacts != null && contacts.hasFollowers(rank)) {
-                        synchronized (MobBatch.this) {
-                            contacts.completed(rank);
+                    if (contacts != null && contacts.blocked(index)) {
+                        contacts.holdFollowers(index);
+                    } else {
+                        turns.run(rank, this);
+                        if (resume != null) return;
+                        if (contacts != null && contacts.split(index)) {
+                            synchronized (MobBatch.this) {
+                                contacts.completed(rank);
+                            }
                         }
                     }
                     index++;
@@ -148,7 +154,8 @@ final class MobBatch {
                 stopped[rank] = this;
                 boolean replaced = false;
                 try {
-                    if (failure == null && (index + 1 < end || next < available())) {
+                    if (contacts != null) contacts.holdFollowers(index);
+                    if (failure == null && (index + 1 < end || next < size)) {
                         spares.execute(new Drain(index + 1, end));
                         replaced = true;
                     }
