@@ -29,17 +29,20 @@ abstract class AcquirePoiMixin {
             Long2ObjectMap<?> retries, Holder<PoiType> found, CallbackInfo ci) {
         if (!MobTurn.active()) return;
         MemoryAccess slot = (MemoryAccess) (Object) memory;
-        MobTurn.record(() -> {
+        // AssignProfessionFromJobSite consumes this memory later in the very same brain tick.
+        boolean job = slot.fabrolia$type() == MemoryModuleType.POTENTIAL_JOB_SITE;
+        if (job) MobTurn.gate("claim job");
+        Runnable claim = () -> {
             if (!actor.isAlive() || actor.getBrain() != slot.fabrolia$brain()
                     || actor.getBrain().hasMemoryValue(slot.fabrolia$type())
-                    || slot.fabrolia$type() == MemoryModuleType.POTENTIAL_JOB_SITE
-                    && actor.getBrain().hasMemoryValue(MemoryModuleType.JOB_SITE)) return;
+                    || job && actor.getBrain().hasMemoryValue(MemoryModuleType.JOB_SITE)) return;
             if (manager.take(type, (actual, at) -> pos.equals(at) && found.equals(actual), pos, 1).isEmpty()) return;
             memory.set(GlobalPos.of(level.dimension(), pos));
             event.ifPresent(id -> level.broadcastEntityEvent(actor, id));
             retries.clear();
             level.debugSynchronizers().updatePoi(pos);
-        });
+        };
+        if (!MobTurn.record(claim)) claim.run();
         ci.cancel();
     }
 }
