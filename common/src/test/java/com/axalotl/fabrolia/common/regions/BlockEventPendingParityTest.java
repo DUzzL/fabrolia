@@ -339,6 +339,55 @@ class BlockEventPendingParityTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void aHeldHeadStaysBetweenOlderAndNewerSharedPosts(boolean repost) throws Exception {
+        try (Fixture f = new Fixture(true)) {
+            f.post(0);
+            routed(f.island, () -> f.post(1));
+            IslandBlockEvents.beginUnitCapture(f.island);
+            try { f.post(2); } finally { IslandBlockEvents.endUnitCapture(f.level); }
+            f.post(3);
+            if (repost) {
+                f.clear(2);
+                f.post(2);
+            }
+            f.drain();
+            assertEquals(repost ? List.of(0, 1, 3, 2) : List.of(0, 1, 2, 3), f.level.ran);
+            assertTrue(f.level.pending.isEmpty());
+        }
+    }
+
+    @Test
+    void aMergeKeepsHeldHeadsInAdmissionOrderRatherThanOwnerOrder() throws Exception {
+        try (Fixture f = new Fixture(false)) {
+            f.enableTopology();
+            f.fullCell(0, true);
+            f.fullCell(4, true);
+            f.runtime.rebuildIslandsIfDirty();
+            var owners = f.runtime.islandRegistry.islands().iterator();
+            var later = owners.next();
+            var earlier = owners.next();
+            for (var owner : List.of(earlier, later)) {
+                int x = (int) owner.cells.iterator().nextLong() * 128;
+                IslandBlockEvents.beginUnitCapture(owner);
+                try {
+                    f.level.blockEvent(new BlockPos(x, 64, 0), f.level.block, owner == earlier ? 1 : 2, 0);
+                } finally {
+                    IslandBlockEvents.endUnitCapture(f.level);
+                }
+            }
+            f.fullCell(2, true);
+            f.runtime.rebuildIslandsIfDirty();
+            var merged = f.runtime.islandOwnerOfChunk(0L);
+            assertSame(merged, f.runtime.islandOwnerOfChunk(ChunkPos.pack(4 << 3, 0)));
+            IslandBlockEvents.runPartitioned(f.level);
+            IslandBlockEvents.runIslandEvents(f.runtime, merged, merged.domain);
+            assertEquals(List.of(1, 2), f.level.ran);
+            assertTrue(f.level.pending.isEmpty());
+        }
+    }
+
     @Test
     void abortedCaptureRetainsItsUnconsumedRolloverExactlyOnce() throws Exception {
         try (Fixture f = new Fixture(true)) {
