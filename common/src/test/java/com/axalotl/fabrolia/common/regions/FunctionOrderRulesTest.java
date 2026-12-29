@@ -230,6 +230,15 @@ class FunctionOrderRulesTest {
         main(plan, "p:pay", "p:pay:1: reads fake player #t timer, which is written by p:clock");
     }
 
+    @Test
+    void anEmptyScoreSourceLeavesTheOldValueForTheNextCommand() {
+        FunctionPlan plan = pack("p:write", "p:read")
+                .function("p:write", "execute as @e[type=marker] run scoreboard players set #tmp n 1")
+                .function("p:read", "scoreboard players operation #tmp n = @e[type=pig,tag=absent] n",
+                        "scoreboard players operation #seen n = #tmp n").plan();
+        main(plan, "p:write", "fake player #tmp n");
+    }
+
     /** What a function sets itself before it reads it hangs on no order. */
     @Test
     void scratchScoresTieNothingTogether() {
