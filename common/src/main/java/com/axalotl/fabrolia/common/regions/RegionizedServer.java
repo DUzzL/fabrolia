@@ -596,6 +596,20 @@ public final class RegionizedServer {
         return ownership != null && !ownership.globalFence && ownership.owner == Thread.currentThread();
     }
 
+    /** Entity join listeners may fence the world, so they must see this claim as Main's own. */
+    static void publishFrozenArrivals(IslandRegistry.PIsland island) {
+        if (!IslandCommands.tryMainClaim(island, "frozen-arrival")) return;
+        try {
+            // A queued Nether transfer still has priority over this publication.
+            synchronized (island.unitAdmissionLock) {
+                if (NetherPortalTransfers.blocksAutonomousUnit(island)) return;
+            }
+            CrossDimArrivals.publishIsland(island);
+        } finally {
+            IslandCommands.mainRelease(island);
+        }
+    }
+
     void installGlobalFenceIntent(Object receipt) {
         if (receipt == null) throw new NullPointerException("receipt");
         if (globalFenceIntent != null) {
@@ -2533,36 +2547,7 @@ public final class RegionizedServer {
                     // /tick freeze: vanilla still applies command mutations at once. Units are gated and the claim is
                     // free, so Main delivers pending cross-dim arrivals.
                     if (!level.getServer().tickRateManager().runsNormally()) {
-                        if (!p.pendingArrivals.isEmpty()) {
-                            boolean arrivalClaimed = false;
-                            Throwable arrivalFailure = null;
-                            try {
-                                if (p.tryClaimAutonomousWork()) {
-                                    arrivalClaimed = true;
-                                    p.noteClaim("frozen-arrival");
-                                    CrossDimArrivals.publishIsland(p);
-                                }
-                            } catch (Throwable primary) {
-                                arrivalFailure = RegionScheduler.publishFatalAndSelectWinner(primary);
-                            }
-                            if (arrivalClaimed) {
-                                try {
-                                    p.clearClaim();
-                                } catch (Throwable cleanupFailure) {
-                                    arrivalFailure = RegionScheduler.publishFatalAndSelectWinner(
-                                            FailStops.mergeFailureCapped(arrivalFailure, cleanupFailure));
-                                }
-                                try {
-                                    p.unitClaim.set(false);
-                                } catch (Throwable cleanupFailure) {
-                                    arrivalFailure = RegionScheduler.publishFatalAndSelectWinner(
-                                            FailStops.mergeFailureCapped(arrivalFailure, cleanupFailure));
-                                }
-                            }
-                            if (arrivalFailure != null) {
-                                FailStops.<RuntimeException>rethrow(arrivalFailure);
-                            }
-                        }
+                        if (!p.pendingArrivals.isEmpty()) publishFrozenArrivals(p);
                         return;
                     }
                     // Local sprint chains at completion; kick-start if stalled without double-driving.
