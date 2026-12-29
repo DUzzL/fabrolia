@@ -130,7 +130,7 @@ public final class RemoteLinks {
             // Last storage access is over; a partner still sees the claim until retirement is published.
             if (completed) age(source);
         } finally {
-            source.unitClaim.set(false);
+            source.afterTick.end(source.unitClaim);
         }
     }
 

@@ -39,8 +39,11 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.locks.LockSupport;
 import java.util.function.BooleanSupplier;
 import java.util.function.LongPredicate;
@@ -116,6 +119,49 @@ final class IslandUnitContinuationTest {
     }
 
     @Test
+    void aReleasedTickCannotWakeTheNextTicksTeardown() throws Exception {
+        try (Fixture f = new Fixture(2, false)) {
+            var first = f.submit(f.island);
+            f.awaitSuspended(first);
+            var released = new CountDownLatch(1);
+            var finish = new CountDownLatch(1);
+            // Pause the predecessor at its first notification, after it has let go of the claim.
+            var waiting = new ConcurrentLinkedQueue<CompletableFuture<Void>>();
+            field(AfterIslandTick.class, "waiting").set(f.island.afterTick, waiting);
+            waiting.add(new CompletableFuture<>() {
+                @Override public CompletableFuture<Void> completeAsync(java.util.function.Supplier<? extends Void> done) {
+                    released.countDown();
+                    RegionPreparationRoutedCommandTest.await(finish, "predecessor could not finish");
+                    return super.completeAsync(done);
+                }
+            });
+            var secondEntered = new CountDownLatch(1);
+            var letSecondEnd = new CountDownLatch(1);
+            try {
+                f.releaseMember.countDown();
+                assertTrue(released.await(5, SECONDS));
+                f.level.chunks.head = () -> {
+                    secondEntered.countDown();
+                    RegionPreparationRoutedCommandTest.await(letSecondEnd, "successor could not end");
+                };
+                var second = f.submit(f.island);
+                assertTrue(secondEntered.await(5, SECONDS));
+                var teardown = f.island.afterTick.whenOver(f.island.unitClaim);
+                finish.countDown();
+                f.awaitDone(first);
+                assertThrows(TimeoutException.class, () -> teardown.get(200, TimeUnit.MILLISECONDS),
+                        "the successor still owns the chunk");
+                letSecondEnd.countDown();
+                f.awaitDone(second);
+                teardown.get(5, SECONDS);
+            } finally {
+                finish.countDown();
+                letSecondEnd.countDown();
+            }
+        }
+    }
+
+    @Test
     void anIslandThatWaitsForAChunkEndsTheWaitOfOthers() throws Exception {
         try (Fixture f = new Fixture(1, false)) {
             f.memberSuccess = () -> {
@@ -160,11 +206,34 @@ final class IslandUnitContinuationTest {
     void nobodyWaitsForeverForTheEndOfATick() throws Exception {
         try (Fixture f = new Fixture(1, false)) {
             assertTrue(f.island.unitClaim.compareAndSet(false, true));
-            AfterIslandTick.at(f.level, FIRST_CHUNK.pack()).get(5, SECONDS);
+            long chunk = FIRST_CHUNK.pack();
+            AfterIslandTick.at(f.level, chunk).get(5, SECONDS);
+            assertFalse(AfterIslandTick.tryTeardown(f.level, chunk, () -> fail("a timeout is not ownership"),
+                    failure -> fail("ordinary contention is not fatal", failure)));
             f.island.noteClaim("the server thread has the island, not a tick");
-            assertNull(AfterIslandTick.at(f.level, FIRST_CHUNK.pack()));
+            assertNull(AfterIslandTick.at(f.level, chunk));
             f.island.clearClaim();
             f.island.unitClaim.set(false);
+            var duringSave = new ArrayList<Boolean>();
+            assertTrue(AfterIslandTick.tryTeardown(f.level, chunk,
+                    () -> duringSave.add(f.island.tryClaimAutonomousWork()),
+                    failure -> fail("the claim should succeed", failure)));
+            assertEquals(List.of(false), duringSave);
+            assertFalse(f.island.unitClaim.get());
+        }
+    }
+
+    @Test
+    void aFatalAtTeardownAdmissionSignalsTheObserverBeforeItPropagates() throws Exception {
+        try (Fixture f = new Fixture(1, false)) {
+            var failure = new AssertionError("peer tick failed");
+            assertSame(failure, f.pool.publishAndSelectFatal(failure));
+            var notified = new ArrayList<Throwable>();
+            assertSame(failure, assertThrows(AssertionError.class, () ->
+                    AfterIslandTick.tryTeardown(f.level, FIRST_CHUNK.pack(),
+                            () -> fail("the teardown must not start"), notified::add)));
+            assertEquals(List.of(failure), notified);
+            assertFalse(f.island.unitClaim.get(), "fatal admission released the claim");
         }
     }
 

@@ -164,6 +164,23 @@ class RemoteLinksTest {
     }
 
     @Test
+    void releaseRetiresTheLinkAndWakesOnlyThatUnitsLightWaiters() throws Exception {
+        RemoteLinks.link(inA, inB);
+        enterExpiringUnit();
+        var first = a.afterTick.whenOver(a.unitClaim);
+        assertFalse(startUnit(b));
+        endUnit(a);
+
+        assertTrue(startUnit(a) && startUnit(b), "the old link must be gone");
+        var next = a.afterTick.whenOver(a.unitClaim);
+        first.get(5, TimeUnit.SECONDS);
+        assertFalse(next.isDone(), "the next tick still owns the chunk");
+        endUnit(a);
+        next.get(5, TimeUnit.SECONDS);
+        endUnit(b);
+    }
+
+    @Test
     void anExpiringLinkStillExcludesTransitivePartnersUntilRelease() {
         RemoteLinks.link(inA, inB);
         RemoteLinks.link(inC, inB);
