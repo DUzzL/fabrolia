@@ -1,11 +1,15 @@
 package com.axalotl.fabrolia.common.regions;
 
+import com.axalotl.fabrolia.common.testsupport.TestUnsafe;
 import it.unimi.dsi.fastutil.longs.LongArrayList;
 import it.unimi.dsi.fastutil.objects.ObjectLinkedOpenHashSet;
 import net.minecraft.core.BlockPos;
-import net.minecraft.resources.ResourceKey;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.ServerTickRateManager;
+import net.minecraft.server.dedicated.DedicatedServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.BlockEventData;
+import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
@@ -14,6 +18,9 @@ import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.levelgen.structure.BoundingBox;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.Isolated;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.tree.ClassNode;
 import org.objectweb.asm.tree.MethodInsnNode;
@@ -29,6 +36,7 @@ import static org.junit.jupiter.api.Assertions.*;
 import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.field;
 
 /** Actual block-event callbacks and the 26.3 native drain, with chunk gates stubbed. */
+@Isolated
 class BlockEventPendingParityTest {
     @BeforeAll
     static void bootstrapMinecraft() {
@@ -203,6 +211,74 @@ class BlockEventPendingParityTest {
             field(RegionizedServer.class, "mainAllClaimsOwnership").set(f.runtime, null);
             f.drain();
             assertEquals(List.of(1), f.level.ran);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void replayedEventsFollowTheCellThatChangedOwners(boolean split) throws Exception {
+        try (Fixture f = new Fixture(false)) {
+            f.enableTopology();
+            f.fullCell(0, true);
+            f.fullCell(4, true);
+            f.fullCell(5, true);
+            if (split) f.fullCell(2, true);
+            f.runtime.rebuildIslandsIfDirty();
+            IslandRegistry.PIsland old = f.runtime.islandOwnerOfChunk(0L);
+            assertNotNull(old);
+
+            // An older island admission, followed by deferred neighbor-like callbacks during the cut.
+            f.post(0);
+            IslandBlockEvents.runPartitioned(f.level);
+            f.runtime.deferCrossRegion(() -> {
+                f.post(1);
+                f.post(2);
+                f.clear(1);
+                f.post(1);
+            }, f.event(0).pos());
+            f.fullCell(2, !split);
+            f.level.fabricatedGameTime += 100; // expire the lazy topology delay for the split
+            f.runtime.rebuildIslandsIfDirty();
+
+            IslandRegistry.PIsland newOwner = f.runtime.islandOwnerOfChunk(0L);
+            assertNotNull(newOwner);
+            assertNotSame(old, newOwner);
+            assertEquals(!split, old.retired);
+            IslandBlockEvents.runIslandEvents(f.runtime, newOwner, newOwner.domain);
+            assertEquals(List.of(0, 2, 1), f.level.ran,
+                    "the new owner must drain replayed events in FIFO order, with cancelled admissions omitted");
+            assertTrue(IslandBlockEvents.enqueue(f.level, f.event(1)), "a drained event can be admitted again");
+            IslandBlockEvents.runPartitioned(f.level);
+            IslandBlockEvents.runIslandEvents(f.runtime, newOwner, newOwner.domain);
+            assertEquals(List.of(0, 2, 1, 1), f.level.ran);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void aMigrationPostCannotOvertakeAnOlderSharedEvent(boolean partitionBeforeDrain) throws Exception {
+        try (Fixture f = new Fixture(false)) {
+            f.enableTopology();
+            f.fullCell(0, true);
+            f.fullCell(4, true);
+            f.runtime.rebuildIslandsIfDirty();
+            long chunk = ChunkPos.pack(2 << 3, 0);
+            Region bridge = f.runtime.regionizer().regionForChunk(chunk);
+            BlockPos pos = new BlockPos(256, 64, 0);
+            assertNull(f.runtime.islandOwnerOfChunk(chunk));
+            f.level.blockEvent(pos, f.level.block, 1, 0);
+            bridge.queue().submit(() -> f.level.blockEvent(pos, f.level.block, 2, 0));
+
+            f.fullCell(2, true);
+            f.runtime.rebuildIslandsIfDirty();
+            IslandRegistry.PIsland adopted = f.runtime.islandOwnerOfChunk(chunk);
+            assertNotNull(adopted);
+            if (!partitionBeforeDrain) IslandBlockEvents.runIslandEvents(f.runtime, adopted, adopted.domain);
+            f.level.blockEvent(pos, f.level.block, 3, 0);
+            IslandBlockEvents.runPartitioned(f.level);
+            IslandBlockEvents.runIslandEvents(f.runtime, adopted, adopted.domain);
+            assertEquals(List.of(1, 2, 3), f.level.ran,
+                    "the migrated event must follow the older shared event and precede a later shared post");
         }
     }
 
@@ -457,7 +533,8 @@ class BlockEventPendingParityTest {
         }
     }
 
-    private static final class TestLevel extends ServerLevel implements BlockEventQueueAccess {
+    private static final class TestLevel extends TickDomainsProductionPathTest.TestLevel implements BlockEventQueueAccess {
+        MinecraftServer server;
         Object queueLock;
         ObjectLinkedOpenHashSet<BlockEventData> events;
         ObjectLinkedOpenHashSet<BlockEventData> pending;
@@ -466,12 +543,10 @@ class BlockEventPendingParityTest {
         Consumer<BlockEventData> callback;
         boolean tickable;
         boolean nativeQueue;
-        private TestLevel() { super(null, null, null, null, null, null, null, false); }
+        @Override public MinecraftServer getServer() { return server; }
         @Override public Object fabrolia$blockEventLock() { return queueLock; }
         @Override public ObjectLinkedOpenHashSet<BlockEventData> fabrolia$blockEvents() { return events; }
         @Override public ObjectLinkedOpenHashSet<BlockEventData> fabrolia$pendingBlockEventIdentities() { return pending; }
-        @Override public ResourceKey<Level> dimension() { return Level.OVERWORLD; }
-        @Override public long getGameTime() { return 0; }
         @Override public boolean shouldTickBlocksAt(BlockPos pos) { return tickable; }
         @Override public BlockState getBlockState(BlockPos pos) { return block.defaultBlockState(); }
         @Override public void blockEvent(BlockPos pos, Block block, int a, int b) {
@@ -517,6 +592,18 @@ class BlockEventPendingParityTest {
             oldActive = field(RegionScheduler.class, "active").getBoolean(null);
             runtimes.put(level, runtime);
             field(RegionScheduler.class, "active").setBoolean(null, true);
+        }
+        void enableTopology() throws Exception {
+            MinecraftServer server = TestUnsafe.allocate(DedicatedServer.class);
+            field(MinecraftServer.class, "serverThread").set(server, Thread.currentThread());
+            field(MinecraftServer.class, "tickRateManager").set(server, new ServerTickRateManager(server));
+            field(MinecraftServer.class, "levels").set(server, Map.of(Level.OVERWORLD, level));
+            level.server = server;
+            level.fabricatedBlockTicks = new TickDomainsProductionPathTest.TestLevelTicks<>();
+            level.fabricatedFluidTicks = new TickDomainsProductionPathTest.TestLevelTicks<>();
+        }
+        void fullCell(int cell, boolean full) {
+            runtime.onChunkFullTransition(ChunkPos.pack(cell << 3, 0), full, null);
         }
         BlockEventData event(int n) { return new BlockEventData(new BlockPos(n, 64, 0), level.block, n, 0); }
         void post(int n) {
