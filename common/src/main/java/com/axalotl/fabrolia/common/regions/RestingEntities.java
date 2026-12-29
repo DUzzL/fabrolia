@@ -25,6 +25,11 @@ public final class RestingEntities {
         Spot fabrolia$restingSpot();
 
         void fabrolia$restingSpot(Spot spot);
+
+        /** Follows the entity through a cell change or wake-up, unlike its current spot. */
+        long fabrolia$restingHead();
+
+        void fabrolia$restingHead(long tick);
     }
 
     public interface Manager {

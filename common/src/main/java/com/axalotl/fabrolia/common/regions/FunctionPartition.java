@@ -262,6 +262,18 @@ public abstract class FunctionPartition {
             return out;
         }
 
+        @Override
+        protected FunctionPassMark.Claim claim(Entity entity, long passId) {
+            // Take the pass even on a duplicate: after a wake-up Main must not recover it.
+            FunctionPassMark.Claim claim = super.claim(entity, passId);
+            if (entity instanceof RestingEntities.Rests member) {
+                long tick = island.domain.unitGameTime;
+                if (member.fabrolia$restingHead() == tick) return FunctionPassMark.Claim.TAKEN;
+                if (member.fabrolia$restingSpot() != null) member.fabrolia$restingHead(tick);
+            }
+            return claim;
+        }
+
         private static void addRegion(List<Entity> out, Region r, EpochDomain d, ServerLevel level) {
             if (r == null || r.domain != d || r.state() != RegionState.ACTIVE) return;
             for (Entity e : r.entities) {

@@ -42,6 +42,7 @@ public abstract class EntityFunctionPassMixin implements FunctionPassMark, Resti
 
     @Override
     public void fabrolia$functionPassTick() {
+        fabrolia$restingHead = Long.MIN_VALUE;
         fabrolia$functionPass.set(FunctionPassMark.OWED);
     }
 
@@ -57,6 +58,19 @@ public abstract class EntityFunctionPassMixin implements FunctionPassMark, Resti
     @Override
     public void fabrolia$visibleOrder(long number) {
         fabrolia$visibleOrder = number;
+    }
+
+    @Unique
+    private long fabrolia$restingHead = Long.MIN_VALUE;
+
+    @Override
+    public long fabrolia$restingHead() {
+        return fabrolia$restingHead;
+    }
+
+    @Override
+    public void fabrolia$restingHead(long tick) {
+        fabrolia$restingHead = tick;
     }
 
     @Unique
