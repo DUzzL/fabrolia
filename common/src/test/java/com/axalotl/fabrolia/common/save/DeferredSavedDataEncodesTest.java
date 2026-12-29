@@ -21,10 +21,18 @@ import net.minecraft.network.chat.MutableComponent;
 import net.minecraft.network.chat.numbers.FixedFormat;
 import net.minecraft.network.chat.numbers.NumberFormat;
 import net.minecraft.network.chat.numbers.NumberFormatType;
+import net.minecraft.resources.Identifier;
 import net.minecraft.resources.RegistryOps;
 import net.minecraft.server.Bootstrap;
+import net.minecraft.world.entity.EquipmentSlotGroup;
+import net.minecraft.world.entity.ai.attributes.AttributeModifier;
+import net.minecraft.world.entity.ai.attributes.Attributes;
+import net.minecraft.world.item.DyeColor;
 import net.minecraft.world.item.ItemStackTemplate;
 import net.minecraft.world.item.Items;
+import net.minecraft.world.item.component.ItemAttributeModifiers;
+import net.minecraft.world.item.component.UseRemainder;
+import net.minecraft.world.level.block.entity.SignText;
 import net.minecraft.world.level.saveddata.SavedData;
 import net.minecraft.world.scores.DisplaySlot;
 import net.minecraft.world.scores.Objective;
@@ -189,18 +197,29 @@ class DeferredSavedDataEncodesTest {
     }
 
     @Test
-    void itemHoverNamesAreCopiedBeforeTheWriterUsesTheirCodec() {
+    void itemHoverNamesAreCopiedBeforeTheWriterUsesTheirCodec() throws IOException {
         var board = populated();
         var name = Component.literal("prize");
-        var patch = DataComponentPatch.builder().set(DataComponents.CUSTOM_NAME, name).build();
+        var filtered = Component.literal("shown");
+        var nested = DataComponentPatch.builder().set(DataComponents.CUSTOM_NAME, name).build();
+        var sign = new SignText(List.of(name, name, name, name), List.of(filtered, filtered, filtered, filtered),
+                DyeColor.BLACK, false);
+        var attribute = new ItemAttributeModifiers.Entry(Attributes.ATTACK_DAMAGE,
+                new AttributeModifier(Identifier.withDefaultNamespace("prize"), 1, AttributeModifier.Operation.ADD_VALUE),
+                EquipmentSlotGroup.ANY, new ItemAttributeModifiers.Display.OverrideText(name));
+        var patch = DataComponentPatch.builder().set(DataComponents.CUSTOM_NAME, name)
+                .set(DataComponents.USE_REMAINDER, new UseRemainder(new ItemStackTemplate(Items.DIAMOND, nested)))
+                .set(DataComponents.SIGN_TEXT_FRONT, sign).set(DataComponents.SIGN_TEXT_BACK, sign)
+                .set(DataComponents.ATTRIBUTE_MODIFIERS, new ItemAttributeModifiers(List.of(attribute))).build();
         var hover = new HoverEvent.ShowItem(new ItemStackTemplate(Items.DIAMOND, patch));
         board.getPlayerTeam("red").setPlayerPrefix(Component.literal("winner").withStyle(s -> s.withHoverEvent(hover)));
         var live = new ScoreboardSaveData(board.store());
-        var expected = vanillaEncode(live);
+        var expected = fileBytes(vanillaEncode(live));
         var encodes = new DeferredSavedDataEncodes(failure -> { throw new AssertionError(failure); });
         var tag = encodes.encodeOrDefer(live, DeferredSavedDataEncodesTest::vanillaEncode);
         name.append(" changed");
-        assertEquals(expected, encodes.resolve(tag));
+        filtered.append(" changed");
+        assertArrayEquals(expected, fileBytes(encodes.resolve(tag)));
     }
 
     @Test
