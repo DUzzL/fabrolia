@@ -32,6 +32,50 @@ class FunctionPlanVerdictTest {
                 + "{\"location\":{\"dimension\":\"" + dim + "\"}}}";
     }
 
+    @Test
+    void aCopiedPositionIsNotProofOfTheColumnLevel() {
+        FunctionPlanFixture pack = new FunctionPlanFixture()
+                .predicate("p:wet", IN_LIQUID)
+                .function("p:column", "execute positioned over world_surface run tag @s add seen")
+                .function("p:pulse", "execute positioned 0 0 0 positioned as @s run function p:column")
+                .reward("p:every_tick", "p:pulse")
+                .function("p:tick",
+                        "execute as @e[type=marker] positioned as @s positioned over world_surface run tag @s add seen",
+                        "execute as @e[type=marker] positioned as @s if predicate p:wet run tag @s add wet",
+                        "execute as @e[type=marker] positioned as @s run function p:column",
+                        "execute as @e[type=marker] positioned as @s at @s run function p:column",
+                        "execute as @e[type=marker] positioned as @s run tag @s add seen",
+                        "execute as @e[type=marker] at @s positioned as @s run function p:column")
+                .tag("minecraft:tick", "p:tick");
+        FunctionPlan plan = pack.plan();
+        assertEquals(Map.of(1, ESCALATE, 2, ESCALATE, 3, ESCALATE, 4, PARTITION, 5, PARTITION, 6, PARTITION),
+                FunctionPlanFixture.kinds(plan.tickRoots.getFirst()));
+        assertTrue(plan.ownerLocal(pack.fn("p:pulse")));
+    }
+
+    @Test
+    void aSharedCalleeIsNotReplannedForEachOffsetPath() {
+        int small = lookupsInBranchingPack(6);
+        int large = lookupsInBranchingPack(12);
+        assertTrue(large <= 2 * small, () -> "predicate lookups " + small + " -> " + large);
+    }
+
+    private static int lookupsInBranchingPack(int depth) {
+        FunctionPlanFixture pack = new FunctionPlanFixture()
+                .predicate("p:ground", ON_GROUND)
+                .function("p:tick", "execute as @e[type=marker] at @s run function p:f0")
+                .tag("minecraft:tick", "p:tick");
+        for (int i = 0; i < depth; i++) {
+            String step = java.math.BigDecimal.ONE.divide(java.math.BigDecimal.valueOf(2L << i)).toPlainString();
+            String next = " run function p:f" + (i + 1);
+            pack.function("p:f" + i, "execute if entity @s[tag=b" + i + "] positioned ~" + step + " ~ ~" + next,
+                    "execute unless entity @s[tag=b" + i + "]" + next);
+        }
+        pack.function("p:f" + depth, "execute if predicate p:ground run tag @s add seen");
+        assertTrue(pack.plan().tickRoots.getFirst().partitioned());
+        return pack.predicateLookups;
+    }
+
     /** BACAP: #minecraft:tick root and its closure, rewards, the 1s timer. */
     private static FunctionPlanFixture bacap(FunctionPlanFixture f) {
         return f
