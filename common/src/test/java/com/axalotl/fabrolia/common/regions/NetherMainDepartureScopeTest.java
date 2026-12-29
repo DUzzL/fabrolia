@@ -15,6 +15,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.field;
@@ -29,8 +30,17 @@ class NetherMainDepartureScopeTest {
     }
 
     @Test
-    @SuppressWarnings("unchecked")
     void completedMainBoundaryEndsOnlyMainsDepartureView() throws Exception {
+        checkDepartureView(NetherPortalTransfers::serviceMain);
+    }
+
+    @Test
+    void stopAfterTheLastMainHandoffEndsTheDepartureView() throws Exception {
+        checkDepartureView(server -> NetherPortalTransfers.flushQuiescent());
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void checkDepartureView(Consumer<MinecraftServer> boundary) throws Exception {
         assertFalse(RegionScheduler.isActive());
         var unsafe = (sun.misc.Unsafe) field(sun.misc.Unsafe.class, "theUnsafe").get(null);
         var server = (MinecraftServer) unsafe.allocateInstance(com.axalotl.fabrolia.common.regions.TestDedicatedServer.class);
@@ -67,7 +77,7 @@ class NetherMainDepartureScopeTest {
             try {
                 assertTrue(workerEntered.await(5, TimeUnit.SECONDS));
                 assertTrue(NetherPortalTransfers.hasDepartedThisTick(entity));
-                NetherPortalTransfers.serviceMain(server);
+                boundary.accept(server);
                 boolean mainViewEnded = !NetherPortalTransfers.hasDepartedThisTick(entity);
                 mainCompleted.countDown();
                 workerView.get(5, TimeUnit.SECONDS);

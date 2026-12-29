@@ -1708,6 +1708,8 @@ public final class NetherPortalTransfers {
         if (!RegionalPlayerEntityTicksV2.isPhysicalServerThread(server)
                 || RegionScheduler.isActive())
             throw new IllegalStateException("Nether compatibility flush requires retired worker execution");
+        // A player turn handed to Main after serviceMain can still make its live source look removed.
+        DEPARTURES.remove();
         for (Source source : DOMAINS.values()) seal(source.domain);
         for (Source source : FLAT_DOMAINS.values()) {
             NetherSourceCohorts.Prepared<?> seal = source.queue.prepare();
