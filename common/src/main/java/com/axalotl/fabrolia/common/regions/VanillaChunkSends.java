@@ -44,8 +44,12 @@ public final class VanillaChunkSends {
             session.pendingChunkSent.clear();
             for (SentChunk sent : owed) {
                 if (session.closed || !sent.owedTo(session, player, level)) continue;
-                if (islands.hold(sent.record.chunkKey)) vanillaBody.accept(sent);
-                else session.pendingChunkSent.add(sent);
+                if (!islands.hold(sent.record.chunkKey)) {
+                    session.pendingChunkSent.add(sent);
+                } else if (!session.closed && sent.owedTo(session, player, level)) {
+                    // A ready mark on the chunk's island can replace its record before we claim it.
+                    vanillaBody.accept(sent);
+                }
             }
         });
     }

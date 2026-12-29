@@ -1,16 +1,24 @@
 package com.axalotl.fabrolia.common.regions;
 
+import com.axalotl.fabrolia.common.platform.MinecraftPlatform;
+import com.axalotl.fabrolia.common.platform.PlatformUtils;
+import io.netty.channel.ChannelFutureListener;
 import io.netty.channel.DefaultEventLoop;
+import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import net.minecraft.SharedConstants;
+import net.minecraft.network.Connection;
 import net.minecraft.network.protocol.Packet;
+import net.minecraft.network.protocol.PacketFlow;
 import net.minecraft.network.protocol.game.ClientboundChunkBatchFinishedPacket;
 import net.minecraft.network.protocol.game.ClientboundChunkBatchStartPacket;
 import net.minecraft.network.protocol.game.ClientboundForgetLevelChunkPacket;
 import net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket;
 import net.minecraft.server.Bootstrap;
+import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerChunkCache;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.server.network.ServerCommonPacketListenerImpl;
 import net.minecraft.server.network.ServerGamePacketListenerImpl;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.ChunkPos;
@@ -35,6 +43,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BooleanSupplier;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.field;
@@ -283,6 +292,65 @@ class ChunkDeliveryPublicationProgressTest {
                     returningListener.packets.get(2)).batchSize());
             ChunkDelivery.quit(returning);
         }
+    }
+
+    @Test
+    void aReadyMarkThatWinsTheChunkClaimRetiresTheOwedLoaderEvent() throws Exception {
+        try (Fixture f = new Fixture(); var ignored = loaderEvents()) {
+            f.deliver();
+            var playerIsland = new IslandRegistry.PIsland(1, 0);
+            var chunkIsland = new IslandRegistry.PIsland(2, 0);
+            var playerChunk = new ChunkPos(f.chunk.position.x() + 80, f.chunk.position.z());
+            field(Entity.class, "chunkPosition").set(f.player, playerChunk);
+            f.async(Map.of(playerChunk, playerIsland, f.chunk.position, chunkIsland));
+
+            var probe = f.allocate(ClaimProbeServer.class);
+            field(MinecraftServer.class, "serverThread").set(probe, Thread.currentThread());
+            probe.atChunkClaim = () -> IslandCommands.mainHolds(playerIsland);
+            probe.beforeClaim = () -> {
+                var mark = new FutureTask<Void>(() -> {
+                    assertTrue(chunkIsland.tryClaimAutonomousWork());
+                    try {
+                        // onChunkReadyToSend can mark a recipient on the chunk's thread.
+                        ChunkDelivery.track(f.player, f.chunk);
+                    } finally {
+                        chunkIsland.unitClaim.set(false);
+                    }
+                    return null;
+                });
+                Thread.ofPlatform().daemon().start(mark);
+                try {
+                    mark.get(5, TimeUnit.SECONDS);
+                } catch (Exception failure) {
+                    throw new AssertionError(failure);
+                }
+            };
+            field(RegionScheduler.class, "server").set(null, probe);
+
+            var attachment = new ClientboundLevelChunkWithLightPacket(-1, -1, null, null);
+            VanillaChunkSends.follow(f.player, f.level, sent -> f.listener.send(attachment));
+            f.awaitReceipts();
+            assertTrue(ChunkDelivery.isPending(f.player, f.chunk.position.pack()), "the ready mark replaced the record");
+            assertEquals(List.of(), f.listener.packets.subList(3, f.listener.packets.size()),
+                    "the old send must not deliver attachments after its tracking record was replaced");
+
+            Packet<?> packet = f.sealTracked(f.chunk).entry.packet;
+            ChunkDelivery.sendNextChunks(f.player, f.level, 1);
+            VanillaChunkSends.follow(f.player, f.level, sent -> f.listener.send(attachment));
+            f.awaitReceipts();
+            assertEquals(List.of(ClientboundChunkBatchStartPacket.INSTANCE, packet,
+                    new ClientboundChunkBatchFinishedPacket(1), attachment),
+                    f.listener.packets.subList(3, f.listener.packets.size()));
+        }
+    }
+
+    private static AutoCloseable loaderEvents() throws ReflectiveOperationException {
+        Field platform = field(PlatformUtils.class, "minecraftPlatform");
+        Object previous = platform.get(null);
+        platform.set(null, new MinecraftPlatform() {
+            @Override public boolean firesChunkSent() { return true; }
+        });
+        return () -> platform.set(null, previous);
     }
 
     @Test
@@ -895,14 +963,10 @@ class ChunkDeliveryPublicationProgressTest {
             player.localLevel = level;
             field(Entity.class, "uuid").set(player, UUID.randomUUID());
             field(Entity.class, "chunkPosition").set(player, chunk.position);
-            listener = allocate(TestListener.class);
-            listener.eventLoop = eventLoop;
-            listener.release = new CountDownLatch(1);
-            listener.packets = new ArrayList<>();
-            listener.receipts = new ArrayList<>();
+            listener = allocateListener();
             listener.player = player;
             player.connection = listener;
-            for (String name : List.of("active", "pool", "transitionPool", "orphanFatalFailure")) {
+            for (String name : List.of("active", "pool", "transitionPool", "orphanFatalFailure", "server")) {
                 schedulerGlobals.put(name, field(RegionScheduler.class, name).get(null));
             }
             for (String name : List.of("CONN_GENS", "BATCH_IDS")) {
@@ -922,13 +986,45 @@ class ChunkDeliveryPublicationProgressTest {
         }
 
         /** A second play listener on the same connection's EventLoop (reconfiguration re-entry). */
-        TestListener allocateListener() throws InstantiationException {
+        TestListener allocateListener() throws ReflectiveOperationException {
             TestListener next = allocate(TestListener.class);
             next.eventLoop = eventLoop;
             next.release = new CountDownLatch(1);
             next.packets = new ArrayList<>();
             next.receipts = new ArrayList<>();
+            field(ServerCommonPacketListenerImpl.class, "connection").set(next, new Connection(PacketFlow.SERVERBOUND) {
+                @Override public void send(Packet<?> packet, ChannelFutureListener listener, boolean flush) {
+                    if (eventLoop.inEventLoop()) next.packets.add(packet);
+                    else next.receipts.add(eventLoop.submit(() -> next.packets.add(packet)));
+                }
+            });
             return next;
+        }
+
+        void deliver() throws Exception {
+            physicalMain(level);
+            ready();
+            listener.release.countDown();
+            ChunkDelivery.sendNextChunks(player, level, 1);
+            awaitReceipts();
+            assertEquals(1, ChunkDelivery.applyCompletedChunkBatch(player));
+        }
+
+        @SuppressWarnings("unchecked")
+        Map<ServerLevel, RegionizedServer> runtimes() throws ReflectiveOperationException {
+            return (Map<ServerLevel, RegionizedServer>) field(RegionScheduler.class, "PER_LEVEL").get(null);
+        }
+
+        void async(Map<ChunkPos, IslandRegistry.PIsland> owners) throws Exception {
+            var grid = new RegionGrid(RegionGrid.DEFAULT_SHIFT);
+            var runtime = new RegionizedServer(level, grid);
+            runtime.asyncActive = true;
+            var cells = new Long2ObjectOpenHashMap<EpochDomain>();
+            owners.forEach((pos, owner) -> cells.put(grid.keyFor(pos.pack()), owner.domain));
+            field(RegionizedServer.class, "cellDomainSnapshot").set(runtime, cells);
+            runtimes().put(level, runtime);
+            field(RegionScheduler.class, "server").set(null, level.getServer());
+            field(RegionScheduler.class, "active").setBoolean(null, true);
         }
 
         /** The new ServerPlayer that re-enters under the fixture player's UUID. */
@@ -1062,6 +1158,7 @@ class ChunkDeliveryPublicationProgressTest {
                 try {
                     ChunkDelivery.quit(player);
                     ChunkDelivery.dropLevelCache(level);
+                    runtimes().remove(level);
                 } finally {
                     for (Map.Entry<AtomicLong, Long> entry : counters.entrySet()) {
                         entry.getKey().set(entry.getValue());
@@ -1092,7 +1189,7 @@ class ChunkDeliveryPublicationProgressTest {
         @Override
         public void fabrolia$enqueueChunkForget(ClientboundForgetLevelChunkPacket packet) {
             if (onForgetOffer != null) onForgetOffer.run();
-            receipts.add(eventLoop.submit(() -> packets.add(packet)));
+            receipts.add(eventLoop.submit(() -> send(packet)));
         }
 
         @Override
@@ -1106,7 +1203,7 @@ class ChunkDeliveryPublicationProgressTest {
             receipts.add(eventLoop.submit(() -> {
                 assertTrue(eventLoop.inEventLoop());
                 assertTrue(release.await(5, TimeUnit.SECONDS), "Main must release the queued receipt");
-                publication.runPublished(packets::add);
+                publication.runPublished(this::send);
                 return null;
             }));
         }
@@ -1119,12 +1216,29 @@ class ChunkDeliveryPublicationProgressTest {
         @Override public boolean isAlive() { return true; }
     }
 
+    private static final class ClaimProbeServer extends net.minecraft.server.dedicated.DedicatedServer {
+        Runnable beforeClaim;
+        BooleanSupplier atChunkClaim;
+
+        private ClaimProbeServer() { super(null, null, null, null, null, null, null, null, null, null); }
+
+        @Override public boolean isSameThread() {
+            Runnable action = beforeClaim;
+            if (action != null && super.isSameThread() && atChunkClaim.getAsBoolean()) {
+                beforeClaim = null;
+                action.run();
+            }
+            return super.isSameThread();
+        }
+    }
+
     private static final class TestLevel extends ServerLevel {
         TestChunkSource source;
         net.minecraft.world.TickRateManager rate;
         private TestLevel() { super(null, null, null, null, null, null, null, false); }
         @Override public net.minecraft.world.TickRateManager tickRateManager() { return rate; }
         @Override public ServerChunkCache getChunkSource() { return source; }
+        @Override public net.minecraft.resources.ResourceKey<Level> dimension() { return Level.OVERWORLD; }
     }
 
     private static final class TestChunkSource extends ServerChunkCache {
