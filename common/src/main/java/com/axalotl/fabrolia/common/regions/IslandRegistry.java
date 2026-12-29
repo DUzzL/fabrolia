@@ -153,13 +153,14 @@ public final class IslandRegistry {
             return eventWave;
         }
 
-        void rollOverCapturedBlockEvents() {
+        ArrayList<StampedEvent> takeHeldBlockEvents() {
             synchronized (pendingBlockEvents) {
                 waveRemaining = 0;
                 eventWave = 0;
-                if (unitBlockEvents.isEmpty()) return;
+                if (unitBlockEvents.isEmpty()) return null;
                 nextUnitEvents.addAll(unitBlockEvents);
                 unitBlockEvents.clear();
+                return takeAllStampedEvents(logicalTick + 1);
             }
         }
 

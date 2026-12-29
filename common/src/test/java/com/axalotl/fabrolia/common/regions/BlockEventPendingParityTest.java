@@ -389,6 +389,26 @@ class BlockEventPendingParityTest {
     }
 
     @Test
+    void aRetiringOwnerReturnsItsHeldHeadBeforeALaterSharedPost() throws Exception {
+        try (Fixture f = new Fixture(false)) {
+            f.enableTopology();
+            f.fullCell(0, true);
+            f.runtime.rebuildIslandsIfDirty();
+            var old = f.runtime.islandOwnerOfChunk(0L);
+            IslandBlockEvents.beginUnitCapture(old);
+            try { f.post(1); } finally { IslandBlockEvents.endUnitCapture(f.level); }
+            f.post(2);
+            f.fullCell(0, false);
+            f.level.fabricatedGameTime += 100;
+            f.runtime.rebuildIslandsIfDirty();
+            assertNull(f.runtime.islandOwnerOfChunk(0L));
+            f.drain();
+            assertEquals(List.of(1, 2), f.level.ran);
+            assertTrue(f.level.pending.isEmpty());
+        }
+    }
+
+    @Test
     void abortedCaptureRetainsItsUnconsumedRolloverExactlyOnce() throws Exception {
         try (Fixture f = new Fixture(true)) {
             IslandBlockEvents.beginUnitCapture(f.island);
@@ -542,7 +562,7 @@ class BlockEventPendingParityTest {
             BlockEventData successor = f.event(1);
             assertNotSame(old, successor);
             assertTrue(IslandBlockEvents.enqueue(f.level, successor));
-            IslandBlockEvents.carryPendingEvent(f.level, f.island, carried.getFirst());
+            IslandBlockEvents.restorePending(f.runtime, carried);
             assertEquals(0, f.island.eventStashDepths()[0], "the cancelled carry is no longer admitted");
             assertSame(successor, f.level.pending.get(old));
             f.drain();
