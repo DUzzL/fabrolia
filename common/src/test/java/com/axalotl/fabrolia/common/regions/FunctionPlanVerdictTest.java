@@ -1,7 +1,9 @@
 package com.axalotl.fabrolia.common.regions;
 
 import net.minecraft.advancements.AdvancementRewards;
+import net.minecraft.commands.CacheableFunction;
 import net.minecraft.core.HolderSet;
+import net.minecraft.resources.Identifier;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
@@ -109,6 +111,22 @@ class FunctionPlanVerdictTest {
                 FunctionPlanFixture.kinds(root));
         assertTrue(root.lines().get(0).reason().contains("bac_eventhorizon"));
         assertTrue(root.lines().get(5).reason().contains("bac_divers_dozen_count"));
+    }
+
+    @Test
+    void aRewardCanFinishOnItsOwnerEvenWhenACallingTickLineMustWait() {
+        FunctionPlanFixture pack = new FunctionPlanFixture()
+                .advancement("p:child", new AdvancementRewards(0, HolderSet.empty(), List.of(),
+                        Optional.of(new CacheableFunction(Identifier.parse("p:apply")))))
+                .function("p:apply", "setblock 8 -63 24 emerald_block", "tag @s add done")
+                .function("p:grant", "advancement grant @s only p:child")
+                .reward("p:pulse", "p:grant")
+                .function("p:caller", "function p:grant", "execute if entity @s[tag=done] run tag @s add seen")
+                .function("p:tick", "execute as @a run function p:caller")
+                .tag("minecraft:tick", "p:tick");
+        FunctionPlan plan = pack.plan();
+        assertTrue(plan.ownerLocal(pack.fn("p:grant")), "the repeating parent must not miss the player's flush");
+        assertEquals(Map.of(1, ESCALATE), FunctionPlanFixture.kinds(plan.tickRoots.getFirst()));
     }
 
     @Test
