@@ -170,14 +170,14 @@ public final class IslandRegistry {
             return eventWave;
         }
 
-        ArrayList<BlockEventData> takeCapturedBlockEvents() {
+        ArrayList<StampedEvent> takeHeldBlockEvents() {
             synchronized (pendingBlockEvents) {
                 waveRemaining = 0;
                 eventWave = 0;
                 if (unitBlockEvents.isEmpty()) return null;
-                var out = new ArrayList<>(unitBlockEvents);
+                nextUnitEvents.addAll(unitBlockEvents);
                 unitBlockEvents.clear();
-                return out;
+                return takeAllStampedEvents(logicalTick + 1);
             }
         }
 

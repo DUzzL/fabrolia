@@ -294,7 +294,7 @@ public final class RegionizedServer {
 
     /** Main thread: rebuild body is between its BFS population read and the committed snapshot. */
     private boolean topologyRebuildInFlight;
-    private ArrayList<BlockEventData> topologyBlockEvents;
+    private ArrayList<IslandRegistry.PIsland.StampedEvent> topologyBlockEvents;
     private long lastTopologyRebuildGameTime;
     private int regionCountAtLastRebuild;
 
@@ -1203,7 +1203,7 @@ public final class RegionizedServer {
                 topologyRebuildInFlight = true;
                 try {
                     rebuildIslandsBody();
-                    if (topologyBlockEvents != null) IslandBlockEvents.finishTopologyReplay(this, topologyBlockEvents);
+                    if (topologyBlockEvents != null) IslandBlockEvents.restorePending(this, topologyBlockEvents);
                 } finally {
                     topologyBlockEvents = null;
                     topologyRebuildInFlight = false;
@@ -1337,8 +1337,8 @@ public final class RegionizedServer {
             for (IslandRegistry.PIsland p : islandRegistry.islands()) {
                 var evs = p.takeAllStampedEvents(level.getGameTime());
                 if (evs != null) {
-                    if (unstashedEvs == null) unstashedEvs = new ArrayList<>();
-                    unstashedEvs.addAll(evs);
+                    if (unstashedEvs == null) unstashedEvs = evs;
+                    else unstashedEvs.addAll(evs);
                 }
                 Runnable op;
                 while ((op = p.domain.deferredOps.poll()) != null) {
@@ -1359,6 +1359,10 @@ public final class RegionizedServer {
                     unstashedBlockUpdates.addAll(p.pendingBlockUpdates);
                     p.pendingBlockUpdates.clear();
                 }
+            }
+            if (unstashedEvs != null) {
+                if (topologyBlockEvents == null) topologyBlockEvents = unstashedEvs;
+                else topologyBlockEvents.addAll(unstashedEvs);
             }
             if (unstashedOps != null) replayIslandOpsUnderQuiesce(unstashedOps);
         }
@@ -1444,16 +1448,6 @@ public final class RegionizedServer {
                 CrossDimArrivals.reroute(this, arrivalCarryIslands.get(i));
             }
             RaidIslandDispatch.reassignAfterTopology(this, arrivalCarryIslands);
-        }
-        // Events go straight to their new owner's stash; ownerless ones to the shared queue Main drains this tick.
-        if (unstashedEvs != null) {
-            for (int i = 0, n = unstashedEvs.size(); i < n; i++) {
-                IslandRegistry.PIsland.StampedEvent ev = unstashedEvs.get(i);
-                IslandRegistry.PIsland owner = asyncActive
-                        ? islandOwnerOfChunk(ChunkPos.pack(ev.ev().pos()))
-                        : null;
-                IslandBlockEvents.carryPendingEvent(level, owner, ev);
-            }
         }
         if (unstashedSnapshotKeys != null && asyncActive) {
             for (int i = 0, n = unstashedSnapshotKeys.size(); i < n; i++) {
@@ -1870,7 +1864,7 @@ public final class RegionizedServer {
     boolean captureTopologyBlockEvent(BlockEventData event) {
         if (!currentThreadHoldsAllClaims() || !topologyRebuildInFlight) return false;
         if (topologyBlockEvents == null) topologyBlockEvents = new ArrayList<>();
-        topologyBlockEvents.add(event);
+        topologyBlockEvents.add(new IslandRegistry.PIsland.StampedEvent(event, level.getGameTime()));
         return true;
     }
 

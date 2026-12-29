@@ -309,11 +309,110 @@ class BlockEventPendingParityTest {
     }
 
     @Test
+    void heldHeadCannotOvertakeThePreviousTailAtMainPartition() throws Exception {
+        for (boolean repost : List.of(false, true)) {
+            try (Fixture f = new Fixture(true)) {
+                routed(f.island, () -> f.post(0)); // Tail of the previous unit.
+                IslandBlockEvents.beginUnitCapture(f.island);
+                try {
+                    f.post(1);
+                    f.post(2);
+                } finally {
+                    IslandBlockEvents.endUnitCapture(f.level); // Scheduled admission refused.
+                }
+                assertTrue(IslandBlockEvents.runPartitioned(f.level));
+                assertFalse(IslandBlockEvents.enqueue(f.level, f.event(1)));
+                IslandBlockEvents.beginUnitCapture(f.island);
+                try {
+                    if (repost) {
+                        f.clear(1);
+                        f.post(1);
+                    }
+                    f.post(3);
+                    IslandBlockEvents.runIslandEvents(f.runtime, f.island, f.island.domain);
+                } finally {
+                    IslandBlockEvents.endUnitCapture(f.level);
+                }
+                assertEquals(repost ? List.of(0, 2, 1, 3) : List.of(0, 1, 2, 3), f.level.ran);
+                assertTrue(f.level.pending.isEmpty());
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void aHeldHeadStaysBetweenOlderAndNewerSharedPosts(boolean repost) throws Exception {
+        try (Fixture f = new Fixture(true)) {
+            f.post(0);
+            routed(f.island, () -> f.post(1));
+            IslandBlockEvents.beginUnitCapture(f.island);
+            try { f.post(2); } finally { IslandBlockEvents.endUnitCapture(f.level); }
+            f.post(3);
+            if (repost) {
+                f.clear(2);
+                f.post(2);
+            }
+            f.drain();
+            assertEquals(repost ? List.of(0, 1, 3, 2) : List.of(0, 1, 2, 3), f.level.ran);
+            assertTrue(f.level.pending.isEmpty());
+        }
+    }
+
+    @Test
+    void aMergeKeepsHeldHeadsInAdmissionOrderRatherThanOwnerOrder() throws Exception {
+        try (Fixture f = new Fixture(false)) {
+            f.enableTopology();
+            f.fullCell(0, true);
+            f.fullCell(4, true);
+            f.runtime.rebuildIslandsIfDirty();
+            var owners = f.runtime.islandRegistry.islands().iterator();
+            var later = owners.next();
+            var earlier = owners.next();
+            for (var owner : List.of(earlier, later)) {
+                int x = (int) owner.cells.iterator().nextLong() * 128;
+                IslandBlockEvents.beginUnitCapture(owner);
+                try {
+                    f.level.blockEvent(new BlockPos(x, 64, 0), f.level.block, owner == earlier ? 1 : 2, 0);
+                } finally {
+                    IslandBlockEvents.endUnitCapture(f.level);
+                }
+            }
+            f.fullCell(2, true);
+            f.runtime.rebuildIslandsIfDirty();
+            var merged = f.runtime.islandOwnerOfChunk(0L);
+            assertSame(merged, f.runtime.islandOwnerOfChunk(ChunkPos.pack(4 << 3, 0)));
+            IslandBlockEvents.runPartitioned(f.level);
+            IslandBlockEvents.runIslandEvents(f.runtime, merged, merged.domain);
+            assertEquals(List.of(1, 2), f.level.ran);
+            assertTrue(f.level.pending.isEmpty());
+        }
+    }
+
+    @Test
+    void aRetiringOwnerReturnsItsHeldHeadBeforeALaterSharedPost() throws Exception {
+        try (Fixture f = new Fixture(false)) {
+            f.enableTopology();
+            f.fullCell(0, true);
+            f.runtime.rebuildIslandsIfDirty();
+            var old = f.runtime.islandOwnerOfChunk(0L);
+            IslandBlockEvents.beginUnitCapture(old);
+            try { f.post(1); } finally { IslandBlockEvents.endUnitCapture(f.level); }
+            f.post(2);
+            f.fullCell(0, false);
+            f.level.fabricatedGameTime += 100;
+            f.runtime.rebuildIslandsIfDirty();
+            assertNull(f.runtime.islandOwnerOfChunk(0L));
+            f.drain();
+            assertEquals(List.of(1, 2), f.level.ran);
+            assertTrue(f.level.pending.isEmpty());
+        }
+    }
+
+    @Test
     void abortedCaptureRetainsItsUnconsumedRolloverExactlyOnce() throws Exception {
         try (Fixture f = new Fixture(true)) {
             IslandBlockEvents.beginUnitCapture(f.island);
             try { f.post(1); } finally { IslandBlockEvents.endUnitCapture(f.level); }
-            assertEquals(1, f.level.events.size());
             assertEquals(1, f.level.pending.size());
             assertFalse(IslandBlockEvents.enqueue(f.level, f.event(1)));
             f.drain();
@@ -463,7 +562,7 @@ class BlockEventPendingParityTest {
             BlockEventData successor = f.event(1);
             assertNotSame(old, successor);
             assertTrue(IslandBlockEvents.enqueue(f.level, successor));
-            IslandBlockEvents.carryPendingEvent(f.level, f.island, carried.getFirst());
+            IslandBlockEvents.restorePending(f.runtime, carried);
             assertEquals(0, f.island.eventStashDepths()[0], "the cancelled carry is no longer admitted");
             assertSame(successor, f.level.pending.get(old));
             f.drain();

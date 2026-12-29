@@ -10,10 +10,8 @@ import net.minecraft.world.level.ChunkPos;
 
 import java.util.ArrayList;
 import java.util.Collection;
-import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.List;
-import java.util.Set;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.Predicate;
 
@@ -125,7 +123,7 @@ public final class IslandBlockEvents {
         if (island != null) island.unitCaptureOpen = true;
     }
 
-    /** Ends capture and flushes any aborted-unit leftovers back to the shared set. */
+    /** A late scheduled HOLD leaves this head behind the previous unit's tail, not in Main's prefix. */
     public static void endUnitCapture(ServerLevel level) {
         IslandRegistry.PIsland island = CAPTURING_ISLAND.get();
         CAPTURING.set(Boolean.FALSE);
@@ -133,16 +131,9 @@ public final class IslandBlockEvents {
         if (island == null) return;
         BlockEventQueueAccess acc = (BlockEventQueueAccess) level;
         synchronized (acc.fabrolia$blockEventLock()) {
-            // Closed under the lock routed enqueues hold so no routed post joins after leftovers are taken.
             island.unitCaptureOpen = false;
-            ArrayList<BlockEventData> leftovers = island.takeCapturedBlockEvents();
-            if (leftovers != null) {
-                for (BlockEventData ev : leftovers) {
-                    if (acc.fabrolia$pendingBlockEventIdentities().contains(ev)) {
-                        acc.fabrolia$blockEvents().add(ev);
-                    }
-                }
-            }
+            var held = island.takeHeldBlockEvents();
+            if (held != null) restorePending(RegionScheduler.forLevel(level), held);
         }
     }
 
@@ -169,50 +160,47 @@ public final class IslandBlockEvents {
         return changed;
     }
 
-    /** Retains admission across topology transfers without resurrecting a cancelled event. */
-    public static void carryPendingEvent(ServerLevel level, IslandRegistry.PIsland owner,
-                                         IslandRegistry.PIsland.StampedEvent event) {
-        BlockEventQueueAccess acc = (BlockEventQueueAccess) level;
-        synchronized (acc.fabrolia$blockEventLock()) {
-            // Object identity distinguishes a cancelled admission from an equal event posted during carry.
-            if (acc.fabrolia$pendingBlockEventIdentities().get(event.ev()) != event.ev()) return;
-            if (owner == null) acc.fabrolia$blockEvents().add(event.ev());
-            else owner.stashStamped(event);
-        }
-    }
-
-    /** Append the replay and any older shared admissions after the carried stash. */
-    static void finishTopologyReplay(RegionizedServer rs, List<BlockEventData> events) {
+    /** At a HOLD or a rebuild, transfer each owner's prefix in admission order, not source-queue order. */
+    static void restorePending(RegionizedServer rs, List<IslandRegistry.PIsland.StampedEvent> events) {
         BlockEventQueueAccess acc = (BlockEventQueueAccess) rs.level;
         synchronized (acc.fabrolia$blockEventLock()) {
             var pending = acc.fabrolia$pendingBlockEventIdentities();
             var shared = acc.fabrolia$blockEvents();
-            IdentityHashMap<IslandRegistry.PIsland, BlockEventData> through = new IdentityHashMap<>();
-            Set<BlockEventData> replay = Collections.newSetFromMap(new IdentityHashMap<>());
-            for (BlockEventData event : events) {
-                if (pending.get(event) != event) continue;
-                IslandRegistry.PIsland owner = rs.asyncActive ? ownerIsland(rs, event) : null;
-                if (owner == null) {
-                    shared.add(event);
-                } else {
-                    replay.add(event);
-                    through.put(owner, event);
+            // An equal repost is not the cancelled admission.
+            var carried = new IdentityHashMap<BlockEventData, IslandRegistry.PIsland.StampedEvent>(events.size());
+            for (var stamp : events) carried.put(stamp.ev(), stamp);
+            var through = new IdentityHashMap<IslandRegistry.PIsland, BlockEventData>();
+            for (var event : pending) {
+                if (carried.containsKey(event)) {
+                    through.put(rs.asyncActive ? rs.islandOwnerOfChunk(ChunkPos.pack(event.pos())) : null, event);
                 }
             }
-            // The admission set orders the two queues without re-admitting either. Leave each newer suffix alone.
             if (through.isEmpty()) return;
-            for (BlockEventData event : pending) {
-                boolean replayed = replay.contains(event);
-                if (!replayed && !shared.contains(event)) continue;
-                IslandRegistry.PIsland owner = ownerIsland(rs, event);
-                BlockEventData tail = through.get(owner);
-                if (tail == null) continue;
-                if (!replayed) shared.remove(event);
-                owner.stashBlockEvent(event, rs.level.getGameTime());
+            // A retiring island's events can precede entries already in Main's queue.
+            var global = through.containsKey(null) ? new ArrayList<BlockEventData>() : null;
+            for (var event : pending) {
+                var stamp = carried.get(event);
+                if (stamp == null && !shared.contains(event)) continue;
+                var owner = rs.asyncActive ? rs.islandOwnerOfChunk(ChunkPos.pack(event.pos())) : null;
+                var tail = through.get(owner);
+                if (owner == null || tail == null) {
+                    if (global != null) global.add(event);
+                    continue;
+                }
+                if (stamp == null) {
+                    shared.remove(event);
+                    owner.stashBlockEvent(event, rs.level.getGameTime());
+                } else {
+                    owner.stashStamped(stamp);
+                }
                 if (event == tail) {
                     through.remove(owner);
                     if (through.isEmpty()) break;
                 }
+            }
+            if (global != null) {
+                shared.clear();
+                shared.addAll(global);
             }
         }
     }
