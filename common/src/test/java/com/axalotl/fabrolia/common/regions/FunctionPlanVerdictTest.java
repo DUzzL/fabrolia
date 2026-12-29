@@ -45,10 +45,13 @@ class FunctionPlanVerdictTest {
                         "execute as @e[type=marker] positioned as @s run function p:column",
                         "execute as @e[type=marker] positioned as @s at @s run function p:column",
                         "execute as @e[type=marker] positioned as @s run tag @s add seen",
-                        "execute as @e[type=marker] at @s positioned as @s run function p:column")
+                        "execute as @e[type=marker] at @s positioned as @s run function p:column",
+                        "execute as @e[type=marker] at @s positioned 0 0 0 positioned as @s run function p:column",
+                        "execute as @e[type=marker,distance=..48] positioned as @s run function p:column")
                 .tag("minecraft:tick", "p:tick");
         FunctionPlan plan = pack.plan();
-        assertEquals(Map.of(1, ESCALATE, 2, ESCALATE, 3, ESCALATE, 4, PARTITION, 5, PARTITION, 6, PARTITION),
+        assertEquals(Map.of(1, ESCALATE, 2, ESCALATE, 3, ESCALATE, 4, PARTITION,
+                        5, PARTITION, 6, PARTITION, 7, PARTITION, 8, PARTITION),
                 FunctionPlanFixture.kinds(plan.tickRoots.getFirst()));
         assertTrue(plan.ownerLocal(pack.fn("p:pulse")));
     }
