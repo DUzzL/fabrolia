@@ -33,8 +33,7 @@ abstract class DaylightOrderMixin {
 
         DetectorEpochHolder holder = (DetectorEpochHolder) detector;
         long memo = DetectorOrderClock.memo(epoch);
-        if (!DetectorOrderClock.due(holder.fabrolia$lastDetectorEpoch(), memo,
-                OrderIds.opensDetectorEpoch((ServerLevel) level))) {
+        if (!OrderIds.detectorDue((ServerLevel) level, holder.fabrolia$lastDetectorEpoch(), epoch)) {
             holder.fabrolia$setDetectorEpoch(memo);
             return;
         }

@@ -111,6 +111,14 @@ public final class DetectorOrderClock {
         return entry != null && entry.epoch == epoch ? entry.sample : current.sample;
     }
 
+    boolean dueInUnit(long last, long epoch, long slot, long previousCompletedTick) {
+        boolean opens = opensEpoch(slot);
+        if (!due(last, memo(epoch), opens)) return false;
+        // A resident detector may have missed the boundary while its chunk was not ticking.
+        // Catch up only if the island itself did not complete a unit in this epoch.
+        return opens || previousCompletedTick == Long.MIN_VALUE || epochAt(previousCompletedTick) != epoch;
+    }
+
     public static long memo(long epoch) {
         return -2 - epoch; // Disjoint from normal wall epochs and the initial sentinel.
     }

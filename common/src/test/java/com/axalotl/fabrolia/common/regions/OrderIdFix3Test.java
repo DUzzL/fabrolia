@@ -198,8 +198,11 @@ class OrderIdFix3Test {
     @Test
     void bothDetectorGatesAskWhetherTheTickOpensAnEpoch() throws Exception {
         String order = TestSources.commonSourceWithFallback("mixin/orderid/DaylightOrderMixin.java");
-        assertTrue(order.contains("DetectorOrderClock.due(holder.fabrolia$lastDetectorEpoch(), memo,"));
-        assertTrue(order.contains("OrderIds.opensDetectorEpoch((ServerLevel) level)"));
+        assertTrue(order.contains("OrderIds.detectorDue((ServerLevel) level, holder.fabrolia$lastDetectorEpoch(), epoch)"));
+        String ids = TestSources.commonSourceWithFallback("regions/OrderIds.java");
+        assertTrue(ids.contains("detector.dueInUnit(last, epoch, detectorSlot(island),"));
+        String clock = TestSources.commonSourceWithFallback("regions/DetectorOrderClock.java");
+        assertTrue(clock.contains("boolean opens = opensEpoch(slot);"));
         String wall = TestSources.commonSourceWithFallback("mixin/world/DaylightDetectorBlockMixin.java");
         assertTrue(wall.contains("holder.fabrolia$lastDetectorEpoch(), epoch, Math.floorMod(wall, 20L) == 0)"));
     }
