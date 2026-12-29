@@ -1778,10 +1778,17 @@ public final class RegionizedServer {
         EpochDomain old = r.domain;
         if (old == null || old.owner == null || d.owner == null) return;
         long from = old.tickToken(), to = d.tickToken();
-        if (from == to) return;
+        long horizonLag = d.tickMarkLagFrom(old);
+        if (from == to && horizonLag == 0L) return;
         for (Entity e : r.entities) {
-            ((RegionKeyed) e).fabrolia$carryRegionTickMark(from, to);
-            if (e instanceof ServerPlayer player) AsyncIslandPlayerTicks.state(player).session.carryTerminal(from, to);
+            if (e instanceof ServerPlayer player) {
+                if (from != to) {
+                    ((RegionKeyed) e).fabrolia$carryRegionTickMark(from, to);
+                    AsyncIslandPlayerTicks.state(player).session.carryTerminal(from, to);
+                }
+            } else {
+                EpochDomain.carryTickMark((RegionKeyed) e, from, to, horizonLag);
+            }
         }
     }
 
@@ -1996,11 +2003,17 @@ public final class RegionizedServer {
         removeFromIndex(from, e);
         Region to = regionizer.admitEntity(newKey, e);
         ((RegionKeyed) e).fabrolia$setRegionKey(newKey);
-        // Carry the tick mark across domains so the target does not tick it again. A CAS from the old domain's
-        // current token: an entity that has not ticked this epoch keeps the tick it is owed. A5 counts a player's.
-        if (from.domain != null && to.domain != null && from.domain != to.domain) {
-            ((RegionKeyed) e).fabrolia$carryRegionTickMark(from.domain.tickToken(),
-                    fenced && !(e instanceof ServerPlayer) ? to.domain.tokenAfter(from.domain) : to.domain.tickToken());
+        // Carry the tick mark so the target does not repeat a consumed phase. A5 counts a player's turns.
+        EpochDomain source = from.domain, target = to.domain;
+        if (source != null && target != null && source != target) {
+            RegionKeyed keyed = (RegionKeyed) e;
+            long fromToken = source.tickToken(), toToken = target.tickToken();
+            if (fenced && !(e instanceof ServerPlayer)) {
+                long lag = target.tickMarkLagFrom(source);
+                EpochDomain.carryTickMark(keyed, fromToken, toToken, lag);
+            } else {
+                keyed.fabrolia$carryRegionTickMark(fromToken, toToken);
+            }
         }
     }
 

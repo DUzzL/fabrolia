@@ -149,8 +149,8 @@ public abstract class EntityMixin implements ParallelProcessor.TickGuard, Region
     @Override
     public boolean fabrolia$carryRegionTickMark(long expectedFrom, long newToken) {
         // CAS only from expectedFrom so an entity that never ticked under that predecessor stays eligible.
-        if (expectedFrom == newToken) return false;
-        return fabrolia$lastRegionTickToken.compareAndSet(expectedFrom, newToken);
+        return expectedFrom != newToken && fabrolia$lastRegionTickToken.get() == expectedFrom
+                && fabrolia$lastRegionTickToken.compareAndSet(expectedFrom, newToken);
     }
 
     @Override

@@ -230,17 +230,36 @@ final class EpochDomain {
         epoch++;
     }
 
-    /**
-     * While no island runs: mark for an entity arriving from {@code from} that already ticked at
-     * {@code from.entityPhaseTime}; an island behind that tick skips it until caught up.
-     */
-    long tokenAfter(EpochDomain from) {
-        IslandRegistry.PIsland island = owner;
-        if (island == null || from.owner == null) return tickToken();
-        // A unit parked in front of its entity phase, else the next unit.
-        long next = unitGameTime > entityPhaseTime ? unitGameTime : Math.max(unitGameTime, island.logicalTick) + 1L;
-        long behind = from.entityPhaseTime - next + 1L;
-        return behind > 0L && behind < MainClock.OVERLOAD_LAG
-                ? tickTokenPrefix | RegionKeyed.UP_TO | (epoch + behind & TICK_TOKEN_EPOCH_MASK) : tickToken();
+    /** Compare the source's phase with the phase immediately before the destination's next entity pass. */
+    long tickMarkLagFrom(EpochDomain from) {
+        if (owner == null || from.owner == null) return 0L;
+        return from.completedEntityPhaseTime() - completedEntityPhaseTime();
+    }
+
+    private long completedEntityPhaseTime() {
+        long phase = entityPhaseTime;
+        // A new or restarted timeline may have no phase yet, or an inherited stamp from its old clock.
+        return phase > unitGameTime ? owner.logicalTick : Math.max(phase, owner.logicalTick);
+    }
+
+    /** A move does not consume an entity phase, even when it crosses a clock that already ran one. */
+    static void carryTickMark(RegionKeyed entity, long from, long to, long lag) {
+        if (from == to && lag == 0L) return;
+        if (entity.fabrolia$carryRegionTickMark(from, markThrough(to, lag))) return;
+        // A through-mark may be behind the destination epoch until the next actual entity pass.
+        for (long offset = 1 - MainClock.OVERLOAD_LAG; offset < MainClock.OVERLOAD_LAG; offset++) {
+            if (entity.fabrolia$carryRegionTickMark(throughToken(from, offset), markThrough(to, lag + offset))) return;
+        }
+    }
+
+    private static long markThrough(long token, long remaining) {
+        // An overloaded owner must not stall the arrival until it catches up.
+        return remaining == 0 || remaining >= MainClock.OVERLOAD_LAG ? token : throughToken(token, remaining);
+    }
+
+    private static long throughToken(long token, long offset) {
+        // A newborn can have epoch zero. A negative offset must not borrow from its prefix.
+        long epochMask = RegionKeyed.UP_TO - 1L;
+        return (token & ~epochMask) | RegionKeyed.UP_TO | ((token + offset) & epochMask);
     }
 }

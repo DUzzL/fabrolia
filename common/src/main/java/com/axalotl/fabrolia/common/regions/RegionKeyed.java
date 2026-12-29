@@ -7,7 +7,7 @@ package com.axalotl.fabrolia.common.regions;
 public interface RegionKeyed {
     long NO_REGION = Long.MIN_VALUE;
 
-    /** Flag bit meaning the entity has already ticked through the encoded token ({@link EpochDomain#tokenAfter}). */
+    /** Flag bit meaning the entity has already ticked through the encoded token. */
     long UP_TO = 1L << 47;
 
     static boolean hasHadTick(long mark, long token) {
