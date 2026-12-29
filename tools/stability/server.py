@@ -368,7 +368,7 @@ class Server:
             self.cmd(f'tick rate {self.settings["tick_rate"]}')
         self.wait_ticks(2)
         if self.profile != 'vanilla':
-            status = self.cmd('fabrolia regions')
+            status = self.cmd('fabrolia status')
             check(re.search(r'Async islands\s*:?\s*on\b', status, re.I), f'Islands inactive: {status}')
         if self.starts == 1:
             for key, value in [('spawn_mobs','false'), ('advance_time','false'), ('mob_drops','false'),
