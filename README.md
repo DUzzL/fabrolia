@@ -127,6 +127,7 @@ for scheduler activity and the per-dimension island breakdown.
 | `enableRegionThreading` | `true` | Enable regional workers; does not select the clock. |
 | `enablePlayerTickActor` | `true` | Tick eligible players on their own island. |
 | `regionWorkerCount` | `-1` | Worker threads; `-1` uses the core count minus two. |
+| `regionWorkerCores` | `"off"` | `"cache"` keeps region workers and mob helpers on CPUs sharing an L3 cache (64-bit Linux, restart required). It respects the server's CPU mask. If there is only one cache or placement fails, workers run unpinned. Check `/fabrolia status`. |
 | `islandEntityParallel` | `true` | Allow workers to share Java AI sensor sorts (2,048+ candidates), tracker page preparation and C2ME holder probes. The island owner runs entity ticks and callbacks in tick-list order. `false` keeps these calculations on the calling thread. |
 | `fabroliaCrossDimCoupling` | `true` | Overworld and Nether islands that overlap share one clock anchor. |
 | `synchronizedEntities` | TNT, item, XP orb | Entity types ticked serially; used only with `enableRegionThreading = false`. |

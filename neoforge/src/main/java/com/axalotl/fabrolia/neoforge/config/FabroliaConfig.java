@@ -37,6 +37,7 @@ public class FabroliaConfig {
     private static final ModConfigSpec.BooleanValue enableRegionThreading;
     private static final ModConfigSpec.BooleanValue enablePlayerTickActor;
     private static final ModConfigSpec.IntValue regionWorkerCount;
+    private static final ModConfigSpec.ConfigValue<String> regionWorkerCores;
 
     private static final ModConfigSpec.BooleanValue islandEntityParallel;
     private static final ModConfigSpec.BooleanValue islandCrowdParallel;
@@ -73,6 +74,8 @@ public class FabroliaConfig {
                 .define("enablePlayerTickActor", com.axalotl.fabrolia.common.config.FabroliaConfig.enablePlayerTickActor);
         regionWorkerCount = BUILDER.comment("Region worker threads. -1 = cores minus 2.")
                 .defineInRange("regionWorkerCount", com.axalotl.fabrolia.common.config.FabroliaConfig.regionWorkerCount, -1, Integer.MAX_VALUE);
+        regionWorkerCores = BUILDER.comment("Region worker placement: off or cache (Linux shared L3 groups). Requires a restart.")
+                .defineInList("regionWorkerCores", "off", List.of("off", "cache"));
         BUILDER.pop();
 
         BUILDER.push("islands");
@@ -99,6 +102,7 @@ public class FabroliaConfig {
         com.axalotl.fabrolia.common.config.FabroliaConfig.enableRegionThreading = enableRegionThreading.get();
         com.axalotl.fabrolia.common.config.FabroliaConfig.enablePlayerTickActor = enablePlayerTickActor.get();
         com.axalotl.fabrolia.common.config.FabroliaConfig.regionWorkerCount = regionWorkerCount.get();
+        com.axalotl.fabrolia.common.config.FabroliaConfig.regionWorkerCores = regionWorkerCores.get();
 
         com.axalotl.fabrolia.common.config.FabroliaConfig.islandEntityParallel = islandEntityParallel.get();
         com.axalotl.fabrolia.common.config.FabroliaConfig.islandCrowdParallel = islandCrowdParallel.get();
@@ -150,6 +154,7 @@ public class FabroliaConfig {
         enableRegionThreading.set(com.axalotl.fabrolia.common.config.FabroliaConfig.enableRegionThreading);
         enablePlayerTickActor.set(com.axalotl.fabrolia.common.config.FabroliaConfig.enablePlayerTickActor);
         regionWorkerCount.set(com.axalotl.fabrolia.common.config.FabroliaConfig.regionWorkerCount);
+        regionWorkerCores.set(com.axalotl.fabrolia.common.config.FabroliaConfig.regionWorkerCores);
 
         islandEntityParallel.set(com.axalotl.fabrolia.common.config.FabroliaConfig.islandEntityParallel);
         islandCrowdParallel.set(com.axalotl.fabrolia.common.config.FabroliaConfig.islandCrowdParallel);

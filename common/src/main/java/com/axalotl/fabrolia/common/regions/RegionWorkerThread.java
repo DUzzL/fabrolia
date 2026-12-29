@@ -180,6 +180,7 @@ public final class RegionWorkerThread extends Thread {
     /** Dekker wake flag: set before the final lane re-check prior to park, cleared after;
      *  submitters publish work first, then unpark only as many parked workers as needed. */
     volatile boolean parked;
+    WorkerCores.Group cacheGroup;
 
     /** Single-writer counters for operator summary; never synchronization inputs. */
     volatile long unitResumes;

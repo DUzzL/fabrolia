@@ -114,6 +114,12 @@ public class FabroliaConfig {
         e.add(intEntry("regionWorkerCount", null,
                 "Region worker threads. -1 = cores minus 2.",
                 () -> regionWorkerCount, v -> regionWorkerCount = v));
+        e.add(new Entry() {
+            public String key() { return "regionWorkerCores"; }
+            public String comment() { return "Region worker placement: off or cache (Linux shared L3 groups). Requires a restart."; }
+            public Object read() { return regionWorkerCores; }
+            public void write(Object value) { regionWorkerCores = "cache".equals(value) ? "cache" : "off"; }
+        });
         e.add(bool("islandEntityParallel", null,
                 "Parallelize dense entity calculations. Entity ticks stay in vanilla order. Runtime: /fabrolia regions islandentities vanilla|parallel.",
                 () -> islandEntityParallel, v -> islandEntityParallel = v));

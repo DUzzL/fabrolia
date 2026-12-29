@@ -34,6 +34,7 @@ public class FabroliaConfig {
     public static boolean fabroliaRedstoneCrossRegionGuard = true;
 
     public static int regionWorkerCount = -1;
+    public static String regionWorkerCores = "off";
     /** Event-driven region scheduler (false restores legacy group dispatch). */
     public static boolean regionEventScheduler = true;
     /** Split dense entity calculations across shared workers; sampled once per island unit. */

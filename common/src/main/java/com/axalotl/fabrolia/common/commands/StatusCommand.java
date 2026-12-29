@@ -52,6 +52,9 @@ final class StatusCommand {
                 }
                 if (view.restart()) value.append(InfoText.text(" (restart required)", ChatFormatting.YELLOW));
                 out.line(feature.title, value);
+                if (feature == Feature.REGIONS) {
+                    out.line("Worker cores", InfoText.text(RegionScheduler.workerCores(), ChatFormatting.WHITE));
+                }
             }
         }
         source.sendSystemMessage(out.build());

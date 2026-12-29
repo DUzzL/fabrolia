@@ -355,10 +355,10 @@ public class ConfigCommand {
     }
 
     /** Keys reload must not flip live; workers read them directly, so only runtime commands or restart change them. */
-    record LifecycleKeys(boolean disabled, boolean enableRegionThreading, int regionWorkerCount) {
+    record LifecycleKeys(boolean disabled, boolean enableRegionThreading, int regionWorkerCount, String regionWorkerCores) {
         static LifecycleKeys capture() {
             return new LifecycleKeys(FabroliaConfig.disabled, FabroliaConfig.enableRegionThreading,
-                    FabroliaConfig.regionWorkerCount);
+                    FabroliaConfig.regionWorkerCount, FabroliaConfig.regionWorkerCores);
         }
 
         /** Restores every key the reload changed; returns their names, or null. */
@@ -369,10 +369,12 @@ public class ConfigCommand {
                 kept.add("enableRegionThreading=" + enableRegionThreading);
             }
             if (FabroliaConfig.regionWorkerCount != regionWorkerCount) kept.add("regionWorkerCount=" + regionWorkerCount);
+            if (!regionWorkerCores.equals(FabroliaConfig.regionWorkerCores)) kept.add("regionWorkerCores=" + regionWorkerCores);
             if (kept.isEmpty()) return null;
             FabroliaConfig.disabled = disabled;
             FabroliaConfig.enableRegionThreading = enableRegionThreading;
             FabroliaConfig.regionWorkerCount = regionWorkerCount;
+            FabroliaConfig.regionWorkerCores = regionWorkerCores;
             FabroliaConfig.onConfigLoaded();
             return String.join(", ", kept);
         }

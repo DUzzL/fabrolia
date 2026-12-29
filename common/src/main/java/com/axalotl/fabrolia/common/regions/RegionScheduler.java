@@ -289,6 +289,10 @@ public final class RegionScheduler {
         RegionWorkerPool current = pool;
         return current == null ? 0 : current.size();
     }
+    public static String workerCores() {
+        RegionWorkerPool current = pool;
+        return current == null ? "off" : current.workerCores();
+    }
     public static RegionGrid grid() { return grid; }
 
     /** Exact scheduler-generation admission predicate for an island unit. */

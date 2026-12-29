@@ -520,7 +520,7 @@ class RegionWorkerPoolSchedulerTest {
             await(pumping);
             assertTrue(pool.enqueueUnit(() -> {
                 try {
-                    pool.runMobTurns(16, new MobBatch.Turns() {
+                    pool.runMobTurns(32, new MobBatch.Turns() {
                         @Override public void run(int index, java.util.function.Consumer<String> gate) {
                             if (Thread.currentThread() == retained.get()) trespassed.set(true);
                             calls.incrementAndGet();
@@ -536,7 +536,7 @@ class RegionWorkerPoolSchedulerTest {
             pumped.countDown();
             pool.stop();
         }
-        assertEquals(16, calls.get());
+        assertEquals(32, calls.get());
         assertFalse(trespassed.get(), "a parked coordinator cannot answer its own island's Main fence");
     }
 
