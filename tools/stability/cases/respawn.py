@@ -51,3 +51,18 @@ def run(s):
         s.observe(f'cycle-{i}', [s.count('type=player'), s.score(a, 'deaths'), s.score(a, 'issued'),
                                   s.score(b, 'issued'), s.score(a, 'online'), s.score(b, 'online')],
                   [2, i+1, 2*i+1, i+1, i+1, i+1])
+
+    boat = 'type=minecraft:oak_boat,tag=respawn_rider'
+    s.cmd(f'execute at {a} run summon minecraft:oak_boat ~ ~ ~ {{NoGravity:1b,Tags:["respawn_rider"]}}')
+    s.cmd(f'ride {a} mount @e[{boat},limit=1]')
+    seated = f'as {a} on vehicle if entity @s[{boat}]'
+    s.check(s.test(seated), 'The respawned player did not mount the boat')
+    s.packet(a, 'input', shift=True)
+    s.until(lambda: not s.test(seated), 'The respawned player did not dismount on sneak input')
+    s.packet(a, 'input', shift=False)
+    s.cmd('scoreboard players enable @a issued')
+    for player in s.names:
+        s.packet(player, 'command', command='trigger issued add 1')
+    s.until(lambda: s.score(a, 'issued') == 2*i+2 and s.score(b, 'issued') == i+2,
+            'Commands after the respawned rider dismounted were lost or repeated')
+    s.observe('respawned-rider-dismount', [s.count(boat), s.count('type=player'), s.test(seated)], [1, 2, False])
