@@ -132,6 +132,10 @@ public class SynchronisePlugin implements IMixinConfigPlugin {
         if (mixinClassName.startsWith(MOD_COMPAT_MIXIN_PREFIX)) {
             return ModSharedState.wants(targetClassName, MixinCanceller::modLoaded, SynchronisePlugin::classExists);
         }
+        if (mixinClassName.endsWith(".c2me.FabroliaC2meBlockTickingMixin")
+                || mixinClassName.endsWith(".lithium.FabroliaLithiumBlockTickingMixin")) {
+            return MixinCanceller.modLoaded("c2me-rewrites-chunk-system");
+        }
         if (mixinClassName.endsWith(".c2me.FabroliaC2meRegionalHolderProbeMixin")
                 || mixinClassName.endsWith(".c2me.FabroliaC2meRegionalHolderProviderMixin")) {
             return MixinCanceller.modLoaded("c2me-rewrites-chunk-system")

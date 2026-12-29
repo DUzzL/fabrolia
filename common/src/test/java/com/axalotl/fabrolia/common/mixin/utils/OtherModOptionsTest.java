@@ -51,6 +51,7 @@ class OtherModOptionsTest {
             Map.entry("mixin.ai.task.memory_changes", Set.of("BrainMemoryCounterMixin", "BrainMemoryBumpMixin")),
             Map.entry("mixin.block", Set.of("HopperSleepMixin")),
             Map.entry("mixin.block.hopper", Set.of("HopperSleepMixin")),
+            Map.entry("mixin.world.block_entity_ticking.world_border", Set.of("BlockTickingMixin")),
             Map.entry("mixin.chunk", Set.of("InBlockStateMixin", "ClassGroupFilterableListMixin")),
             Map.entry("mixin.chunk.entity_class_groups",
                     Set.of("InBlockStateMixin", "ClassGroupFilterableListMixin")),

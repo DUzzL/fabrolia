@@ -22,6 +22,8 @@ public class MixinCanceller implements com.bawnorton.mixinsquared.api.MixinCance
             Map.entry("FabroliaLithiumPoiSectionSnapshotMixin", "ai.poi.PoiSectionMixin"),
             Map.entry("FabroliaLithiumPoiTakeAtMixin", "ai.poi.PoiManagerMixin"),
             Map.entry("FabroliaLithiumHopperSleepMixin", "block.hopper.HopperBlockEntityMixin"),
+            Map.entry("FabroliaLithiumBlockTickingMixin",
+                    "world.block_entity_ticking.world_border.DirectBlockEntityTickInvokerMixin"),
             Map.entry("FabroliaLithiumInBlockStateMixin",
                     "entity.collisions.unpushable_cramming.EntityMixin"),
             Map.entry("FabroliaLithiumLevelActorThreadMixin", "util.block_entity_retrieval.LevelMixin"),
@@ -98,9 +100,6 @@ public class MixinCanceller implements com.bawnorton.mixinsquared.api.MixinCance
             case "com.ishland.c2me.base.mixin.instrumentation.MixinServerChunkManager":
             case "com.ishland.c2me.fixes.general.threading_issues.mixin.asynccatchers.MixinThreadedAnvilChunkStorage":
             case "com.ishland.c2me.fixes.worldgen.threading_issues.mixin.threading_detections.random_instances.MixinWorld":
-
-            // The inlined check bypasses both C2ME's ticking readiness and our first-turn gate in LevelChunk.isTicking.
-            case "net.caffeinemc.mods.lithium.mixin.world.block_entity_ticking.world_border.DirectBlockEntityTickInvokerMixin":
 
             // Superseded by AttributeMapMixin at the same <init> RETURN point (avoids order ambiguity).
             case "net.caffeinemc.mods.lithium.mixin.collections.attributes.AttributeMapMixin":
