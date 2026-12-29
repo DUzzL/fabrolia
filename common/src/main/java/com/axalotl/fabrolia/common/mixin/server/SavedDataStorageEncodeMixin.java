@@ -30,7 +30,7 @@ public abstract class SavedDataStorageEncodeMixin {
             SavedDataType<?> type, SavedData data, RegistryOps<Tag> ops,
             Operation<CompoundTag> original) {
         return this.fabrolia$deferredEncodes.encodeOrDefer(
-                data, ops, snapshot -> original.call(type, snapshot, ops));
+                data, snapshot -> original.call(type, snapshot, ops));
     }
 
     @WrapMethod(method = "tryWrite", require = 1, allow = 1)

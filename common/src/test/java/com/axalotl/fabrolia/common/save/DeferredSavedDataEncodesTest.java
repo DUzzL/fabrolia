@@ -130,7 +130,7 @@ class DeferredSavedDataEncodesTest {
         DeferredSavedDataEncodes encodes = new DeferredSavedDataEncodes(failure -> {
             throw new AssertionError(failure);
         });
-        CompoundTag placeholder = encodes.encodeOrDefer(saveData, ops, data -> {
+        CompoundTag placeholder = encodes.encodeOrDefer(saveData, data -> {
             encoded.add(data);
             return vanillaEncode(data);
         });
@@ -159,7 +159,7 @@ class DeferredSavedDataEncodesTest {
         var live = new ScoreboardSaveData(board.store());
         var expected = vanillaEncode(live);
         var encodes = new DeferredSavedDataEncodes(failure -> { throw new AssertionError(failure); });
-        var tag = encodes.encodeOrDefer(live, ops, DeferredSavedDataEncodesTest::vanillaEncode);
+        var tag = encodes.encodeOrDefer(live, DeferredSavedDataEncodesTest::vanillaEncode);
 
         argument.append(" changed");
         sibling.append(" changed");
@@ -180,7 +180,7 @@ class DeferredSavedDataEncodesTest {
         var published = new ArrayList<Throwable>();
         var encodes = new DeferredSavedDataEncodes(published::add);
         var live = new ScoreboardSaveData(board.store());
-        var tag = encodes.encodeOrDefer(live, ops, DeferredSavedDataEncodesTest::vanillaEncode);
+        var tag = encodes.encodeOrDefer(live, DeferredSavedDataEncodesTest::vanillaEncode);
         assertTrue(published.isEmpty());
         live.setDirty(false);
         assertNull(encodes.resolve(tag));
@@ -198,7 +198,7 @@ class DeferredSavedDataEncodesTest {
         var live = new ScoreboardSaveData(board.store());
         var expected = vanillaEncode(live);
         var encodes = new DeferredSavedDataEncodes(failure -> { throw new AssertionError(failure); });
-        var tag = encodes.encodeOrDefer(live, ops, DeferredSavedDataEncodesTest::vanillaEncode);
+        var tag = encodes.encodeOrDefer(live, DeferredSavedDataEncodesTest::vanillaEncode);
         name.append(" changed");
         assertEquals(expected, encodes.resolve(tag));
     }
@@ -213,12 +213,12 @@ class DeferredSavedDataEncodesTest {
             throw new AssertionError(failure);
         });
         byte[] first = fileBytes(vanillaEncode(saveData));
-        CompoundTag firstTag = encodes.encodeOrDefer(saveData, ops, DeferredSavedDataEncodesTest::vanillaEncode);
+        CompoundTag firstTag = encodes.encodeOrDefer(saveData, DeferredSavedDataEncodesTest::vanillaEncode);
 
         mutate(board);
         saveData.setData(board.store());
         byte[] second = fileBytes(vanillaEncode(saveData));
-        CompoundTag secondTag = encodes.encodeOrDefer(saveData, ops, DeferredSavedDataEncodesTest::vanillaEncode);
+        CompoundTag secondTag = encodes.encodeOrDefer(saveData, DeferredSavedDataEncodesTest::vanillaEncode);
         assertEquals(firstTag, secondTag);
 
         assertArrayEquals(second, fileBytes(encodes.resolve(secondTag)));
@@ -234,7 +234,7 @@ class DeferredSavedDataEncodesTest {
             throw new AssertionError(failure);
         });
         List<SavedData> encoded = new ArrayList<>();
-        CompoundTag tag = encodes.encodeOrDefer(live, ops, data -> {
+        CompoundTag tag = encodes.encodeOrDefer(live, data -> {
             encoded.add(data);
             return expected;
         });
@@ -249,7 +249,7 @@ class DeferredSavedDataEncodesTest {
         DeferredSavedDataEncodes encodes = new DeferredSavedDataEncodes(published::add);
         IllegalStateException boom = new IllegalStateException("encode failed");
         ScoreboardSaveData live = new ScoreboardSaveData(ScoreboardSaveData.Packed.EMPTY);
-        CompoundTag placeholder = encodes.encodeOrDefer(live, ops, data -> {
+        CompoundTag placeholder = encodes.encodeOrDefer(live, data -> {
             throw boom;
         });
         live.setDirty(false); // collectDirtyTagsToSave retires the bit after the (placeholder) encode

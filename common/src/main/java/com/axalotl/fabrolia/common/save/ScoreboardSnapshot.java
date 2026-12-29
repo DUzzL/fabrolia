@@ -1,11 +1,15 @@
 package com.axalotl.fabrolia.common.save;
 
-import com.mojang.serialization.Codec;
 import java.util.ArrayList;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Optional;
 import java.util.function.UnaryOperator;
+import net.minecraft.core.Holder;
+import net.minecraft.core.HolderSet;
+import net.minecraft.core.component.DataComponentPatch;
+import net.minecraft.core.component.TypedDataComponent;
+import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.Tag;
 import net.minecraft.network.chat.ClickEvent;
 import net.minecraft.network.chat.Component;
@@ -17,13 +21,31 @@ import net.minecraft.network.chat.contents.NbtContents;
 import net.minecraft.network.chat.contents.ObjectContents;
 import net.minecraft.network.chat.contents.SelectorContents;
 import net.minecraft.network.chat.contents.TranslatableContents;
-import net.minecraft.network.chat.numbers.BlankFormat;
 import net.minecraft.network.chat.numbers.FixedFormat;
 import net.minecraft.network.chat.numbers.NumberFormat;
-import net.minecraft.network.chat.numbers.NumberFormatTypes;
 import net.minecraft.network.chat.numbers.StyledFormat;
-import net.minecraft.resources.RegistryOps;
+import net.minecraft.server.dialog.ActionButton;
+import net.minecraft.server.dialog.CommonButtonData;
+import net.minecraft.server.dialog.CommonDialogData;
+import net.minecraft.server.dialog.ConfirmationDialog;
+import net.minecraft.server.dialog.Dialog;
+import net.minecraft.server.dialog.DialogListDialog;
+import net.minecraft.server.dialog.Input;
+import net.minecraft.server.dialog.MultiActionDialog;
+import net.minecraft.server.dialog.NoticeDialog;
+import net.minecraft.server.dialog.ServerLinksDialog;
+import net.minecraft.server.dialog.action.CustomAll;
+import net.minecraft.server.dialog.action.StaticAction;
+import net.minecraft.server.dialog.body.ItemBody;
+import net.minecraft.server.dialog.body.PlainMessage;
+import net.minecraft.server.dialog.input.BooleanInput;
+import net.minecraft.server.dialog.input.NumberRangeInput;
+import net.minecraft.server.dialog.input.SingleOptionInput;
+import net.minecraft.server.dialog.input.TextInput;
 import net.minecraft.world.item.ItemStackTemplate;
+import net.minecraft.world.item.component.ContainerComponent;
+import net.minecraft.world.item.component.ItemLore;
+import net.minecraft.world.item.component.WrittenBookContent;
 import net.minecraft.world.scores.Objective;
 import net.minecraft.world.scores.PlayerTeam;
 import net.minecraft.world.scores.Score;
@@ -32,16 +54,11 @@ import net.minecraft.world.scores.ScoreboardSaveData;
 
 /** Copies the mutable leaves of the already packed scoreboard before its codec runs on the writer. */
 final class ScoreboardSnapshot {
-    private final RegistryOps<Tag> ops;
     private final IdentityHashMap<Component, Component> text = new IdentityHashMap<>();
 
-    private ScoreboardSnapshot(RegistryOps<Tag> ops) {
-        this.ops = ops;
-    }
-
-    static ScoreboardSaveData.Packed detach(ScoreboardSaveData.Packed packed, RegistryOps<Tag> ops) {
+    static ScoreboardSaveData.Packed detach(ScoreboardSaveData.Packed packed) {
         if (packed.objectives().isEmpty() && packed.scores().isEmpty() && packed.teams().isEmpty()) return packed;
-        var snapshot = new ScoreboardSnapshot(ops);
+        var snapshot = new ScoreboardSnapshot();
         var objectives = changed(packed.objectives(), snapshot::objective);
         var scores = changed(packed.scores(), snapshot::score);
         var teams = changed(packed.teams(), snapshot::team);
@@ -87,27 +104,16 @@ final class ScoreboardSnapshot {
             var style = style(styled.style());
             return style == styled.style() ? styled : new StyledFormat(style);
         }
-        if (value instanceof BlankFormat) return value;
-        return detachValue(NumberFormatTypes.CODEC, value);
+        return value;
     }
 
     private Component component(Component value) {
         var previous = text.get(value);
         if (previous != null) return previous;
-        var contents = contents(value.getContents());
-        var style = style(value.getStyle());
-        var siblings = value.getSiblings();
-        if (!(value instanceof MutableComponent)) {
-            var detached = changed(siblings, this::component);
-            if (contents == value.getContents() && style == value.getStyle() && detached == siblings) return value;
-            var result = MutableComponent.create(contents).setStyle(style);
-            result.getSiblings().addAll(detached);
-            text.put(value, result);
-            return result;
-        }
-        var result = MutableComponent.create(contents).setStyle(style);
+        var result = MutableComponent.create(contents(value.getContents()));
         text.put(value, result);
-        for (var sibling : siblings) result.append(component(sibling));
+        result.setStyle(style(value.getStyle()));
+        for (var sibling : value.getSiblings()) result.append(component(sibling));
         return result;
     }
 
@@ -138,17 +144,21 @@ final class ScoreboardSnapshot {
         };
     }
 
-    private Style style(Style value) {
-        var click = value.getClickEvent();
-        var detachedClick = switch (click) {
+    private ClickEvent click(ClickEvent click) {
+        return switch (click) {
             case ClickEvent.Custom custom -> {
                 var payload = mapped(custom.payload(), Tag::copy);
                 yield payload == custom.payload() ? click : new ClickEvent.Custom(custom.id(), payload);
             }
             case ClickEvent.ShowDialog dialog when dialog.dialog().unwrapKey().isEmpty() ->
-                    detachValue(ClickEvent.CODEC, dialog);
+                    new ClickEvent.ShowDialog(dialog(dialog.dialog()));
             case null, default -> click;
         };
+    }
+
+    private Style style(Style value) {
+        var click = value.getClickEvent();
+        var detachedClick = click(click);
         var hover = value.getHoverEvent();
         var detachedHover = switch (hover) {
             case HoverEvent.ShowText tooltip -> {
@@ -162,7 +172,7 @@ final class ScoreboardSnapshot {
                         : new HoverEvent.ShowEntity(new HoverEvent.EntityTooltipInfo(entity.type, entity.uuid, name));
             }
             case HoverEvent.ShowItem tooltip when !tooltip.item().components().isEmpty() ->
-                    new HoverEvent.ShowItem(detachValue(ItemStackTemplate.CODEC, tooltip.item()));
+                    new HoverEvent.ShowItem(item(tooltip.item()));
             case null, default -> hover;
         };
         // Style would otherwise return this for an equal event, keeping the old mutable payload.
@@ -170,10 +180,77 @@ final class ScoreboardSnapshot {
         return hover == detachedHover ? value : value.withHoverEvent(null).withHoverEvent(detachedHover);
     }
 
-    // Registry-owned payloads can contain mutable values not exposed by the scoreboard's types.
-    private <T> T detachValue(Codec<T> codec, T value) {
-        var data = codec.encodeStart(ops, value).getOrThrow();
-        return codec.parse(ops, data).getOrThrow();
+    private ItemStackTemplate item(ItemStackTemplate item) {
+        if (item.components().isEmpty()) return item;
+        var split = item.components().split();
+        var patch = DataComponentPatch.builder();
+        split.removed().forEach(patch::remove);
+        for (var entry : split.added()) {
+            Object value = switch (entry.value()) {
+                case Component c -> component(c);
+                case ItemLore lore -> new ItemLore(changed(lore.lines(), this::component));
+                case WrittenBookContent book -> book.withReplacedPages(
+                        changed(book.pages(), page -> page.map(this::component)));
+                case ContainerComponent<?> container -> container.copyWithContents(container.itemCopies().map(
+                        stack -> stack.isEmpty() ? stack : item(ItemStackTemplate.fromNonEmptyStack(stack)).create()));
+                default -> entry.value();
+            };
+            patch.set(TypedDataComponent.createUnchecked(entry.type(), value));
+        }
+        return new ItemStackTemplate(item.item(), item.count(), patch.build());
+    }
+
+    // Named dialogs save only a registry key. Inline dialogs save the labels and actions themselves.
+    private Holder<Dialog> dialog(Holder<Dialog> holder) {
+        if (holder.unwrapKey().isPresent()) return holder;
+        var value = holder.value();
+        var c = value.common();
+        var common = new CommonDialogData(component(c.title()), mapped(c.externalTitle(), this::component),
+                c.canCloseWithEscape(), c.pause(), c.afterAction(), changed(c.body(), body -> switch (body) {
+                    case PlainMessage message -> message(message);
+                    case ItemBody i -> new ItemBody(item(i.item()), mapped(i.description(), this::message),
+                            i.showDecorations(), i.showTooltip(), i.width(), i.height());
+                    default -> body;
+                }), changed(c.inputs(), this::input));
+        return Holder.direct(switch (value) {
+            case NoticeDialog d -> new NoticeDialog(common, button(d.action()));
+            case ConfirmationDialog d -> new ConfirmationDialog(common, button(d.yesButton()), button(d.noButton()));
+            case MultiActionDialog d -> new MultiActionDialog(common, changed(d.actions(), this::button),
+                    mapped(d.exitAction(), this::button), d.columns());
+            case ServerLinksDialog d -> new ServerLinksDialog(common, mapped(d.exitAction(), this::button),
+                    d.columns(), d.buttonWidth());
+            case DialogListDialog d -> new DialogListDialog(common, d.dialogs().unwrapKey().isPresent()
+                    ? d.dialogs() : HolderSet.direct(d.dialogs().stream().map(this::dialog).toList()),
+                    mapped(d.exitAction(), this::button), d.columns(), d.buttonWidth());
+            default -> value;
+        });
+    }
+
+    private PlainMessage message(PlainMessage message) {
+        return new PlainMessage(component(message.contents()), message.width());
+    }
+
+    private ActionButton button(ActionButton button) {
+        var data = button.button();
+        return new ActionButton(new CommonButtonData(component(data.label()), mapped(data.tooltip(), this::component),
+                data.width()), mapped(button.action(), action -> switch (action) {
+                    case CustomAll a -> new CustomAll(a.id(), mapped(a.additions(), CompoundTag::copy));
+                    case StaticAction a -> new StaticAction(click(a.value()));
+                    default -> action;
+                }));
+    }
+
+    private Input input(Input input) {
+        return new Input(input.key(), switch (input.control()) {
+            case BooleanInput b -> new BooleanInput(component(b.label()), b.initial(), b.onTrue(), b.onFalse());
+            case NumberRangeInput n -> new NumberRangeInput(n.width(), component(n.label()), n.labelFormat(), n.rangeInfo());
+            case TextInput t -> new TextInput(t.width(), component(t.label()), t.labelVisible(), t.initial(),
+                    t.maxLength(), t.multiline());
+            case SingleOptionInput s -> new SingleOptionInput(s.width(), changed(s.entries(), e ->
+                    new SingleOptionInput.Entry(e.id(), mapped(e.display(), this::component), e.initial())),
+                    component(s.label()), s.labelVisible());
+            default -> input.control();
+        });
     }
 
     private static <T> Optional<T> mapped(Optional<T> value, UnaryOperator<T> copy) {

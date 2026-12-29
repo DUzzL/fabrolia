@@ -6,8 +6,6 @@ import java.util.Map;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import net.minecraft.nbt.CompoundTag;
-import net.minecraft.nbt.Tag;
-import net.minecraft.resources.RegistryOps;
 import net.minecraft.world.level.saveddata.SavedData;
 import net.minecraft.world.scores.ScoreboardSaveData;
 import org.jspecify.annotations.Nullable;
@@ -35,13 +33,13 @@ public final class DeferredSavedDataEncodes {
     }
 
     /** Encodes on {@code resolve}: {@code encoder} receives a snapshot-only copy of {@code data}. */
-    public CompoundTag encodeOrDefer(SavedData data, RegistryOps<Tag> ops, Function<SavedData, CompoundTag> encoder) {
+    public CompoundTag encodeOrDefer(SavedData data, Function<SavedData, CompoundTag> encoder) {
         if (data.getClass() != ScoreboardSaveData.class) {
             return encoder.apply(data);
         }
         ScoreboardSaveData live = (ScoreboardSaveData) data;
         CompoundTag placeholder = new CompoundTag();
-        pending.put(placeholder, new Encode(live, ScoreboardSnapshot.detach(live.getData(), ops), encoder));
+        pending.put(placeholder, new Encode(live, ScoreboardSnapshot.detach(live.getData()), encoder));
         return placeholder;
     }
 
