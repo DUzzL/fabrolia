@@ -16,7 +16,8 @@ import java.util.concurrent.atomic.AtomicLong;
  * head value so every on-schedule birth starts at {@code L0 = T - 1} (first unit {@code T}). Under
  * {@link MainClock} (default) no wall-clock backlog term is added; otherwise a backlog up to
  * {@link #MAX_LEAD} is added during normal ticking. Between ticks ({@link #betweenTicks}), every level
- * reads {@code T} and the first unit is {@code T + 1} due at {@code nextTickTime}.
+ * reads {@code T} and the first unit is {@code T + 1} due at {@code nextTickTime}. A frozen tick
+ * advances no level, so the first step also starts at {@code T + 1}.
  * Feature off ({@code -Dfabrolia.orderIds=false} or {@code -Dfabrolia.d12.birthLead=false}): lead 0.
  */
 final class BirthClock {
@@ -56,11 +57,11 @@ final class BirthClock {
 
     static long leadTicks(MinecraftServer server, boolean timeTickingLevel) {
         if (!ENABLED || server == null) return 0L;
+        ServerTickRateManager rate = server.tickRateManager();
+        if (!rate.runsNormally()) return 0L;
         long onSchedule = timeTickingLevel ? 0L : -1L;
         // MainClock follows Main's game time rather than wall time, so never add a backlog term.
-        if (MainClock.ENABLED) return onSchedule;
-        ServerTickRateManager rate = server.tickRateManager();
-        if (!rate.runsNormally() || rate.isSprinting() || rate.isSteppingForward()) return onSchedule;
+        if (MainClock.ENABLED || rate.isSprinting() || rate.isFrozen()) return onSchedule;
         long period = rate.nanosecondsPerTick();
         if (period <= 0L) return onSchedule;
         return lead(Util.getNanos() - server.getNextTickTime(), period, onSchedule);
@@ -75,7 +76,7 @@ final class BirthClock {
         MinecraftServer server = level.getServer();
         if (server == null) return 0L;
         ServerTickRateManager rate = server.tickRateManager();
-        if (!rate.runsNormally() || rate.isSprinting() || rate.isSteppingForward()) return 0L;
+        if (!rate.runsNormally() || rate.isSprinting() || rate.isFrozen()) return 0L;
         long period = rate.nanosecondsPerTick();
         if (period <= 0L) return 0L;
         long deadline = firstDeadline(server.getNextTickTime(), period, lead,
