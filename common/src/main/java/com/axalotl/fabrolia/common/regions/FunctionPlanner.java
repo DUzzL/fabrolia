@@ -3,7 +3,6 @@ package com.axalotl.fabrolia.common.regions;
 import com.google.gson.JsonElement;
 import com.mojang.brigadier.context.ContextChain;
 import net.minecraft.advancements.Advancement;
-import net.minecraft.advancements.AdvancementRewards;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.arguments.selector.EntitySelector;
 import net.minecraft.commands.execution.UnboundEntryAction;
@@ -79,7 +78,8 @@ public final class FunctionPlanner {
             FunctionIR.Function ir = sources.ir(id);
             CommandFunction<CommandSourceStack> fn = sources.function(id);
             if (ir == null || fn == null) continue;
-            if (ownerLocal(id)) {
+            FunctionEffects fx = analyzeFunction(id, new Ctx(Self.PLAYER, true));
+            if (!fx.isGlobal() && fx.fakeReads.isEmpty()) {
                 ownerLocal.add(fn);
                 ownerLocalIds.add(id);
             }
@@ -487,9 +487,9 @@ public final class FunctionPlanner {
         dl.fanOutStage = fan;
         dl.fanOut = selector;
         dl.fx = fx;
-        if (fx.isGlobal()) {
+        if (fx.isGlobal() || fx.mayRouteReward) {
             dl.kind = FunctionPlan.LineKind.ESCALATE;
-            dl.reason = fx.globalReason;
+            dl.reason = fx.isGlobal() ? fx.globalReason : "advancement grant may route a reward";
         } else {
             dl.kind = FunctionPlan.LineKind.PARTITION;
         }
@@ -516,16 +516,6 @@ public final class FunctionPlanner {
             return "minecraft:player".equals(t) ? Self.PLAYER : Self.NON_PLAYER;
         }
         return Self.ANY;
-    }
-
-    private boolean ownerLocal(Identifier id) {
-        FunctionEffects fx = analyzeFunction(id, new Ctx(Self.PLAYER, true));
-        return !fx.isGlobal() && fx.fakeReads.isEmpty();
-    }
-
-    private boolean routesReward(AdvancementRewards rewards) {
-        return rewards.loot().size() != 0
-                || rewards.function().isPresent() && !ownerLocal(rewards.function().get().getId());
     }
 
     FunctionEffects analyzeFunction(Identifier id, Ctx ctx) {
@@ -716,11 +706,11 @@ public final class FunctionPlanner {
             }
             case "advancement" -> {
                 FunctionIR.Node adv = s.hasLiteral("only") ? s.arg("advancement") : null;
-                // A routed reward drains after the root line, too late for a callee's next command.
+                // Fence the calling root line, not a repeating trigger that must finish before the player flush.
                 if (s.hasLiteral("grant") && (adv == null || !(adv.value() instanceof Holder<?> holder)
                         || !(holder.value() instanceof Advancement advancement)
-                        || routesReward(advancement.rewards()))) {
-                    fx.global(where, "advancement grant may route a reward");
+                        || advancement.rewards().loot().size() != 0 || advancement.rewards().function().isPresent())) {
+                    fx.mayRouteReward = true;
                 }
                 fx.write("adv:" + (adv != null ? adv.text() : "*"));
                 selfSelector(s.arg("targets"), ctx, fx, where, "advancement");
