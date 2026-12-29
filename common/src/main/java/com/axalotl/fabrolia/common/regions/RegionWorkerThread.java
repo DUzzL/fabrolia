@@ -61,7 +61,6 @@ public final class RegionWorkerThread extends Thread {
 
     /** Thread-confined opaque order-id execution state (ThreadLocal on other threads). */
     Object orderExecution;
-    OrderIds.Producer orderProducer;
 
     /** Thread-confined tracker publication/commit markers ({@link IslandEntityTracking}). */
     final IslandEntityTracking.TrackingScope trackingScope = new IslandEntityTracking.TrackingScope();
