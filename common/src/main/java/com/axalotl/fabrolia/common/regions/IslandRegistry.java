@@ -17,6 +17,7 @@ import net.minecraft.world.level.block.entity.TickingBlockEntity;
 import java.time.Instant;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashSet;
 import java.util.List;
@@ -50,7 +51,23 @@ public final class IslandRegistry {
 
     public static final class PIsland {
         public final long id;
-        public final LongOpenHashSet cells = new LongOpenHashSet(8);
+        /** Main replaces the core membership; unclaimed readers may finish using the previous set. */
+        public volatile LongOpenHashSet cells = new LongOpenHashSet(8);
+        private long[] publishedBfsOrder;
+
+        private void publishCells(LongArrayList bfs) {
+            long[] previous = publishedBfsOrder;
+            if (previous != null && Arrays.equals(previous, 0, previous.length, bfs.elements(), 0, bfs.size())) {
+                return;
+            }
+            // Chunk passes consume hash encounter order, including the survivor's prior capacity.
+            LongOpenHashSet next = cells.clone();
+            next.clear();
+            for (int i = 0; i < bfs.size(); i++) next.add(bfs.getLong(i));
+            // Growth may rehash collisions in a different order from the next refill at full capacity.
+            publishedBfsOrder = bfs.size() > cells.size() ? null : bfs.toLongArray();
+            cells = next;
+        }
         /** Logical tick (shadow in sync mode, real in async mode; single writer, volatile for readers). */
         public volatile long logicalTick;
         public volatile long lagNanos;
@@ -683,10 +700,8 @@ public final class IslandRegistry {
             LongArrayList bfs = bfsIslands.get(i);
             Long2LongOpenHashMap votes = new Long2LongOpenHashMap();
             votes.defaultReturnValue(0);
-            LongOpenHashSet cells = new LongOpenHashSet(bfs.size());
             for (int m = 0; m < bfs.size(); m++) {
                 long cell = bfs.getLong(m);
-                cells.add(cell);
                 long prior = cellToIsland.get(cell);
                 if (prior >= 0) votes.addTo(prior, 1);
             }
@@ -717,7 +732,7 @@ public final class IslandRegistry {
                 BirthClock.noteBirth(birthLead);
                 if (ClockTrace.ENABLED) ClockTrace.birth(String.valueOf(dim), best, gameTime, birthLead);
                 if (restarted < 0) {
-                    logEvent(gameTime, "BORN", best, new long[0], cells.size(), "new populated area");
+                    logEvent(gameTime, "BORN", best, new long[0], bfs.size(), "new populated area");
                 } else {
                     // New identity moves timers onto the new clock via assignDomain, preserving delays.
                     PIsland from = islands.get(restarted);
@@ -725,7 +740,7 @@ public final class IslandRegistry {
                     born.alias = from.alias;
                     born.backlogSkippedNanos = from.backlogSkippedNanos;
                     born.domain.adoptTickIdentityFrom(from.domain);
-                    logEvent(gameTime, "RESTART", best, contributors.toLongArray(), cells.size(),
+                    logEvent(gameTime, "RESTART", best, contributors.toLongArray(), bfs.size(),
                             "clock back on the server's tick");
                 }
             } else if (contributors.size() > 1) {
@@ -740,7 +755,7 @@ public final class IslandRegistry {
                         CouplingGroups.noteMergeClock(survivor.logicalTick - gone.logicalTick);
                     }
                 }
-                logEvent(gameTime, "MERGE", best, merged, cells.size(), "cell adjacency (≤2-cell gap closed)");
+                logEvent(gameTime, "MERGE", best, merged, bfs.size(), "cell adjacency (≤2-cell gap closed)");
             }
             chosen[i] = best;
         }
@@ -796,12 +811,9 @@ public final class IslandRegistry {
                 p = new PIsland(id, gameTime);
                 islands.put(id, p);
             }
-            p.cells.clear();
-            for (int m = 0; m < bfsIslands.get(i).size(); m++) {
-                long cell = bfsIslands.get(i).getLong(m);
-                p.cells.add(cell);
-                cellToIsland.put(cell, id);
-            }
+            LongArrayList bfs = bfsIslands.get(i);
+            p.publishCells(bfs);
+            for (int m = 0; m < bfs.size(); m++) cellToIsland.put(bfs.getLong(m), id);
         }
         var it = islands.long2ObjectEntrySet().fastIterator();
         while (it.hasNext()) {
