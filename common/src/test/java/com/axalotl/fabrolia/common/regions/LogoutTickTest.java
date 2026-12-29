@@ -55,7 +55,7 @@ class LogoutTickTest {
         int connection = before.indexOf("fabrolia$getConnection();", off);
         int open = before.indexOf("if (connection.isConnected()) {", connection);
         int admitted = before.indexOf("return ListenerTurnAdmission.OPEN;", open);
-        int seen = before.indexOf("if (latestOpen || retainedOpen) {", admitted);
+        int seen = before.indexOf("if (latestOpen || earlierOpen || retainedOpen) {", admitted);
         int afterLoop = before.indexOf("CLOSED_LISTENER_AFTER_LOOP.increment();", seen);
         int once = before.indexOf("return ListenerTurnAdmission.OPEN_AT_LOOP;", afterLoop);
         int skip = before.indexOf("CLOSED_LISTENER_SKIPS.increment();", once);
