@@ -243,6 +243,13 @@ public class SynchronisePlugin implements IMixinConfigPlugin {
         if (mixinClassName.endsWith(".common.mixin.world.LevelMixin")
                 || mixinClassName.endsWith(".common.mixin.world.ServerLevelMixin")) {
             RandomTickSequence.Transform.apply(targetClass);
+            if (CrowdStartup.ENABLED && targetClassName.equals("net.minecraft.server.level.ServerLevel")) {
+                String hook = ForeignTickHandlers.randomTickHook(targetClass);
+                if (hook != null) {
+                    targetClass.interfaces.add("com/axalotl/fabrolia/common/regions/RandomChunkPass$OrderedOnly");
+                    LOGGER.warn("Random ticks run {} inside tickChunk; running that loop once on the island owner", hook);
+                }
+            }
         }
         if (mixinClassName.endsWith(".server.ServerWaypointManagerMixin")) {
             for (MethodNode method : targetClass.methods) {

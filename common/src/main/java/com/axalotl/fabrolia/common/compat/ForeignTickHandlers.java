@@ -10,6 +10,7 @@ import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -56,6 +57,28 @@ public final class ForeignTickHandlers {
             found.add(name);
         }
         return found;
+    }
+
+    /** An injected chunk callback could write on a reader and then run twice when its chunk reacts. */
+    public static String randomTickHook(ClassNode level) {
+        Set<String> calls = new HashSet<>();
+        for (MethodNode method : level.methods) {
+            if (!method.name.equals("tickChunk")) continue;
+            calls.add(method.name + method.desc);
+            for (AbstractInsnNode instruction : method.instructions) {
+                if (instruction instanceof MethodInsnNode call && call.owner.equals(level.name)
+                        && !call.name.equals("tickPrecipitation")) calls.add(call.name + call.desc);
+            }
+        }
+        for (MethodNode method : level.methods) {
+            if (!calls.contains(method.name + method.desc)) continue;
+            String mixin = mixinOf(method);
+            if (mixin != null && !mixin.startsWith("com.axalotl.fabrolia.")
+                    && !mixin.startsWith("net.caffeinemc.mods.lithium.mixin.world.chunk_ticking.random_block_ticking.")) {
+                return mixin;
+            }
+        }
+        return null;
     }
 
     /** Takes the place of {@code handler}, which gets another name. */

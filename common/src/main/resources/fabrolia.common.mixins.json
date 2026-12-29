@@ -386,6 +386,8 @@
     "world.SectionStorageMixin",
     "world.SerializableChunkDataMixin",
     "utils.CrowdRandomMixin",
+    "mobs.RandomTickProbeMixin",
+    "mobs.PrecipitationProbeMixin",
     "mobs.PublishedEntityMixin",
     "mobs.PublishedDataMixin",
     "mobs.PublishedLivingMixin",

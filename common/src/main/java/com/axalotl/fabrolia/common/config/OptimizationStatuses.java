@@ -57,6 +57,7 @@ public final class OptimizationStatuses {
         TRACKING(Group.MOBS, "VMP tracking", "VMP tracks entities without Fabrolia's helpers"),
         VMP_PAIRING(Group.MOBS, "VMP pairing refresh", "the VMP pairing refresh is unavailable"),
         RANDOM_TICKS(Group.WORLD, "Main-lane random ticks", "the server thread runs its random ticks serially"),
+        RANDOM_TICK_HELP(Group.WORLD, "Island random-tick screening", "the island owner checks every chunk"),
         RANDOM_TICK_LIST(Group.WORLD, "Incremental random-tick list", "Main must collect and partition the chunk list"),
         PLAYER_TICKS(Group.PLAYERS, "Island player ticks", "the server thread owns player ticks"),
         PACKETS(Group.PLAYERS, "Island packet handling", "packets are handled on the server thread"),
@@ -127,10 +128,12 @@ public final class OptimizationStatuses {
         Feature.ENTITY_CALCULATIONS.update(enabled && FabroliaConfig.islandEntityParallel, helpers);
         boolean crowdConfigured = FabroliaConfig.islandCrowdParallel;
         boolean crowdRestart = enabled && crowdConfigured != CrowdRandom.ENABLED;
+        String crowdPending = crowdConfigured ? "not installed at startup" : "still runs until restart";
         Feature.PARALLEL_MOBS.status.update(enabled && crowdConfigured,
-                crowdRestart ? (crowdConfigured ? "not installed at startup" : "still runs until restart")
-                        : !async ? ISLANDS_NOT_RUNNING : null,
-                crowdRestart);
+                crowdRestart ? crowdPending : !async ? ISLANDS_NOT_RUNNING : null, crowdRestart);
+        boolean randomConfigured = enabled && FabroliaConfig.islandEntityParallel;
+        Feature.RANDOM_TICK_HELP.status.update(randomConfigured && crowdConfigured,
+                crowdRestart && randomConfigured ? crowdPending : helpers, crowdRestart && randomConfigured);
         Feature.SPAWN.update(enabled && FabroliaConfig.enableFabroliaSpawn,
                 ParallelProcessor.executor == null ? "the helper pool is unavailable" : null);
         updateSpawnHelp(helpers);

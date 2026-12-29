@@ -111,6 +111,14 @@ final class ForeignTickHandlersTest {
     }
 
     @Test
+    void onlyAnInjectedCallbackInsideChunkSelectionRequiresAnOrderedTick() throws Exception {
+        ClassNode node = merged();
+        org.junit.jupiter.api.Assertions.assertNull(ForeignTickHandlers.randomTickHook(node));
+        method(node, "other").name = "tickChunk";
+        assertEquals("example.foreignmod.mixin.ServerMixin", ForeignTickHandlers.randomTickHook(node));
+    }
+
+    @Test
     void otherClassesAreLeftAlone() throws Exception {
         assertEquals(List.of(), ForeignTickHandlers.apply("net.minecraft.world.level.Level", merged()));
     }

@@ -109,6 +109,8 @@ the island still spawns mobs itself.
 The parallel mob pass shows the share of counted turns that used the parallel path.
 Switching it on or off with `/fabrolia regions islandcrowd` requires a restart; the
 status line shows when the saved setting differs from the running one.
+The same startup setting enables island random-tick screening. The chunk and
+spawn-attempt counts tell you how much work has used those screening paths.
 
 The console warns when an optimization is suspended and reports when it runs again.
 Repeated compatibility changes are combined into at most one notice per minute per

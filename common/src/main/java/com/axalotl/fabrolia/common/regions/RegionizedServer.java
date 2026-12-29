@@ -3278,6 +3278,7 @@ public final class RegionizedServer {
         }
 
         @Override public void apply(int index, String reason) {
+            if (reason == null && !visits.turns[index].hasEffects()) return;
             int rank = ranks[index];
             RegionScheduler.throwWorkerFailureIfAny();
             serial.selectRegion(visits.phases[rank].region);

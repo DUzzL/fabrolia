@@ -292,6 +292,10 @@ public final class MobTurn {
         return borrowed == null ? worker : owner;
     }
 
+    boolean hasEffects() {
+        return !effects.isEmpty();
+    }
+
     void apply(Entity source) {
         if (effects.isEmpty()) return;
         RegionScheduler.runSuccessBodyIfHealthy(() -> ParallelProcessor.applyMobEffects(source, () -> applyEffects(source)));

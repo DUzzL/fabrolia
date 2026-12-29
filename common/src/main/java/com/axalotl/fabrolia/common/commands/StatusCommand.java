@@ -8,7 +8,9 @@ import com.axalotl.fabrolia.common.platform.PlatformPermission;
 import com.axalotl.fabrolia.common.regions.AsyncIslandPlayerTicks;
 import com.axalotl.fabrolia.common.regions.CrossDimLinks;
 import com.axalotl.fabrolia.common.regions.MobTurn;
+import com.axalotl.fabrolia.common.regions.RandomChunkPass;
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
+import com.axalotl.fabrolia.common.regions.SpawnProbe;
 import com.mojang.brigadier.builder.LiteralArgumentBuilder;
 import net.minecraft.ChatFormatting;
 import net.minecraft.commands.CommandSourceStack;
@@ -58,7 +60,8 @@ final class StatusCommand {
 
     private static String metric(Feature feature) {
         return switch (feature) {
-            case REGIONS, ENTITY_CALCULATIONS, SPAWN_HELP -> workers(RegionScheduler.workerCount());
+            case REGIONS, ENTITY_CALCULATIONS -> workers(RegionScheduler.workerCount());
+            case SPAWN_HELP -> InfoText.plural(SpawnProbe.screened(), "attempt screened", "attempts screened");
             case ASYNC -> {
                 int islands = 0;
                 for (var level : RegionScheduler.allAsync()) islands += level.islandRegistry().islands().size();
@@ -68,6 +71,7 @@ final class StatusCommand {
             case PARALLEL_MOBS -> String.format(Locale.ROOT, "%.1f%% of counted turns shared", MobTurn.sharedPercent());
             case SPAWN, FLAT_DESPAWN, TRACKING -> workers(ParallelProcessor.getPoolSize());
             case RANDOM_TICKS -> workers(RegionScheduler.workerCount());
+            case RANDOM_TICK_HELP -> InfoText.plural(RandomChunkPass.screened(), "chunk screened", "chunks screened");
             case PLAYER_TICKS -> InfoText.plural(AsyncIslandPlayerTicks.completedIslandTurns(), "island turn", "island turns");
             case PACKETS -> InfoText.plural(AsyncIslandPlayerTicks.replayedPacketCount(), "packet replayed", "packets replayed");
             default -> null;

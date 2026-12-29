@@ -193,6 +193,8 @@ public final class RegionWorkerThread extends Thread {
 
     /** Thread-confined {@code Level.randValue} ({@link com.axalotl.fabrolia.common.utils.RandomTickSequence}). */
     public int randomTickValue = ThreadLocalRandom.current().nextInt();
+    /** 0: normal, 1: screening a quiet chunk, 2: found a reaction. */
+    int randomTickProbe;
 
     /** Swapped only by the carrier so held sends stay with a suspended unit. */
     ConnectionOutbox.WorkerScope outbound = new ConnectionOutbox.WorkerScope();
