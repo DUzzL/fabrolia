@@ -36,6 +36,7 @@ import com.axalotl.fabrolia.common.regions.RegionizedServer;
 import com.axalotl.fabrolia.common.regions.TntExplosionFootprint;
 import com.axalotl.fabrolia.common.regions.VanillaOutcome;
 import com.axalotl.fabrolia.common.utils.SpawnFutureTaker;
+import com.axalotl.fabrolia.common.utils.TickStats;
 import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
@@ -628,7 +629,8 @@ public abstract class ServerLevelMixin extends Level implements WorldGenLevel,
                                         Operation<Void> originalEntityList) {
         ProfilerFiller profiler = Profiler.get();
         ServerLevel self = this.getLevel();
-        long batchStart = System.nanoTime();
+        var recording = TickStats.currentRecording();
+        long batchStart = recording == null ? 0L : System.nanoTime();
 
         if (!FabroliaConfig.disabled && FabroliaConfig.enableRegionThreading && RegionScheduler.isActive()) {
             // Per-region FIFO preserves vanilla's spawn -> random ticks -> entities order; join global pre-entity work
@@ -657,7 +659,7 @@ public abstract class ServerLevelMixin extends Level implements WorldGenLevel,
             }
             RegionScheduler.drainOverdueMainSyncTicks();
             RegionScheduler.drainOverdueMainTracking();
-            RegionScheduler.runSuccessBodyIfHealthy(() -> ParallelProcessor.onEntityTickBatchEnd(batchStart));
+            RegionScheduler.runSuccessBodyIfHealthy(() -> ParallelProcessor.onEntityTickBatchEnd(recording, batchStart));
             return;
         }
 
@@ -687,7 +689,7 @@ public abstract class ServerLevelMixin extends Level implements WorldGenLevel,
                             profiler, flatFailure))) {
                 if (fabrolia$syncBuf != null) fabrolia$syncBuf.clear();
                 RegionScheduler.runSuccessBodyIfHealthy(
-                        () -> ParallelProcessor.onEntityTickBatchEnd(batchStart));
+                        () -> ParallelProcessor.onEntityTickBatchEnd(recording, batchStart));
                 return;
             }
         } catch (Throwable thrown) {
@@ -837,7 +839,7 @@ public abstract class ServerLevelMixin extends Level implements WorldGenLevel,
             fabrolia$lastBatchSize = Math.max(64, pendingCount + (pendingCount >> 2));
         });
         RegionScheduler.runSuccessBodyIfHealthy(
-                () -> ParallelProcessor.onEntityTickBatchEnd(batchStart));
+                () -> ParallelProcessor.onEntityTickBatchEnd(recording, batchStart));
     }
 
     /** No despawn fanout here: an earlier tick may change whether a later mob

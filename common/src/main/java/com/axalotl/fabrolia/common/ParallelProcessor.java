@@ -18,6 +18,7 @@ import com.axalotl.fabrolia.common.regions.NetherPortalTransfers;
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
 import com.axalotl.fabrolia.common.regions.RegionizedServer;
 import com.axalotl.fabrolia.common.regions.StopAfterFailure;
+import com.axalotl.fabrolia.common.utils.TickStats;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
@@ -53,10 +54,7 @@ import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.ForkJoinWorkerThread;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.LockSupport;
-
-import static com.axalotl.fabrolia.common.utils.TickStats.*;
 
 public final class ParallelProcessor {
 
@@ -234,7 +232,7 @@ public final class ParallelProcessor {
         return executor instanceof ForkJoinPool pool ? pool.getParallelism() : 0;
     }
 
-    public static void onEntityTickBatchEnd(long batchStartNanos) {
+    public static void onEntityTickBatchEnd(TickStats.Recording recording, long batchStartNanos) {
         // Each fallible stage is gated against the generation fatal cut before entering.
         // applyDeferred never acquires a fence; fire-time awards already ran on each player's owner.
         RegionScheduler.runSuccessBodyIfHealthy(AdvancementBuffer::applyDeferred);
@@ -250,12 +248,8 @@ public final class ParallelProcessor {
         }
         // Rerouted region tasks (for regions already DONE this epoch) must land same-tick.
         RegionScheduler.runSuccessBodyIfHealthy(RegionScheduler::drainMainSafeNow);
-        long elapsed = System.nanoTime() - batchStartNanos;
-        RegionScheduler.commitSuccessIfHealthy(() -> {
-            if (RECORDING_TICKS_LEFT.get() > 0) {
-                TOTAL_BATCH_WALL_NS.addAndGet(elapsed);
-            }
-        });
+        if (recording != null) recording.recordBatchWall(System.nanoTime() - batchStartNanos);
+        else RegionScheduler.commitSuccessIfHealthy(NO_METRIC_COMMIT);
     }
 
     public static void pumpUntilDone(CompletableFuture<?> future) {
@@ -634,8 +628,8 @@ public final class ParallelProcessor {
                                            Runnable guardedBody) {
         if (((TickGuard) entity).fabrolia$tickLease().isArrivalPending()) return;
         // Only read nanoTime when recording: concurrent workers contend on macOS's shared clock word.
-        boolean recording = RECORDING_TICKS_LEFT.get() > 0;
-        long start = recording ? System.nanoTime() : 0L;
+        TickStats.Recording recording = TickStats.currentRecording();
+        long start = recording == null ? 0L : System.nanoTime();
         boolean prevInTick = IN_ENTITY_TICK.get();
         IN_ENTITY_TICK.set(Boolean.TRUE);
         Throwable failure = null;
@@ -654,8 +648,8 @@ public final class ParallelProcessor {
             }
             if (failure == null) {
                 try {
-                    if (recording && RECORDING_TICKS_LEFT.get() > 0) {
-                        commitTickMetrics(entity.getType(), fabrolia, System.nanoTime() - start);
+                    if (recording != null && TickStats.currentRecording() == recording) {
+                        recording.recordEntityTick(entity.getType(), fabrolia, System.nanoTime() - start);
                     } else {
                         // Still take the success cut so a concurrent fatal failure blocks tails.
                         RegionScheduler.commitSuccessIfHealthy(NO_METRIC_COMMIT);
@@ -680,31 +674,6 @@ public final class ParallelProcessor {
     }
 
     private static final Runnable NO_METRIC_COMMIT = () -> {};
-
-    /** Metric map lookups stay outside the success cut; only the atomic adds commit. */
-    private static void commitTickMetrics(EntityType<?> type, boolean fabrolia, long elapsedNanos) {
-        AtomicLong elapsedMetric;
-        AtomicLong countMetric;
-        AtomicLong totalElapsedMetric;
-        AtomicLong totalCountMetric;
-        if (fabrolia) {
-            elapsedMetric = FABROLIA_TICK_TIME_NS.computeIfAbsent(type, _ -> new AtomicLong());
-            countMetric = FABROLIA_TICK_COUNT.computeIfAbsent(type, _ -> new AtomicLong());
-            totalElapsedMetric = TOTAL_FABROLIA_TIME_NS;
-            totalCountMetric = TOTAL_FABROLIA_COUNT;
-        } else {
-            elapsedMetric = TICK_TIME_NS.computeIfAbsent(type, _ -> new AtomicLong());
-            countMetric = TICK_COUNT.computeIfAbsent(type, _ -> new AtomicLong());
-            totalElapsedMetric = TOTAL_SYNC_TIME_NS;
-            totalCountMetric = TOTAL_SYNC_COUNT;
-        }
-        RegionScheduler.commitSuccessIfHealthy(() -> {
-            elapsedMetric.addAndGet(elapsedNanos);
-            countMetric.incrementAndGet();
-            totalElapsedMetric.addAndGet(elapsedNanos);
-            totalCountMetric.incrementAndGet();
-        });
-    }
 
     /**
      * Lifecycle boundary at the head of vanilla's {@code stopServer}. Stops both runtimes even on
@@ -821,7 +790,7 @@ public final class ParallelProcessor {
             failure = FailStops.mergeFailure(failure, cleanup);
         }
         try {
-            resetEntityTickStats();
+            TickStats.resetEntityTickStats();
         } catch (Throwable cleanup) {
             failure = FailStops.mergeFailure(failure, cleanup);
         }

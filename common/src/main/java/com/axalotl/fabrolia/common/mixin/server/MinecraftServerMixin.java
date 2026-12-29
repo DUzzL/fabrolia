@@ -141,6 +141,7 @@ public class MinecraftServerMixin {
         boolean[] phase = RegionalPlayerEntityTicksV2.enabled() ? new boolean[2] : null;
         Throwable failure = null;
         try {
+            if (TickStats.ticksLeft() != 0) RegionScheduler.commitSuccessIfHealthy(TickStats::beginServerTick);
             // Frozen island units run no body; hand their players back to Main before any level tick.
             RegionalPlayerEntityTicksV2.handOffPlayersWhileFrozen(self);
             // Short root-entry permit ends before tickChildren so later pool fixed points do not self-deadlock.
@@ -187,7 +188,7 @@ public class MinecraftServerMixin {
             }
         }
         if (failure != null) FailStops.<RuntimeException>rethrow(failure);
-        if (TickStats.isRecording()) RegionScheduler.runSuccessBodyIfHealthy(TickStats::endServerTick);
+        if (TickStats.currentRecording() != null) RegionScheduler.runSuccessBodyIfHealthy(TickStats::endServerTick);
     }
 
     // Per-stage admission cuts: tickChildren cannot hold one outer permit across ServerLevel/connection fixed points.

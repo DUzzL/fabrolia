@@ -1,110 +1,120 @@
 package com.axalotl.fabrolia.common.utils;
 
 import com.axalotl.fabrolia.common.ParallelProcessor;
+import com.axalotl.fabrolia.common.regions.RegionScheduler;
 import net.minecraft.world.entity.EntityType;
 
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 
-public class TickStats {
-    public static final Map<EntityType<?>, AtomicLong> TICK_TIME_NS = new ConcurrentHashMap<>();
-    public static final Map<EntityType<?>, AtomicLong> TICK_COUNT = new ConcurrentHashMap<>();
-    public static final Map<EntityType<?>, AtomicLong> FABROLIA_TICK_TIME_NS = new ConcurrentHashMap<>();
-    public static final Map<EntityType<?>, AtomicLong> FABROLIA_TICK_COUNT = new ConcurrentHashMap<>();
+public final class TickStats {
+    private TickStats() {}
 
-    public static final AtomicLong TOTAL_SYNC_TIME_NS = new AtomicLong();
-    public static final AtomicLong TOTAL_FABROLIA_TIME_NS = new AtomicLong();
-    public static final AtomicLong TOTAL_SYNC_COUNT = new AtomicLong();
-    public static final AtomicLong TOTAL_FABROLIA_COUNT = new AtomicLong();
-    public static final AtomicLong TOTAL_BATCH_WALL_NS = new AtomicLong();
+    private static final AtomicReference<Recording> REQUEST = new AtomicReference<>();
 
-    public static final AtomicInteger RECORDING_TICKS_LEFT = new AtomicInteger(0);
-
-    /** What the running recording does when it ends; null while none runs. Main only. */
-    private static Runnable whenRecorded;
-
-    /**
-     * Records the next {@code ticks} server ticks. The counters are global, so there is one
-     * recording at a time.
-     *
-     * @return false while another recording runs
-     */
-    public static boolean startRecording(int ticks, Runnable whenDone) {
-        if (whenRecorded != null) return false;
-        clean();
-        whenRecorded = whenDone;
-        RECORDING_TICKS_LEFT.set(ticks);
-        return true;
+    /** Arms a recording for the next complete server tick. */
+    public static boolean startRecording(int ticks, Consumer<Recording> report) {
+        if (REQUEST.get() != null) return false;
+        return REQUEST.compareAndSet(null, new Recording(ticks, report));
     }
 
-    /** Main, after every completed server tick: the clock of the running recording. */
+    /** Main, before any work in tickChildren. */
+    public static void beginServerTick() {
+        Recording recording = REQUEST.get();
+        if (recording != null && recording.remaining < 0) recording.remaining = recording.ticks;
+    }
+
+    /** Main, after every successful tickChildren. A request made within it may still be armed. */
     public static void endServerTick() {
-        Runnable done = whenRecorded;
-        if (done == null || RECORDING_TICKS_LEFT.decrementAndGet() > 0) return;
-        whenRecorded = null;
-        done.run();
+        Recording recording = currentRecording();
+        if (recording == null || --recording.remaining > 0) return;
+        RegionScheduler.commitSuccessIfHealthy(TickStats::resetEntityTickStats);
+        recording.report.accept(recording);
     }
 
-    public static void clean() {
-        TICK_TIME_NS.clear();
-        TICK_COUNT.clear();
-        FABROLIA_TICK_TIME_NS.clear();
-        FABROLIA_TICK_COUNT.clear();
-        TOTAL_SYNC_TIME_NS.set(0L);
-        TOTAL_FABROLIA_TIME_NS.set(0L);
-        TOTAL_SYNC_COUNT.set(0L);
-        TOTAL_FABROLIA_COUNT.set(0L);
-        TOTAL_BATCH_WALL_NS.set(0L);
+    public static Recording currentRecording() {
+        Recording recording = REQUEST.get();
+        return recording != null && recording.remaining > 0 ? recording : null;
     }
 
-    public static boolean isRecording() {
-        return RECORDING_TICKS_LEFT.get() > 0;
+    /** Remaining ticks of an armed or running request. */
+    public static int ticksLeft() {
+        Recording recording = REQUEST.get();
+        return recording == null ? 0 : Math.abs(recording.remaining);
     }
 
-    public static double getMSPTForType(EntityType<?> type, int recordedTicks) {
-        if (recordedTicks <= 0) return 0;
-
-        double syncMs = 0;
-        double fabroliaMs = 0;
-
-        AtomicLong syncTime = TICK_TIME_NS.get(type);
-        if (syncTime != null) {
-            syncMs = syncTime.get() / 1_000_000.0;
-        }
-
-        AtomicLong fabroliaTime = FABROLIA_TICK_TIME_NS.get(type);
-        if (fabroliaTime != null) {
-            int currentPoolSize = ParallelProcessor.getPoolSize();
-            double rawFabroliaMs = fabroliaTime.get() / 1_000_000.0;
-            fabroliaMs = currentPoolSize > 0 ? rawFabroliaMs / currentPoolSize : rawFabroliaMs;
-        }
-
-        return (syncMs + fabroliaMs) / recordedTicks;
-    }
-
-    public static double getTotalMSPT(int recordedTicks) {
-        if (recordedTicks <= 0) return 0;
-        double syncMs = TOTAL_SYNC_TIME_NS.get() / 1_000_000.0;
-        double fabroliaMs = TOTAL_FABROLIA_TIME_NS.get() / 1_000_000.0;
-        int pool = ParallelProcessor.getPoolSize();
-        if (pool > 0) fabroliaMs /= pool;
-        return (syncMs + fabroliaMs) / recordedTicks;
-    }
-
-    public static double getBatchWallMSPT(int recordedTicks) {
-        if (recordedTicks <= 0) return 0;
-        return (TOTAL_BATCH_WALL_NS.get() / 1_000_000.0) / recordedTicks;
-    }
-
-    public static long getTotalSyncTicks() { return TOTAL_SYNC_COUNT.get(); }
-    public static long getTotalFabroliaTicks() { return TOTAL_FABROLIA_COUNT.get(); }
-
-    /** Drops the counters and a recording that is still running, with its report. */
+    /** Discards an armed or running request without sending its report. */
     public static void resetEntityTickStats() {
-        clean();
-        RECORDING_TICKS_LEFT.set(0);
-        whenRecorded = null;
+        REQUEST.set(null);
+    }
+
+    public static final class Recording {
+        private final int ticks;
+        private final Consumer<Recording> report;
+        /** Negative until the window opens, positive while collecting, zero at completion. Main writes. */
+        private volatile int remaining;
+        private final Map<EntityType<?>, Time> byType = new ConcurrentHashMap<>();
+        private final Time total = new Time();
+        private final AtomicLong mainCount = new AtomicLong();
+        private final AtomicLong workerCount = new AtomicLong();
+        private final AtomicLong batchWallNanos = new AtomicLong();
+
+        private Recording(int ticks, Consumer<Recording> report) {
+            this.ticks = ticks;
+            this.remaining = -ticks;
+            this.report = report;
+        }
+
+        public void recordEntityTick(EntityType<?> type, boolean worker, long elapsedNanos) {
+            // Resolve the metric outside the fail-stop gate.
+            Time time = byType.computeIfAbsent(type, _ -> new Time());
+            RegionScheduler.commitSuccessIfHealthy(() -> {
+                if (currentRecording() != this) return;
+                if (worker) {
+                    time.workerNanos.addAndGet(elapsedNanos);
+                    total.workerNanos.addAndGet(elapsedNanos);
+                    workerCount.incrementAndGet();
+                } else {
+                    time.mainNanos.addAndGet(elapsedNanos);
+                    total.mainNanos.addAndGet(elapsedNanos);
+                    mainCount.incrementAndGet();
+                }
+            });
+        }
+
+        public void recordBatchWall(long elapsedNanos) {
+            RegionScheduler.commitSuccessIfHealthy(() -> {
+                if (currentRecording() == this) batchWallNanos.addAndGet(elapsedNanos);
+            });
+        }
+
+        public int ticks() { return ticks; }
+        public long mainTicks() { return mainCount.get(); }
+        public long workerTicks() { return workerCount.get(); }
+        public double totalMSPT() { return total.mspt(ticks); }
+        public double batchWallMSPT() { return batchWallNanos.get() / 1_000_000.0 / ticks; }
+
+        public double msptForType(EntityType<?> type) {
+            Time time = byType.get(type);
+            return time == null ? 0.0 : time.mspt(ticks);
+        }
+
+        public double speedup() {
+            long wall = batchWallNanos.get();
+            return wall == 0 ? 0.0 : (total.mainNanos.get() + total.workerNanos.get()) / (double) wall;
+        }
+    }
+
+    private static final class Time {
+        final AtomicLong mainNanos = new AtomicLong();
+        final AtomicLong workerNanos = new AtomicLong();
+
+        double mspt(int ticks) {
+            return (mainNanos.get() + workerNanos.get() / (double) Math.max(1, ParallelProcessor.getPoolSize()))
+                    / 1_000_000.0 / ticks;
+        }
     }
 }
