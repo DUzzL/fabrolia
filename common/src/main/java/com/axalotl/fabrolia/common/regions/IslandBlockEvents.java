@@ -35,6 +35,10 @@ public final class IslandBlockEvents {
      *  its own-position posts join the open capture or next-unit stash instead of arriving one unit late. */
     private static final ThreadLocal<IslandRegistry.PIsland> ROUTED_OWNER = new ThreadLocal<>();
 
+    static IslandRegistry.PIsland routedOwner() {
+        return ROUTED_OWNER.get();
+    }
+
     static IslandRegistry.PIsland enterRoutedBody(IslandRegistry.PIsland owner) {
         IslandRegistry.PIsland previous = ROUTED_OWNER.get();
         if (owner == null) ROUTED_OWNER.remove();

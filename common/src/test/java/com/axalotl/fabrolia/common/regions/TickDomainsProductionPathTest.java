@@ -11,6 +11,7 @@ import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.ChunkAccess;
@@ -19,6 +20,7 @@ import net.minecraft.world.level.levelgen.structure.Structure;
 import net.minecraft.world.level.levelgen.structure.StructureStart;
 import net.minecraft.world.level.lighting.ChunkSkyLightSources;
 import net.minecraft.world.level.material.Fluid;
+import net.minecraft.world.level.material.Fluids;
 import net.minecraft.world.level.material.FluidState;
 import net.minecraft.world.level.storage.LevelData;
 import net.minecraft.world.ticks.LevelChunkTicks;
@@ -323,6 +325,52 @@ class TickDomainsProductionPathTest {
     // ------------------------------------------------------------------
     // (c) TickDomains.saveBasis — the REAL method
     // ------------------------------------------------------------------
+
+    @Test
+    void aSaveRoutedFromAPacketKeepsBothDelaysOnlyOnTheSendingIsland() throws Exception {
+        TestLevel level = TestLevel.alloc();
+        level.fabricatedBlockTicks = new TestLevelTicks<>();
+        level.fabricatedFluidTicks = new TestLevelTicks<>();
+        var runtime = new RegionizedServer(level, new RegionGrid(3));
+        var cells = new java.util.ArrayList<it.unimi.dsi.fastutil.longs.LongArrayList>();
+        for (long key : new long[] {0L, 4L}) cells.add(new it.unimi.dsi.fastutil.longs.LongArrayList(new long[] {key}));
+        runtime.islandRegistry.applyRebuildCells(cells, 100L);
+        runtime.asyncActive = true;
+        perLevel().put(level, runtime);
+        setSchedulerActive(true);
+        var owner = runtime.islandRegistry.byCell(0L);
+        var peer = runtime.islandRegistry.byCell(4L);
+        owner.level = peer.level = level;
+        owner.logicalTick = 100L;
+        peer.logicalTick = 101L;
+        owner.domain.unitGameTime = peer.domain.unitGameTime = 101L;
+        var blocks = new TaggedChunkTicks<Block>();
+        var fluids = new TaggedChunkTicks<Fluid>();
+        blocks.schedule(new ScheduledTick<>(Blocks.STONE, BlockPos.ZERO, 110L, TickPriority.NORMAL, 0L));
+        fluids.schedule(new ScheduledTick<>(Fluids.WATER, BlockPos.ZERO, 110L, TickPriority.NORMAL, 1L));
+        var chunk = TestChunk.alloc();
+        chunk.fabricatedPos = ChunkPos.ZERO;
+        chunk.fabricatedBlockTicks = blocks;
+        chunk.fabricatedFluidTicks = fluids;
+        var previous = IslandBlockEvents.enterRoutedBody(owner);
+        try {
+            IslandClock.callWithRoutedOwnerTime(101L, true, () -> {
+                for (var island : java.util.List.of(peer, owner)) {
+                    blocks.fabrolia$setDomain(island.id, island.gen);
+                    fluids.fabrolia$setDomain(island.id, island.gen);
+                    var packed = TickDomains.packTicksConsistent(level, chunk, 202L,
+                            basis -> new ChunkAccess.PackedTicks(blocks.pack(basis), fluids.pack(basis)));
+                    int delay = island == owner ? 10 : 9;
+                    assertEquals(delay, packed.blocks().getFirst().delay());
+                    assertEquals(delay, packed.fluids().getFirst().delay());
+                }
+                return true;
+            });
+        } finally {
+            IslandBlockEvents.exitRoutedBody(previous);
+        }
+        assertEquals(101L, TickDomains.saveBasis(level, chunk, 202L));
+    }
 
     @Test
     void productionSaveBasisPacksAgainstOwnerDomainClockNotWall() throws Exception {
