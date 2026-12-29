@@ -50,9 +50,13 @@ public final class FunctionPlanner {
         boolean playerPossible() { return this == PLAYER || this == ANY; }
     }
 
-    record Ctx(Self self, boolean anchorSelf, boolean copiedLevel) {
+    record Ctx(Self self, boolean anchorSelf, boolean levelSelf) {
         Ctx(Self self, boolean anchorSelf) {
-            this(self, anchorSelf, false);
+            this(self, anchorSelf, anchorSelf);
+        }
+
+        boolean copiedPosition() {
+            return anchorSelf && !levelSelf;
         }
     }
 
@@ -477,7 +481,9 @@ public final class FunctionPlanner {
         }
         Ctx body = new Ctx(self, false);
         stages(stages, fan + 1, body, fx, where);
-        if (fx.copiedColumn) fx.global(where, "positioned as copies coordinates but not the entity's level");
+        if (fx.copiedColumn && !selector.isWorldLimited()) {
+            fx.global(where, "positioned as copies coordinates but not the entity's level");
+        }
         if (fx.timerReason != null) {
             // Deliberate: TimerQueue dedupes by (id, worldTick), so running per island tick would
             // collapse or multiply scheduled events; keep the whole root Main-resident at world-tick cadence.
@@ -600,15 +606,15 @@ public final class FunctionPlanner {
             case "positioned" -> {
                 if (s.hasLiteral("as")) {
                     if (!selfSelector(s.arg("targets"), ctx, fx, where, "positioned as")) return ctx;
-                    return new Ctx(ctx.self(), true, ctx.copiedLevel() || !ctx.anchorSelf());
+                    return new Ctx(ctx.self(), true, ctx.levelSelf());
                 }
                 if (s.hasLiteral("over")) {
                     if (!ctx.anchorSelf()) fx.global(where, "positioned over away from @s");
-                    fx.copiedColumn |= ctx.copiedLevel();
+                    fx.copiedColumn |= ctx.copiedPosition();
                     return ctx;
                 }
                 FunctionIR.Node pos = s.arg("pos");
-                return new Ctx(ctx.self(), ctx.anchorSelf() && pos != null && localOffset(pos.text()), ctx.copiedLevel());
+                return new Ctx(ctx.self(), ctx.anchorSelf() && pos != null && localOffset(pos.text()), ctx.levelSelf());
             }
             case "rotated" -> {
                 if (s.hasLiteral("as")) selfSelector(s.arg("targets"), ctx, fx, where, "rotated as");
@@ -973,7 +979,7 @@ public final class FunctionPlanner {
             return;
         }
         FunctionPredicateEffects.classify(text, sources::predicate,
-                ctx.self().playerPossible(), originAtSelf, ctx.copiedLevel(), fx, where);
+                ctx.self().playerPossible(), originAtSelf, ctx.copiedPosition(), fx, where);
     }
 
     private boolean selfData(Ctx ctx, FunctionEffects fx, String where) {
