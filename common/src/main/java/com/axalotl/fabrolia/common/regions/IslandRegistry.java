@@ -298,8 +298,8 @@ public final class IslandRegistry {
             return claimInterestAnnounced() || statusClaimWanted || mainSyncWanted || mainTrackingWanted;
         }
 
-        /** A machine can borrow objects for another dimension. */
-        final Map<ServerLevel, IslandModState> modState = new ConcurrentHashMap<>(4);
+        /** Fabric factory maps by destination level, plus the NeoForge factory's single map. */
+        final Map<Object, Map<Object, Object>> modState = new ConcurrentHashMap<>(4);
         public volatile long chainedUnits;
 
         /** Monotonic creation generation (ids can be reused, gen never is). */
