@@ -1,6 +1,5 @@
 package com.axalotl.fabrolia.common.compat;
 
-import com.axalotl.fabrolia.common.platform.PlatformUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.spongepowered.asm.mixin.extensibility.IMixinConfigPlugin;
@@ -31,10 +30,10 @@ public final class OtherModOptions {
         return applies("com.ishland.vmp.mixins.VMPMixinPlugin", "com.ishland.vmp.mixins." + mixin);
     }
 
-    public static boolean modernFixPublishesFullEarly() {
-        return PlatformUtils.isModLoaded("modernfix") && applies("org.embeddedt.modernfix.core.ModernFixMixinPlugin",
+    public static boolean modernFixPublishesFullEarly(boolean neoForge) {
+        return applies("org.embeddedt.modernfix.core.ModernFixMixinPlugin",
                 "org.embeddedt.modernfix.common.mixin.bugfix.chunk_deadlock.ChunkMapLoadMixin"
-                        + (PlatformUtils.isModLoaded("neoforge") ? "_NeoForge" : ""));
+                        + (neoForge ? "_NeoForge" : ""), false);
     }
 
     /**
@@ -43,13 +42,17 @@ public final class OtherModOptions {
      * asked (a version that moved it) counts as "applies", the normal case.
      */
     private static boolean applies(String plugin, String mixin) {
+        return applies(plugin, mixin, true);
+    }
+
+    private static boolean applies(String plugin, String mixin, boolean fallback) {
         try {
             IMixinConfigPlugin judge =
                     (IMixinConfigPlugin) Class.forName(plugin).getDeclaredConstructor().newInstance();
             return judge.shouldApplyMixin("", mixin);
         } catch (ReflectiveOperationException | RuntimeException | LinkageError unknown) {
-            LOGGER.debug("Cannot ask {} about {}; it counts as enabled", plugin, mixin, unknown);
-            return true;
+            LOGGER.debug("Cannot ask {} about {}; assuming enabled={}", plugin, mixin, fallback, unknown);
+            return fallback;
         }
     }
 }
