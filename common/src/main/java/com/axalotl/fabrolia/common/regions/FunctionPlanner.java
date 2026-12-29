@@ -2,11 +2,13 @@ package com.axalotl.fabrolia.common.regions;
 
 import com.google.gson.JsonElement;
 import com.mojang.brigadier.context.ContextChain;
+import net.minecraft.advancements.Advancement;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.arguments.selector.EntitySelector;
 import net.minecraft.commands.execution.UnboundEntryAction;
 import net.minecraft.commands.functions.CommandFunction;
 import net.minecraft.commands.functions.PlainTextFunction;
+import net.minecraft.core.Holder;
 import net.minecraft.resources.Identifier;
 
 import java.util.ArrayList;
@@ -482,9 +484,9 @@ public final class FunctionPlanner {
         dl.fanOutStage = fan;
         dl.fanOut = selector;
         dl.fx = fx;
-        if (fx.isGlobal()) {
+        if (fx.isGlobal() || fx.mayRouteReward) {
             dl.kind = FunctionPlan.LineKind.ESCALATE;
-            dl.reason = fx.globalReason;
+            dl.reason = fx.isGlobal() ? fx.globalReason : "advancement grant may route a reward";
         } else {
             dl.kind = FunctionPlan.LineKind.PARTITION;
         }
@@ -700,8 +702,13 @@ public final class FunctionPlanner {
                 selfSelector(s.arg("targets"), ctx, fx, where, "tag");
             }
             case "advancement" -> {
-                // grant/revoke @s run on the owner; global tails (chat, non-owner-local rewards, loot) route to Main.
                 FunctionIR.Node adv = s.hasLiteral("only") ? s.arg("advancement") : null;
+                // Fence the calling root line, not a repeating trigger that must finish before the player flush.
+                if (s.hasLiteral("grant") && (adv == null || !(adv.value() instanceof Holder<?> holder)
+                        || !(holder.value() instanceof Advancement advancement)
+                        || advancement.rewards().loot().size() != 0 || advancement.rewards().function().isPresent())) {
+                    fx.mayRouteReward = true;
+                }
                 fx.write("adv:" + (adv != null ? adv.text() : "*"));
                 selfSelector(s.arg("targets"), ctx, fx, where, "advancement");
             }

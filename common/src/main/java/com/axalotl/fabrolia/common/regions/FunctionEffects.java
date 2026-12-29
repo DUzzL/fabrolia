@@ -20,6 +20,8 @@ final class FunctionEffects {
     final Set<FakeScore> fakeReads = new LinkedHashSet<>();
     /** Body sends to vanilla's default viewer list (all players). */
     boolean playerSnapshot;
+    /** A grant may leave work for Main when the enclosing root line returns. */
+    boolean mayRouteReward;
 
     boolean isGlobal() {
         return globalReason != null;
@@ -62,5 +64,6 @@ final class FunctionEffects {
         writes.addAll(other.writes);
         fakeReads.addAll(other.fakeReads);
         playerSnapshot |= other.playerSnapshot;
+        mayRouteReward |= other.mayRouteReward;
     }
 }

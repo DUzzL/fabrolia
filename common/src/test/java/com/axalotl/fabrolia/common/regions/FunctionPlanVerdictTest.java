@@ -1,8 +1,14 @@
 package com.axalotl.fabrolia.common.regions;
 
+import net.minecraft.advancements.AdvancementRewards;
+import net.minecraft.commands.CacheableFunction;
+import net.minecraft.core.HolderSet;
+import net.minecraft.resources.Identifier;
 import org.junit.jupiter.api.Test;
 
+import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 import static com.axalotl.fabrolia.common.regions.FunctionPlan.LineKind.ESCALATE;
 import static com.axalotl.fabrolia.common.regions.FunctionPlan.LineKind.GLOBAL;
@@ -105,6 +111,35 @@ class FunctionPlanVerdictTest {
                 FunctionPlanFixture.kinds(root));
         assertTrue(root.lines().get(0).reason().contains("bac_eventhorizon"));
         assertTrue(root.lines().get(5).reason().contains("bac_divers_dozen_count"));
+    }
+
+    @Test
+    void aRewardCanFinishOnItsOwnerEvenWhenACallingTickLineMustWait() {
+        FunctionPlanFixture pack = new FunctionPlanFixture()
+                .advancement("p:child", new AdvancementRewards(0, HolderSet.empty(), List.of(),
+                        Optional.of(new CacheableFunction(Identifier.parse("p:apply")))))
+                .function("p:apply", "setblock 8 -63 24 emerald_block", "tag @s add done")
+                .function("p:grant", "advancement grant @s only p:child")
+                .reward("p:pulse", "p:grant")
+                .function("p:caller", "function p:grant", "execute if entity @s[tag=done] run tag @s add seen")
+                .function("p:tick", "execute as @a run function p:caller")
+                .tag("minecraft:tick", "p:tick");
+        FunctionPlan plan = pack.plan();
+        assertTrue(plan.ownerLocal(pack.fn("p:grant")), "the repeating parent must not miss the player's flush");
+        assertEquals(Map.of(1, ESCALATE), FunctionPlanFixture.kinds(plan.tickRoots.getFirst()));
+    }
+
+    @Test
+    void aTickRewardThatGrantsOnlyExperienceRunsBeforeThePlayerFlush() {
+        FunctionPlanFixture f = new FunctionPlanFixture()
+                .advancement("p:xp", new AdvancementRewards(5, HolderSet.empty(), List.of(), Optional.empty()))
+                .function("p:reward", "advancement grant @s only p:xp")
+                .reward("p:every_tick", "p:reward")
+                .function("p:tick", "execute as @a run function p:reward")
+                .tag("minecraft:tick", "p:tick");
+        FunctionPlan plan = f.plan();
+        assertTrue(plan.ownerLocal(f.fn("p:reward")), "the repeating trigger must not queue the completion");
+        assertEquals(Map.of(1, PARTITION), FunctionPlanFixture.kinds(plan.tickRoots.getFirst()));
     }
 
     @Test
