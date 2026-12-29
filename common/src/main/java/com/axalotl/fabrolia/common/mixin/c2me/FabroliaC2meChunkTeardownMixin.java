@@ -1,6 +1,8 @@
 package com.axalotl.fabrolia.common.mixin.c2me;
 
 import com.axalotl.fabrolia.common.regions.AfterIslandTick;
+import com.axalotl.fabrolia.common.regions.FailStops;
+import com.axalotl.fabrolia.common.regions.IslandCommands;
 import com.axalotl.fabrolia.common.regions.LevelAccess;
 import com.axalotl.fabrolia.common.regions.OwedLight;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
@@ -10,7 +12,11 @@ import net.minecraft.server.level.ThreadedLevelLightEngine;
 import net.minecraft.world.level.ChunkPos;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Coerce;
 
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.Supplier;
 
@@ -38,5 +44,50 @@ public abstract class FabroliaC2meChunkTeardownMixin {
         };
         CompletableFuture<Void> tick = AfterIslandTick.at(level, chunkKey);
         return tick == null ? light.get() : tick.thenCompose(over -> light.get().thenApply(lit -> null));
+    }
+
+    /** FlowSched chains the downgrade directly from this onComplete. On contention, take C2ME's
+     *  cancellation path instead: the holder stays loaded and FlowSched rechecks its tickets. */
+    @WrapOperation(method = "lambda$preDowngradeFromThis$1",
+            at = @At(value = "INVOKE", target = "Lio/reactivex/rxjava3/core/CompletableObserver;onComplete()V"),
+            require = 1, allow = 1)
+    private void fabrolia$ownTeardown(@Coerce Object observer, Operation<Void> original,
+                                      @Coerce Object context, @Coerce Object cancellable) {
+        try {
+            ServerLevel level = ((LevelAccess) Access.MAP.invoke(context)).fabrolia$level();
+            ChunkPos pos = (ChunkPos) Access.KEY.invoke(context);
+            if (!AfterIslandTick.tryTeardown(level, pos.pack(), () -> original.call(observer), failure -> {
+                try {
+                    Access.ERROR.invoke(observer, failure);
+                } catch (Throwable notification) {
+                    FailStops.<RuntimeException>rethrow(notification);
+                }
+            })) {
+                Access.CANCEL.invoke(cancellable);
+                Access.ERROR.invoke(observer, new CancellationException());
+            }
+        } catch (Throwable failure) {
+            IslandCommands.publishAndPropagate(failure);
+        }
+    }
+
+    private static final class Access {
+        static final MethodHandle MAP, KEY, CANCEL, ERROR;
+
+        static {
+            try {
+                var lookup = MethodHandles.publicLookup();
+                var context = Class.forName("com.ishland.c2me.rewrites.chunksystem.common.ChunkLoadingContext");
+                var holder = context.getMethod("holder");
+                MAP = lookup.unreflect(context.getMethod("tacs"));
+                KEY = MethodHandles.filterReturnValue(lookup.unreflect(holder),
+                        lookup.unreflect(holder.getReturnType().getMethod("getKey")));
+                CANCEL = lookup.unreflect(Class.forName("com.ishland.flowsched.scheduler.Cancellable").getMethod("cancel"));
+                ERROR = lookup.unreflect(Class.forName("io.reactivex.rxjava3.core.CompletableObserver")
+                        .getMethod("onError", Throwable.class));
+            } catch (ReflectiveOperationException changed) {
+                throw new ExceptionInInitializerError(changed);
+            }
+        }
     }
 }

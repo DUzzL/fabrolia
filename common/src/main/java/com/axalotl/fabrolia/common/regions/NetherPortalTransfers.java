@@ -493,10 +493,8 @@ public final class NetherPortalTransfers {
      * keeps Main's pace counts; unlike there also one held for Main's pending rebuild, because a held tick
      * runs that rebuild ({@code RegionScheduler.rebuildPendingTopologyWhileHeld}).
      *
-     * <p>{@code keepsPace} reads the island's cells for temporal sessions, and without the claims a rebuild
-     * can rewrite them. With sessions on the level an unclaimed check therefore answers
-     * {@code unclaimedAnswer}. A session added right after that test still reaches the cells unclaimed; closing
-     * this needs copy-on-write cells.
+     * <p>With temporal sessions on the level, defer the definitive pacing decision to the
+     * claimed check, when session remapping and the destination's ownership agree.
      */
     private static boolean behind(IslandRegistry.PIsland owner, ServerLevel destination, long through,
                                   boolean claimed, boolean unclaimedAnswer) {
@@ -685,10 +683,8 @@ public final class NetherPortalTransfers {
         boolean bodyEntered;
         // Physical Main only: this cohort no longer holds the next tick.
         boolean holdReleased;
-        // Attempt-owned: the first refused wait for a destination island's tick (0 = never), its bound, and
-        // whether it reached that.
-        long dueWaitSince;
-        long dueWaitEnd;
+        // Attempt-owned: the first refused wait for a destination island's tick and whether it reached its bound.
+        MainClock.RebuildWait dueWait;
         boolean dueWaitBounded;
         private boolean attempting;
         private boolean capturing;
@@ -751,16 +747,17 @@ public final class NetherPortalTransfers {
         }
 
         /**
-         * Attempt-owned: {@link #destinationRunsThrough()} until {@link MainClock#waitEnd}, so Main holds its
+         * Attempt-owned: {@link #destinationRunsThrough()} until {@link MainClock#rebuildWait}, so Main holds its
          * next tick for at most one period. An island held for the rebuild runs the tick in that time; one that
          * cannot run it without Main's next tick (an entity-status escalation, a scheduled-tick hold for unloaded
          * entities) would hold Main until the hold's release. After the bound the body lands one tick early.
          */
         long dueThrough(long now) {
             long through = destinationRunsThrough();
-            if (through == Long.MIN_VALUE || dueWaitSince == 0L) return through;
+            MainClock.RebuildWait wait = dueWait;
+            if (through == Long.MIN_VALUE || wait == null) return through;
             if (dueWaitBounded) return Long.MIN_VALUE;
-            if (now - dueWaitEnd < 0L) return through;
+            if (!wait.expired(now)) return through;
             dueWaitBounded = true;
             DUE_WAIT_BOUNDS.increment();
             return Long.MIN_VALUE;
@@ -768,15 +765,15 @@ public final class NetherPortalTransfers {
 
         /** Attempt-owned: the first refused attempt. */
         void noteDueWait() {
-            if (dueWaitSince != 0L) return;
-            dueWaitSince = System.nanoTime();
-            dueWaitEnd = MainClock.waitEnd(dueWaitSince, TemporalControl.globalIslandTargetNanos);
+            if (dueWait != null) return;
+            dueWait = MainClock.rebuildWait(TemporalControl.globalIslandTargetNanos);
             DUE_WAITS.increment();
         }
 
         /** After the body, under its claims. */
         void noteExecuted(Claims claims) {
-            long waited = dueWaitSince == 0L ? 0L : System.nanoTime() - dueWaitSince;
+            MainClock.RebuildWait wait = dueWait;
+            long waited = wait == null ? 0L : System.nanoTime() - wait.elapsedStart();
             if (waited > 0L) DUE_WAIT_MAX_NANOS.accumulateAndGet(waited, Math::max);
             if (!ClockTrace.ENABLED) return;
             ServerLevel destination = preparation.destination();
@@ -1197,6 +1194,7 @@ public final class NetherPortalTransfers {
                         claims.owners.add(owner);
                         claims.acquired.add(owner);
                         owner.noteClaim("nether-transfer");
+                        IslandCommands.noteMainHeld(owner, true);
                     }
                 }
                 for (NetherPortalPreparation.ChunkRef chunk : footprint) {
@@ -1272,6 +1270,7 @@ public final class NetherPortalTransfers {
             Throwable failure = null;
             for (int i = acquired.size() - 1; i >= 0; i--) {
                 IslandRegistry.PIsland owner = acquired.get(i);
+                IslandCommands.noteMainHeld(owner, false);
                 try { owner.clearClaim(); }
                 catch (Throwable cleanup) { failure = publishCleanup(failure, cleanup); }
                 try { owner.unitClaim.set(false); }
@@ -1709,6 +1708,8 @@ public final class NetherPortalTransfers {
         if (!RegionalPlayerEntityTicksV2.isPhysicalServerThread(server)
                 || RegionScheduler.isActive())
             throw new IllegalStateException("Nether compatibility flush requires retired worker execution");
+        // A player turn handed to Main after serviceMain can still make its live source look removed.
+        DEPARTURES.remove();
         for (Source source : DOMAINS.values()) seal(source.domain);
         for (Source source : FLAT_DOMAINS.values()) {
             NetherSourceCohorts.Prepared<?> seal = source.queue.prepare();

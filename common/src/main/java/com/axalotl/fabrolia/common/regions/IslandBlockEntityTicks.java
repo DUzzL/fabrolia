@@ -187,44 +187,28 @@ public final class IslandBlockEntityTicks {
         System.arraycopy(halo, 0, keys, owned.length, halo.length);
         Arrays.sort(keys);
         final ChunkTickGate tickable = ChunkTickGate.forLevelOwnClock(level);
-        // Fresh BEs are dual-written to pendingUnitBes and Main's pendingBeAdds; Main may fold
-        // them into beCells mid-unit. Drain fresh into carryBes, skip carried wrappers during the
-        // cell pass (recording seen), and tick them once at the tail until a cell pass observes them
-        // (keeps fast-paced islands ticking fresh BEs every unit even before Main folds).
-        ArrayList<TickingBlockEntity> fresh = island.drainPendingUnitBes();
-        ArrayList<TickingBlockEntity> pendingTail = island.carryBes;
-        if (fresh != null) {
-            pendingTail.addAll(fresh);
-        }
-        Set<TickingBlockEntity> pendingSet = null;
-        Set<TickingBlockEntity> seen = null;
-        if (!pendingTail.isEmpty()) {
-            pendingSet = Collections.newSetFromMap(new IdentityHashMap<>());
-            pendingSet.addAll(pendingTail);
-            seen = Collections.newSetFromMap(new IdentityHashMap<>());
-        }
+        // Main may already have folded a fresh registration. Visit indexed wrappers in their original
+        // order with all the other cells, and run only registrations missing from this pass at the tail.
+        island.foldPendingUnitBes();
+        var pendingTail = island.carryBes;
+        Set<TickingBlockEntity> unindexed = pendingTail.isEmpty()
+                ? null : Collections.newSetFromMap(new IdentityHashMap<>());
+        for (var receipt : pendingTail) unindexed.add(receipt.ticker());
         ArrayList<BlockEntityTickerList> unitLists = new ArrayList<>(keys.length);
-        var cells = rs.beCells;
-        for (long key : keys) {
-            BlockEntityTickerList cell = cells.get(key);
-            if (cell != null && !cell.isEmpty()) {
-                unitLists.add(cell);
+        if (unindexed == null || keys.length == 1) {
+            collectUnitLists(rs, keys, unitLists);
+        } else {
+            // A fold between two cell reads could expose the later ticker but leave the earlier one at the tail.
+            synchronized (registryLock(level)) {
+                collectUnitLists(rs, keys, unitLists);
             }
         }
-        tickMerged(rs, unitLists, rs.unitRemovedBes, tickable, pendingSet, seen);
-        if (!pendingTail.isEmpty()) {
-            // Drop carried wrappers whose chunk was reassigned to another island on rebuild.
-            pendingTail.removeIf(t -> {
-                if (t.isRemoved()) return true;
-                BlockPos tp = t.getPos();
-                if (tp == null) return false; // posless stub: keep
-                return rs.islandOwnerOfChunk(ChunkPos.pack(tp)) != island;
-            });
-            if (!pendingTail.isEmpty()) {
-                tickSlice(pendingTail, rs.unitRemovedBes, tickable, null, null);
-            }
-            final Set<TickingBlockEntity> seenF = seen;
-            pendingTail.removeIf(t -> t.isRemoved() || (seenF != null && seenF.contains(t)));
+        tickMerged(rs, unitLists, rs.unitRemovedBes, tickable, unindexed);
+        if (unindexed != null) {
+            pendingTail.removeIf(p -> !unindexed.remove(p.ticker()) || p.ticker().isRemoved()
+                    || rs.islandOwnerOfCell(p.cellKey()) != island);
+            for (var receipt : pendingTail) tickOne(receipt.ticker(), rs.unitRemovedBes, tickable, null);
+            pendingTail.removeIf(p -> p.ticker().isRemoved());
         }
     }
 
@@ -408,19 +392,26 @@ public final class IslandBlockEntityTicks {
         }
     }
 
+    private static void collectUnitLists(RegionizedServer rs, long[] keys, ArrayList<BlockEntityTickerList> lists) {
+        var cells = rs.beCells;
+        for (long key : keys) {
+            BlockEntityTickerList cell = cells.get(key);
+            if (cell != null && !cell.isEmpty()) lists.add(cell);
+        }
+    }
+
     /** K-way merge cells in registration sequence order under one pinned chunk-tick gate. */
     private static void tickCells(ServerLevel level, RegionizedServer rs,
                                   ArrayList<BlockEntityTickerList> cells,
                                   Queue<TickingBlockEntity> removed) {
-        tickMerged(rs, cells, removed, ChunkTickGate.forLevelOwnClock(level), null, null);
+        tickMerged(rs, cells, removed, ChunkTickGate.forLevelOwnClock(level), null);
     }
 
     static void tickMerged(RegionizedServer rs,
                            List<? extends List<TickingBlockEntity>> lists,
                            Queue<TickingBlockEntity> removed,
                            ChunkTickGate tickable,
-                           Set<TickingBlockEntity> skip,
-                           Set<TickingBlockEntity> seen) {
+                           Set<TickingBlockEntity> unindexed) {
         int live = 0;
         List<TickingBlockEntity> only = null;
         for (int i = 0, n = lists.size(); i < n; i++) {
@@ -432,40 +423,35 @@ public final class IslandBlockEntityTicks {
         }
         if (live == 0) return;
         if (live == 1) {
-            tickSlice(only, removed, tickable, skip, seen);
+            tickSlice(only, removed, tickable, unindexed);
             return;
         }
         BlockEntityTickerList.Merge merge = new BlockEntityTickerList.Merge(lists, rs.beSeqOf);
         while (merge.advance()) {
-            tickOne(merge.ticker(), removed, tickable, skip, seen);
+            tickOne(merge.ticker(), removed, tickable, unindexed);
         }
     }
 
     private static void tickSlice(List<TickingBlockEntity> slice,
                                   Queue<TickingBlockEntity> removed,
                                   ChunkTickGate tickable) {
-        tickSlice(slice, removed, tickable, null, null);
+        tickSlice(slice, removed, tickable, null);
     }
 
     private static void tickSlice(List<TickingBlockEntity> slice,
                                   Queue<TickingBlockEntity> removed,
                                   ChunkTickGate tickable,
-                                  Set<TickingBlockEntity> skip,
-                                  Set<TickingBlockEntity> seen) {
+                                  Set<TickingBlockEntity> unindexed) {
         for (int i = 0, m = slice.size(); i < m; i++) {
-            tickOne(slice.get(i), removed, tickable, skip, seen);
+            tickOne(slice.get(i), removed, tickable, unindexed);
         }
     }
 
     private static void tickOne(TickingBlockEntity t,
                                 Queue<TickingBlockEntity> removed,
                                 ChunkTickGate tickable,
-                                Set<TickingBlockEntity> skip,
-                                Set<TickingBlockEntity> seen) {
-        if (skip != null && skip.contains(t)) {
-            if (seen != null) seen.add(t); // fold delivered it: carry retires it
-            return;
-        }
+                                Set<TickingBlockEntity> unindexed) {
+        if (unindexed != null) unindexed.remove(t);
         if (t.isRemoved()) { removed.add(t); return; }
         BlockPos pos = t.getPos();
         if (pos == null) return; // positionless ticker: not admitted, not removed

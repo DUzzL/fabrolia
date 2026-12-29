@@ -24,6 +24,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.junit.jupiter.api.parallel.Isolated;
 
 import java.lang.reflect.Constructor;
@@ -418,6 +420,30 @@ class OwedLightTest {
             w.engine.done.complete(null);
             unloads.atProcessHead();
             assertEquals(1, unloads.saved);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void aReplacementUnloadInheritsTheLightAlreadySentToTheEngine(boolean retireFirst) throws Exception {
+        try (World w = new World()) {
+            w.f.pool.start();
+            Unloads unloads = new Unloads(w);
+            unloads.of(LAMP).run();
+            w.f.island.light.addBlock(LAMP.asLong(), 10L);
+            unloads.atProcessHead();
+            assertEquals(List.of(block(LAMP), "start"), w.engine.heard);
+            long key = ChunkPos.containing(LAMP).pack();
+            ChunkHolder holder = unloads.pending.remove(key);
+            if (retireFirst) unloads.atProcessHead();
+            unloads.pending.put(key, holder);
+            unloads.again(LAMP).run();
+            unloads.atProcessHead();
+            assertEquals(0, unloads.saved, "the first task consumed the notice, not the work");
+            w.engine.done.complete(null);
+            unloads.atProcessHead();
+            assertEquals(1, unloads.saved);
+            assertTrue(unloads.unloading.isEmpty());
         }
     }
 

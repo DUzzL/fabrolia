@@ -30,19 +30,29 @@ public final class OtherModOptions {
         return applies("com.ishland.vmp.mixins.VMPMixinPlugin", "com.ishland.vmp.mixins." + mixin);
     }
 
+    public static boolean modernFixPublishesFullEarly(boolean neoForge) {
+        return applies("org.embeddedt.modernfix.core.ModernFixMixinPlugin",
+                "org.embeddedt.modernfix.common.mixin.bugfix.chunk_deadlock.ChunkMapLoadMixin"
+                        + (neoForge ? "_NeoForge" : ""), false);
+    }
+
     /**
      * Mixin creates and loads the plugins of all configs before it applies the first mixin, so the settings are
-     * there; both plugins keep them in static fields and look at the mixin's name only. A plugin that cannot be
+     * there; these plugins keep them in static fields and look at the mixin's name only. A plugin that cannot be
      * asked (a version that moved it) counts as "applies", the normal case.
      */
     private static boolean applies(String plugin, String mixin) {
+        return applies(plugin, mixin, true);
+    }
+
+    private static boolean applies(String plugin, String mixin, boolean fallback) {
         try {
             IMixinConfigPlugin judge =
                     (IMixinConfigPlugin) Class.forName(plugin).getDeclaredConstructor().newInstance();
             return judge.shouldApplyMixin("", mixin);
         } catch (ReflectiveOperationException | RuntimeException | LinkageError unknown) {
-            LOGGER.debug("Cannot ask {} about {}; it counts as enabled", plugin, mixin, unknown);
-            return true;
+            LOGGER.debug("Cannot ask {} about {}; assuming enabled={}", plugin, mixin, fallback, unknown);
+            return fallback;
         }
     }
 }

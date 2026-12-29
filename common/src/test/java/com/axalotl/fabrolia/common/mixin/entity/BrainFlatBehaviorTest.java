@@ -153,6 +153,35 @@ class BrainFlatBehaviorTest {
         }
     }
 
+    @Test
+    void aCallbackStartingAnInactiveOneShotStillLetsItStop() throws Exception {
+        BrainMixin<LivingEntity> brain = new BrainMixin<>();
+        ServerLevel level = level();
+        OneShot<LivingEntity> inactive = new OneShot<>() {
+            @Override public Set<MemoryModuleType<?>> getRequiredMemories() { return Set.of(); }
+            @Override public boolean trigger(ServerLevel world, LivingEntity body, long time) { return true; }
+        };
+        Recording starter = new Recording("starter", new ArrayList<>(),
+                () -> inactive.tryStart(level, null, level.getGameTime()));
+        var activities = new HashSet<Activity>();
+        Map<Integer, Map<Activity, Set<BehaviorControl<? super LivingEntity>>>> byPriority = new TreeMap<>();
+        byPriority.put(0, entry(Activity.CORE, starter));
+        byPriority.put(1, Map.of(Activity.REST, Set.of(inactive)));
+        set(brain, "availableBehaviorsByPriority", byPriority);
+        set(brain, "activeActivities", activities);
+
+        start(brain, level);
+        assertEquals(List.of(), running(brain));
+
+        activities.add(Activity.CORE);
+        start(brain, level);
+        assertEquals(Behavior.Status.RUNNING, inactive.getStatus(), "the callback started the inactive one-shot");
+        for (var behavior : running(brain)) {
+            behavior.tickOrStop(level, null, level.getGameTime());
+        }
+        assertEquals(Behavior.Status.STOPPED, inactive.getStatus(), "the running scan must stop inactive one-shots");
+    }
+
     @SuppressWarnings("unchecked")
     private static List<BehaviorControl<? super LivingEntity>> running(BrainMixin<LivingEntity> brain) throws Exception {
         Method method = BrainMixin.class.getDeclaredMethod("fabrolia$runningFromFlat",

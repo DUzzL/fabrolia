@@ -46,10 +46,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ExecutionException;
-import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
@@ -397,11 +394,8 @@ public abstract class PlayerListMixin {
      *  runs between two saves of one island's players. */
     @WrapMethod(method = "saveAll()V", require = 1, allow = 1)
     private void fabrolia$deferPlayerFileWrites(Operation<Void> original) {
-        if (IslandMainCall.inIslandTick()) {
+        if (IslandMainCall.besideMain()) {
             IslandMainCall.run("a save", () -> fabrolia$deferPlayerFileWrites(original));
-            return;
-        }
-        if (fabrolia$runOnMainForForeignThread("saveAll", () -> ((PlayerList) (Object) this).saveAll())) {
             return;
         }
         SaveDurability.runDeferred(() -> {
@@ -432,49 +426,10 @@ public abstract class PlayerListMixin {
         return owner == null || IslandCommands.mainHolds(owner) ? null : owner;
     }
 
-    /** Hand non-Main, non-worker mod thread saves to the server thread (bounded wait) so claims stay on Main. */
-    @Unique
-    private boolean fabrolia$runOnMainForForeignThread(String what, Runnable body) {
-        if (!RegionScheduler.isActive()
-                || Thread.currentThread() instanceof com.axalotl.fabrolia.common.regions.RegionWorkerThread
-                || RegionalPlayerEntityTicksV2.isPhysicalServerThread(this.server)
-                || !this.server.isRunning()) {
-            return false;
-        }
-        CompletableFuture<Void> done = this.server.submit(body);
-        try {
-            done.get(30, java.util.concurrent.TimeUnit.SECONDS);
-        } catch (TimeoutException timeout) {
-            LoggerFactory.getLogger("Fabrolia-Save").warn(
-                    "[save] PlayerList.{} from thread '{}' handed to the server thread did not finish within 30 s;"
-                            + " it stays queued there", what, Thread.currentThread().getName());
-        } catch (InterruptedException interrupted) {
-            Thread.currentThread().interrupt();
-        } catch (ExecutionException failed) {
-            Throwable cause = failed.getCause() != null ? failed.getCause() : failed;
-            if (cause instanceof RuntimeException re) throw re;
-            if (cause instanceof Error err) throw err;
-            throw new IllegalStateException(cause);
-        }
-        if (!FABROLIA$FOREIGN_SAVE_LOGGED.getAndSet(true)) {
-            LoggerFactory.getLogger("Fabrolia-Save").info(
-                    "[save] PlayerList.{} called from thread '{}' runs on the server thread (logged once)",
-                    what, Thread.currentThread().getName());
-        }
-        return true;
-    }
-
-    @Unique
-    private static final java.util.concurrent.atomic.AtomicBoolean FABROLIA$FOREIGN_SAVE_LOGGED =
-            new java.util.concurrent.atomic.AtomicBoolean();
-
     @WrapMethod(method = "save(Lnet/minecraft/server/level/ServerPlayer;)V")
     private void fabrolia$ownerSafePlayerSave(ServerPlayer player, Operation<Void> original) {
-        if (IslandMainCall.inIslandTick()) {
+        if (IslandMainCall.besideMain()) {
             IslandMainCall.run("a save", () -> fabrolia$ownerSafePlayerSave(player, original));
-            return;
-        }
-        if (fabrolia$runOnMainForForeignThread("save", () -> fabrolia$ownerSafePlayerSave(player, original))) {
             return;
         }
         // Outside saveAll the files are on disk when save returns, as in vanilla: waited for after the claim is gone.

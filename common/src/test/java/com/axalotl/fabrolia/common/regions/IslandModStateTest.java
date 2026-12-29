@@ -32,7 +32,7 @@ final class IslandModStateTest {
     @Test
     void twoIslandsNeverBorrowTheSameObject() throws Exception {
         Map<String, Object> shared = new HashMap<>();
-        Object mains = borrow(shared, "player");
+        Object mains = borrow(shared, null, "player");
         Map<Long, Object> borrowed = new ConcurrentHashMap<>();
         try (Fixture f = new Fixture(ServerLevel.class, 2, new long[]{20L})) {
             f.pool.start();
@@ -43,12 +43,12 @@ final class IslandModStateTest {
                 } catch (Exception failed) {
                     throw new AssertionError(failed);
                 }
-                Object own = borrow(shared, "player");
-                assertSame(own, borrow(shared, "player"), "the next call of the island finds it again");
-                assertNotSame(own, borrow(shared, "other owner"));
+                Object own = borrow(shared, f.level, "player");
+                assertSame(own, borrow(shared, f.level, "player"), "the next call of the island finds it again");
+                assertNotSame(own, borrow(shared, f.level, "other owner"));
                 borrowed.put(IslandMainCall.runningIsland().gen, own);
                 // Main works for the island here; the island waits, but it is not Main's object.
-                IslandMainCall.run("test call", () -> assertSame(mains, borrow(shared, "player")));
+                IslandMainCall.run("test call", () -> assertSame(mains, borrow(shared, f.level, "player")));
             };
             IslandMainCallTest.runUnits(f, List.of(machine, machine));
         }
@@ -57,12 +57,12 @@ final class IslandModStateTest {
         all.add(mains);
         assertEquals(3, all.size());
         assertEquals(Map.of("player", mains), shared, "no island changes the mod's map");
-        assertSame(mains, borrow(shared, "player"));
+        assertSame(mains, borrow(shared, null, "player"));
     }
 
     @SuppressWarnings("unchecked")
-    private static Object borrow(Map<String, Object> shared, String owner) {
-        return ((Map<String, Object>) IslandModState.map(shared, "Mod.players"))
+    private static Object borrow(Map<String, Object> shared, ServerLevel level, String owner) {
+        return ((Map<String, Object>) IslandModState.map(shared, level, "Mod.players"))
                 .computeIfAbsent(owner, name -> new Object());
     }
 }

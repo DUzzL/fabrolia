@@ -10,7 +10,7 @@ import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * {@link FunctionPassMark} state and the entity's place in {@link RestingEntities}.
- * New entities owe a pass (vanilla passes them before their first tick). An
+ * Only a head or an open function pass can take a newborn mob. An
  * AtomicLong rather than a VarHandle on a mixin field: {@code @Unique} field
  * names may be remapped when merged.
  */
@@ -18,7 +18,7 @@ import java.util.concurrent.atomic.AtomicLong;
 public abstract class EntityFunctionPassMixin implements FunctionPassMark, RestingEntities.Rests {
 
     @Unique
-    private final AtomicLong fabrolia$functionPass = new AtomicLong(FunctionPassMark.OWED);
+    private final AtomicLong fabrolia$functionPass = FunctionPassMark.newMark(this);
 
     @Override
     public Claim fabrolia$claimFunctionPass(long passId) {
@@ -42,6 +42,7 @@ public abstract class EntityFunctionPassMixin implements FunctionPassMark, Resti
 
     @Override
     public void fabrolia$functionPassTick() {
+        fabrolia$restingHead = Long.MIN_VALUE;
         fabrolia$functionPass.set(FunctionPassMark.OWED);
     }
 
@@ -57,6 +58,19 @@ public abstract class EntityFunctionPassMixin implements FunctionPassMark, Resti
     @Override
     public void fabrolia$visibleOrder(long number) {
         fabrolia$visibleOrder = number;
+    }
+
+    @Unique
+    private long fabrolia$restingHead = Long.MIN_VALUE;
+
+    @Override
+    public long fabrolia$restingHead() {
+        return fabrolia$restingHead;
+    }
+
+    @Override
+    public void fabrolia$restingHead(long tick) {
+        fabrolia$restingHead = tick;
     }
 
     @Unique

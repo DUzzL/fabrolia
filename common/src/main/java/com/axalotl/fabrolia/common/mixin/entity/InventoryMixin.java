@@ -1,6 +1,7 @@
 package com.axalotl.fabrolia.common.mixin.entity;
 
 import com.axalotl.fabrolia.common.regions.DistantItems;
+import com.axalotl.fabrolia.common.regions.ForeignMainWork;
 import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
@@ -35,6 +36,8 @@ public abstract class InventoryMixin {
                     target = "Lnet/minecraft/world/entity/player/Inventory;items:Lnet/minecraft/core/NonNullList;"),
             require = 8, allow = 8)
     private NonNullList<ItemStack> fabrolia$lookFromAnotherIsland(NonNullList<ItemStack> items) {
+        // A task may retain the inventory and never call Player.getInventory again.
+        if (ForeignMainWork.open()) ForeignMainWork.readsItems(this.player);
         DistantItems.look(this.player);
         return items;
     }

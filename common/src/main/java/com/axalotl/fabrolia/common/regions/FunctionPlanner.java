@@ -2,11 +2,13 @@ package com.axalotl.fabrolia.common.regions;
 
 import com.google.gson.JsonElement;
 import com.mojang.brigadier.context.ContextChain;
+import net.minecraft.advancements.Advancement;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.arguments.selector.EntitySelector;
 import net.minecraft.commands.execution.UnboundEntryAction;
 import net.minecraft.commands.functions.CommandFunction;
 import net.minecraft.commands.functions.PlainTextFunction;
+import net.minecraft.core.Holder;
 import net.minecraft.resources.Identifier;
 
 import java.util.ArrayList;
@@ -50,7 +52,15 @@ public final class FunctionPlanner {
         boolean playerPossible() { return this == PLAYER || this == ANY; }
     }
 
-    record Ctx(Self self, boolean anchorSelf) {}
+    record Ctx(Self self, boolean anchorSelf, boolean levelSelf) {
+        Ctx(Self self, boolean anchorSelf) {
+            this(self, anchorSelf, anchorSelf);
+        }
+
+        boolean copiedPosition() {
+            return anchorSelf && !levelSelf;
+        }
+    }
 
     private static final Identifier TICK = Identifier.withDefaultNamespace("tick");
     private static final Identifier LOAD = Identifier.withDefaultNamespace("load");
@@ -105,7 +115,7 @@ public final class FunctionPlanner {
         for (Identifier id : loopIds) drafts.putIfAbsent(id, draftRoot(id, FunctionPlan.Role.LOOP));
 
         ArrayList<String> notes = new ArrayList<>();
-        Set<String> looseTimers = keepVanillaOrder(drafts.values(), notes);
+        Map<String, Set<Identifier>> timerLoops = keepVanillaOrder(drafts.values(), notes);
 
         // Main-resident code: #load, non-partitioned roots, schedule targets, non-owner-local rewards.
         LinkedHashMap<String, String> mainWrites = new LinkedHashMap<>();
@@ -163,18 +173,18 @@ public final class FunctionPlanner {
         }
         return new FunctionPlan(List.copyOf(tickRoots), Collections.unmodifiableMap(loops),
                 ownerLocal, Set.copyOf(ownerLocalIds), List.copyOf(notes),
-                stateFunctions, Collections.unmodifiableMap(stateIds), looseTimers);
+                stateFunctions, Collections.unmodifiableMap(stateIds), timerLoops);
     }
 
     /**
      * Keeps any root on Main whose lines depend on self or cross-island side effects of another function
-     * (vanilla executes one line across all entities before the next). Returns {@code schedule} targets
-     * independent of island tick functions that may run before them.
+     * (vanilla executes one line across all entities before the next). For each timer independent of
+     * the tick tag, returns the loops that must precede it when due together.
      */
-    private Set<String> keepVanillaOrder(Iterable<Draft> drafts, List<String> notes) {
+    private Map<String, Set<Identifier>> keepVanillaOrder(Iterable<Draft> drafts, List<String> notes) {
         List<Draft> islands = new ArrayList<>();
         for (Draft d : drafts) if (d.partitioned) islands.add(d);
-        if (islands.isEmpty()) return Set.of();
+        if (islands.isEmpty()) return Map.of();
 
         FunctionFootprints footprints = new FunctionFootprints(sources);
         Set<FunctionFootprint.Key> scratch = footprints.scratch();
@@ -214,25 +224,37 @@ public final class FunctionPlanner {
             }
         }
 
-        // Vanilla runs the timers of a tick after its tick functions (IslandFunctionHead.beginTickFunctions).
-        Set<String> loose = new HashSet<>();
+        // A timer on Main can overtake both tick roots and earlier loop callbacks.
+        Map<String, Set<Identifier>> timerLoops = new HashMap<>();
         List<String> bound = new ArrayList<>();
         for (Draft d : islands) if (d.partitioned && d.role == FunctionPlan.Role.LOOP) timers.remove(d.id.toString());
         for (String timer : timers) {
             FunctionFootprint touched = new FunctionFootprint();
             for (Identifier id : members(sources, timer)) touched.addAll(footprints.of(id));
-            boolean apart = true;
+            Set<Identifier> loops = Set.of();
+            boolean afterTick = false;
             for (Draft d : islands) {
-                if (!d.partitioned || d.role != FunctionPlan.Role.TICK) continue;
-                for (DraftLine dl : d.lines) apart &= dl.touched.dependsOn(touched, scratch) == null;
+                if (!d.partitioned) continue;
+                for (DraftLine dl : d.lines) {
+                    if (dl.touched == null || dl.touched.dependsOn(touched, scratch) == null) continue;
+                    if (d.role == FunctionPlan.Role.TICK) {
+                        afterTick = true;
+                    } else {
+                        if (loops.isEmpty()) loops = new HashSet<>();
+                        loops.add(d.id);
+                    }
+                    break;
+                }
+                if (afterTick) break;
             }
-            (apart ? loose : bound).add(timer);
+            if (!afterTick) timerLoops.put(timer, Set.copyOf(loops));
+            if (afterTick || !loops.isEmpty()) bound.add(timer);
         }
         if (!bound.isEmpty()) {
             notes.add("Scheduled functions that must follow the tick functions (all of these run on Main in their ticks): "
                     + String.join(", ", bound));
         }
-        return Set.copyOf(loose);
+        return Map.copyOf(timerLoops);
     }
 
     /** The first line of {@code d} whose order matters elsewhere, and why; null: none. */
@@ -416,11 +438,15 @@ public final class FunctionPlanner {
         }
         List<FunctionIR.Stage> stages = line.stages();
         int fan = -1;
-        for (int i = 0; i < stages.size() - 1; i++) {
+        for (int i = 0; i < stages.size(); i++) {
             FunctionIR.Stage s = stages.get(i);
-            if ("as".equals(s.head()) && FunctionIR.selectorOf(s.arg("targets")) != null) {
+            if ("return".equals(s.head())) {
+                dl.kind = FunctionPlan.LineKind.GLOBAL;
+                dl.reason = "return inside a root line ends the whole root";
+                return;
+            }
+            if (fan < 0 && !s.executable() && "as".equals(s.head()) && FunctionIR.selectorOf(s.arg("targets")) != null) {
                 fan = i;
-                break;
             }
         }
         if (fan < 0) {
@@ -464,15 +490,11 @@ public final class FunctionPlanner {
             dl.reason = fx.globalReason;
             return;
         }
-        for (int i = fan + 1; i < stages.size(); i++) {
-            if ("return".equals(stages.get(i).head())) {
-                dl.kind = FunctionPlan.LineKind.GLOBAL;
-                dl.reason = "return inside a root line ends the whole root";
-                return;
-            }
-        }
         Ctx body = new Ctx(self, false);
         stages(stages, fan + 1, body, fx, where);
+        if (fx.copiedColumn && !selector.isWorldLimited()) {
+            fx.global(where, "positioned as copies coordinates but not the entity's level");
+        }
         if (fx.timerReason != null) {
             // Deliberate: TimerQueue dedupes by (id, worldTick), so running per island tick would
             // collapse or multiply scheduled events; keep the whole root Main-resident at world-tick cadence.
@@ -485,9 +507,9 @@ public final class FunctionPlanner {
         dl.fanOutStage = fan;
         dl.fanOut = selector;
         dl.fx = fx;
-        if (fx.isGlobal()) {
+        if (fx.isGlobal() || fx.mayRouteReward) {
             dl.kind = FunctionPlan.LineKind.ESCALATE;
-            dl.reason = fx.globalReason;
+            dl.reason = fx.isGlobal() ? fx.globalReason : "advancement grant may route a reward";
         } else {
             dl.kind = FunctionPlan.LineKind.PARTITION;
         }
@@ -595,14 +617,15 @@ public final class FunctionPlanner {
             case "positioned" -> {
                 if (s.hasLiteral("as")) {
                     if (!selfSelector(s.arg("targets"), ctx, fx, where, "positioned as")) return ctx;
-                    return new Ctx(ctx.self(), true);
+                    return new Ctx(ctx.self(), true, ctx.levelSelf());
                 }
                 if (s.hasLiteral("over")) {
                     if (!ctx.anchorSelf()) fx.global(where, "positioned over away from @s");
+                    fx.copiedColumn |= ctx.copiedPosition();
                     return ctx;
                 }
                 FunctionIR.Node pos = s.arg("pos");
-                return new Ctx(ctx.self(), ctx.anchorSelf() && pos != null && localOffset(pos.text()));
+                return new Ctx(ctx.self(), ctx.anchorSelf() && pos != null && localOffset(pos.text()), ctx.levelSelf());
             }
             case "rotated" -> {
                 if (s.hasLiteral("as")) selfSelector(s.arg("targets"), ctx, fx, where, "rotated as");
@@ -703,8 +726,13 @@ public final class FunctionPlanner {
                 selfSelector(s.arg("targets"), ctx, fx, where, "tag");
             }
             case "advancement" -> {
-                // grant/revoke @s run on the owner; global tails (chat, non-owner-local rewards, loot) route to Main.
                 FunctionIR.Node adv = s.hasLiteral("only") ? s.arg("advancement") : null;
+                // Fence the calling root line, not a repeating trigger that must finish before the player flush.
+                if (s.hasLiteral("grant") && (adv == null || !(adv.value() instanceof Holder<?> holder)
+                        || !(holder.value() instanceof Advancement advancement)
+                        || advancement.rewards().loot().size() != 0 || advancement.rewards().function().isPresent())) {
+                    fx.mayRouteReward = true;
+                }
                 fx.write("adv:" + (adv != null ? adv.text() : "*"));
                 selfSelector(s.arg("targets"), ctx, fx, where, "advancement");
             }
@@ -948,7 +976,7 @@ public final class FunctionPlanner {
 
     private void predicate(String id, Self self, FunctionEffects fx, String where) {
         FunctionPredicateEffects.classify(FunctionSelectorOptions.unquote(id), sources::predicate,
-                self.playerPossible(), true, fx, where);
+                self.playerPossible(), true, false, fx, where);
     }
 
     private void predicate(FunctionIR.Node node, Ctx ctx, boolean originAtSelf,
@@ -967,7 +995,7 @@ public final class FunctionPlanner {
             return;
         }
         FunctionPredicateEffects.classify(text, sources::predicate,
-                ctx.self().playerPossible(), originAtSelf, fx, where);
+                ctx.self().playerPossible(), originAtSelf, ctx.copiedPosition(), fx, where);
     }
 
     private boolean selfData(Ctx ctx, FunctionEffects fx, String where) {
@@ -991,6 +1019,9 @@ public final class FunctionPlanner {
             if (selfSelector(holder, ctx, fx, where, "score holder")) fx.read("score:" + obj);
         } else if ("*".equals(text)) {
             fx.global(where, "score read of every holder");
+        } else if (CommandState.looksLikeUuid(text)) {
+            fx.read("score:" + obj);
+            fx.global(where, "score holder UUID can name a foreign entity");
         } else {
             fx.fakeRead(text, obj);
         }

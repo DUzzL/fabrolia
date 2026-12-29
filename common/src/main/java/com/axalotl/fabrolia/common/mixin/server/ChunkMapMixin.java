@@ -292,8 +292,16 @@ public abstract class ChunkMapMixin extends SimpleRegionStorage implements Chunk
             this.deferred = Objects.requireNonNull(deferred, "deferred");
             this.unloading = Objects.requireNonNull(unloading, "unloading");
             this.body = Objects.requireNonNull(body, "body");
-            unloading.put(chunkPos, this);
-            completion.whenComplete((over, failure) -> unloading.remove(chunkPos, this));
+            // A holder can return and leave again after its first unload consumed the light notice.
+            var previous = unloading.put(chunkPos, this);
+            if (previous != null && previous.holder == holder) light = previous.light;
+            completion.whenComplete((over, failure) -> {
+                if (!bodyBegan && light != null && !light.isDone() && unloading.get(chunkPos) == this) {
+                    light.whenComplete((lit, error) -> unloading.remove(chunkPos, this));
+                } else {
+                    unloading.remove(chunkPos, this);
+                }
+            });
         }
 
         /** Keeps each task in the queue until finished so a nested level save or post-failure save finds it. */

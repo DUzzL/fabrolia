@@ -1,9 +1,16 @@
 package com.axalotl.fabrolia.common.regions;
 
+import net.minecraft.util.TimeSource;
+import net.minecraft.util.Util;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.Isolated;
+
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.LongSupplier;
 
 import static com.axalotl.fabrolia.common.testsupport.TestSources.commonRegionsSource;
 import static com.axalotl.fabrolia.common.testsupport.TestSources.section;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.field;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -14,6 +21,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * its destination islands have run that tick, so a loader cart no longer crosses one tick early
  * (world eater report, 2026-12-18).
  */
+@Isolated
 class NetherArrivalTickTest {
     private static final int OVERWORLD = 0;
     private static final int NETHER = 1;
@@ -107,25 +115,79 @@ class NetherArrivalTickTest {
     }
 
     @Test
-    void theWaitOutlastsTheRebuildThatMainRunsOnceItsNextTickIsDue() {
+    void theWaitOutlastsTheRebuildThatMainRunsOnceItsNextTickIsDue() throws Exception {
+        var originalClock = (TimeSource.NanoTimeSource) field(Util.class, "timeSource").get(null);
+        AtomicLong schedule = new AtomicLong();
         try {
             MainClock.publishForTest(100L, 50_000L, 50_000L);
-            assertEquals(100_000L, MainClock.waitEnd(1_000L, 7L), "begun early in Main's tick");
-            assertEquals(100_000L, MainClock.waitEnd(49_000L, 7L), "begun late in it: Main holds one period, no more");
-            assertEquals(120_000L, MainClock.waitEnd(70_000L, 7L), "Main is late already");
-            assertEquals(-900_000L, MainClock.waitEnd(-1_000_000L, 7L), "a schedule on another time base");
+            Util.setTimeSource(schedule::get);
+            assertWait(schedule, 1_000L, 1_000_000L, 99_000L, "schedule behind elapsed");
+            assertWait(schedule, 49_000L, -1_000_000L, 51_000L, "schedule ahead of elapsed");
+            assertWait(schedule, 70_000L, 1_000L, 50_000L, "Main is late already");
+            schedule.set(-1_000_000L);
+            var stalledClock = MainClock.rebuildWait(7L, () -> 1_000L);
+            assertFalse(stalledClock.expired(100_999L));
+            assertTrue(stalledClock.expired(101_000L), "a stalled schedule cannot extend the elapsed cap");
         } finally {
+            Util.setTimeSource(originalClock);
             MainClock.resetForTest();
         }
-        assertEquals(1_007L, MainClock.waitEnd(1_000L, 7L), "no Main tick published");
+        var noMainTick = MainClock.rebuildWait(7L, () -> 1_000L);
+        assertFalse(noMainTick.expired(1_006L));
+        assertTrue(noMainTick.expired(1_007L), "no Main tick published");
+    }
+
+    private static void assertWait(AtomicLong schedule, long scheduleStart, long elapsedStart,
+                                   long delay, String description) {
+        schedule.set(scheduleStart);
+        var wait = MainClock.rebuildWait(7L, () -> elapsedStart);
+        schedule.addAndGet(delay - 1);
+        assertFalse(wait.expired(elapsedStart + delay - 1), description);
+        schedule.incrementAndGet();
+        assertTrue(wait.expired(elapsedStart + delay), description);
+    }
+
+    @Test
+    void preemptionBetweenSameOriginSamplesCannotChangeTheBound() throws Exception {
+        var originalClock = (TimeSource.NanoTimeSource) field(Util.class, "timeSource").get(null);
+        long ms = 1_000_000L;
+        // First sample and expected original deadline, in ms. Due time and period are both 50 ms.
+        long[][] windows = {{-20, 80}, {0, 100}, {1, 100}, {49, 100}, {50, 100}, {51, 101}, {99, 149}};
+        AtomicLong clock = new AtomicLong();
+        AtomicLong afterFirstSample = new AtomicLong();
+        LongSupplier sample = () -> clock.getAndAdd(afterFirstSample.getAndSet(0L));
+        try {
+            MainClock.publishForTest(100L, 50 * ms, 50 * ms);
+            Util.setTimeSource(sample::getAsLong);
+            for (long[] window : windows) {
+                for (int pause = 0; pause <= 110; pause++) {
+                    clock.set(window[0] * ms);
+                    afterFirstSample.set(pause * ms);
+                    var wait = MainClock.rebuildWait(7L, sample);
+                    long resumed = clock.get();
+                    long deadline = window[1] * ms;
+                    String description = "started at " + window[0] + " ms, paused " + pause + " ms";
+                    if (resumed < deadline) {
+                        clock.set(deadline - 1);
+                        assertFalse(wait.expired(deadline - 1), description);
+                    }
+                    long due = Math.max(resumed, deadline);
+                    clock.set(due);
+                    assertTrue(wait.expired(due), description);
+                }
+            }
+        } finally {
+            Util.setTimeSource(originalClock);
+            MainClock.resetForTest();
+        }
     }
 
     @Test
     void theWaitEndsAtItsBound() throws Exception {
         String transfers = commonRegionsSource("NetherPortalTransfers.java");
         String due = section(transfers, "long dueThrough(long now) {", "void noteDueWait() {");
-        int first = due.indexOf("if (through == Long.MIN_VALUE || dueWaitSince == 0L) return through;");
-        int bound = due.indexOf("if (now - dueWaitEnd < 0L) return through;", first);
+        int first = due.indexOf("if (through == Long.MIN_VALUE || wait == null) return through;");
+        int bound = due.indexOf("if (!wait.expired(now)) return through;", first);
         int counted = due.indexOf("DUE_WAIT_BOUNDS.increment();", bound);
         assertTrue(first > 0 && bound > first && counted > bound,
                 "an island that cannot run the tick without Main's next one (Main holds it for the cohort) "

@@ -847,7 +847,9 @@ final class NestedMainCommandTaskTest {
     }
 
     static final class TestPlayer extends ServerPlayer
-            implements AsyncIslandPlayerAccess, PlayerTickPhaseStamp, ParallelProcessor.TickGuard {
+            implements AsyncIslandPlayerAccess, PlayerTickPhaseStamp, ParallelProcessor.TickGuard, PlayerRemoteState.Access {
+        PlayerRemoteState.MenuAnchor anchor;
+        @Override public PlayerRemoteState.MenuAnchor fabrolia$menuAnchor() { return anchor; }
         AsyncIslandPlayerTicks.PlayerState state;
         private EntityTickLease lease;
         ServerLevel localLevel;

@@ -12,8 +12,10 @@ import org.junit.jupiter.api.Test;
 
 import java.util.List;
 
-import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertTrue;
+import static com.axalotl.fabrolia.common.regions.IslandModCommands.Route.IMMEDIATE_MAIN;
+import static com.axalotl.fabrolia.common.regions.IslandModCommands.Route.INLINE;
+import static com.axalotl.fabrolia.common.regions.IslandModCommands.Route.MAIN;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 
 /** Which commands of another mod an island runs itself ({@link IslandModCommands}). */
 final class IslandModCommandsTest {
@@ -29,9 +31,9 @@ final class IslandModCommandsTest {
                 ValidationWrapper.Provider.IMMEDIATE);
     }
 
-    private static boolean stays(String command, boolean ownsSource) {
+    private static IslandModCommands.Route route(String command, boolean ownsSource) {
         try {
-            return IslandModCommands.staysInIsland(
+            return IslandModCommands.route(
                     FunctionIR.stagesOf(box.parse(command, context).unpack()), ownsSource);
         } catch (CommandSyntaxException syntax) {
             throw new AssertionError(command, syntax);
@@ -45,7 +47,7 @@ final class IslandModCommandsTest {
                 "particle minecraft:flame ~ ~ ~", "playsound minecraft:block.anvil.land master @a",
                 "execute as @a at @s if block ~ ~-1 ~ minecraft:stone run tellraw @s \"x\"",
                 "execute run say x")) {
-            assertTrue(stays(command, false), command);
+            assertEquals(INLINE, route(command, false), command);
         }
     }
 
@@ -54,9 +56,16 @@ final class IslandModCommandsTest {
         for (String command : List.of("give @s minecraft:stone", "clear", "clear @s", "effect clear",
                 "effect give @s minecraft:speed 10", "xp add @s 5", "experience set @s 3 levels",
                 "attribute @s minecraft:scale base set 2", "enchant @s minecraft:sharpness", "tag @s add x")) {
-            assertTrue(stays(command, true), command);
-            assertFalse(stays(command, false), () -> "the source stands in another island: " + command);
+            assertEquals(INLINE, route(command, true), command);
+            assertEquals(MAIN, route(command, false), () -> "the source stands in another island: " + command);
         }
+    }
+
+    @Test
+    void aSlotConditionCanUnpackAnUnopenedLootChestBeforeSendingTheMessage() {
+        assertEquals(IMMEDIATE_MAIN, route("execute if items block 2048 64 0 container.* minecraft:diamond run say found", true));
+        assertEquals(IMMEDIATE_MAIN, route("execute unless items block 2048 64 0 container.* minecraft:diamond run say missing", true));
+        assertEquals(IMMEDIATE_MAIN, route("execute if slots block 2048 64 0 container.* run say found", true));
     }
 
     @Test
@@ -70,10 +79,12 @@ final class IslandModCommandsTest {
                 "execute as @a run give @s minecraft:stone", "execute at @s run setblock ~ ~ ~ minecraft:stone",
                 // parts of execute that write
                 "execute store result score x y run say x", "execute summon minecraft:pig run say x",
+                "execute store result score x y if slots block 2048 64 0 container.* run say found",
+                "execute if slots block 2048 64 0 container.* run setblock 4 64 4 minecraft:stone",
                 "execute run execute run say x",
                 // no command behind it
                 "execute if entity @a")) {
-            assertFalse(stays(command, true), command);
+            assertEquals(MAIN, route(command, true), command);
         }
     }
 }

@@ -22,7 +22,9 @@ import java.util.function.BiFunction;
 public final class SharedAttachments<K, V> extends IdentityHashMap<K, V> implements ConcurrentMap<K, V> {
     private volatile IdentityHashMap<K, V> current = new IdentityHashMap<>(4);
     /** Guarded by this: first values their maker is about to store ({@link #claimFirst}). */
-    private final IdentityHashMap<K, V> claimed = new IdentityHashMap<>(4);
+    private final IdentityHashMap<K, Claim<V>> claimed = new IdentityHashMap<>(4);
+
+    private record Claim<V>(Thread maker, V value) {}
 
     public SharedAttachments() {
         super(0);
@@ -40,11 +42,17 @@ public final class SharedAttachments<K, V> extends IdentityHashMap<K, V> impleme
      */
     public synchronized @Nullable V claimFirst(K key, V value) {
         V stored = current.get(key);
-        return stored != null ? stored : claimed.putIfAbsent(key, value);
+        if (stored != null) return stored;
+        Claim<V> claim = claimed.get(key);
+        if (claim != null) return claim.value;
+        claimed.put(key, new Claim<>(Thread.currentThread(), value));
+        return null;
     }
 
+    /** Cleanup after a failed store must not release a new reservation made during a listener. */
     public synchronized void firstStored(K key) {
-        claimed.remove(key);
+        Claim<V> claim = claimed.get(key);
+        if (claim != null && claim.maker == Thread.currentThread()) claimed.remove(key);
     }
 
     /** Takes over the content of a loaded map. */
@@ -62,6 +70,8 @@ public final class SharedAttachments<K, V> extends IdentityHashMap<K, V> impleme
         IdentityHashMap<K, V> next = copy();
         V old = next.put(key, value);
         current = next;
+        // A listener may remove this value and immediately ask for a new default.
+        if (!claimed.isEmpty()) firstStored(key);
         return old;
     }
 

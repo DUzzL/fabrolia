@@ -6,7 +6,6 @@ import com.axalotl.fabrolia.common.config.FabroliaConfig;
 import com.axalotl.fabrolia.common.mixin.world.ServerLevelEntityManagerAccessor;
 import com.axalotl.fabrolia.common.utils.SpawnFutureTaker;
 import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
-import it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.longs.LongArrays;
@@ -26,6 +25,7 @@ import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.animal.golem.CopperGolem;
 import net.minecraft.world.entity.item.PrimedTnt;
 import net.minecraft.world.entity.projectile.FishingHook;
+import net.minecraft.world.level.BlockEventData;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.entity.BlockEntity;
@@ -294,6 +294,7 @@ public final class RegionizedServer {
 
     /** Main thread: rebuild body is between its BFS population read and the committed snapshot. */
     private boolean topologyRebuildInFlight;
+    private ArrayList<IslandRegistry.PIsland.StampedEvent> topologyBlockEvents;
     private long lastTopologyRebuildGameTime;
     private int regionCountAtLastRebuild;
 
@@ -371,8 +372,6 @@ public final class RegionizedServer {
     public final IslandRegistry islandRegistry = new IslandRegistry();
     /** NeoForge fresh block entities for global-lane chunks, loaded at Main's {@code tickBlockEntities} head. */
     final ConcurrentLinkedQueue<BlockEntity> freshBlockEntities = FreshBlockEntities.newQueue();
-    /** Final-L snapshots for retired islands (tag resolution on late chunk saves). Guarded by its own monitor. */
-    public final Long2LongOpenHashMap islandLastL = new Long2LongOpenHashMap();
 
     public IslandRegistry islandRegistry() { return islandRegistry; }
 
@@ -597,6 +596,20 @@ public final class RegionizedServer {
     boolean currentThreadHoldsLocalAllClaims() {
         MainAllClaimsOwnership ownership = mainAllClaimsOwnership;
         return ownership != null && !ownership.globalFence && ownership.owner == Thread.currentThread();
+    }
+
+    /** Entity join listeners may fence the world, so they must see this claim as Main's own. */
+    static void publishFrozenArrivals(IslandRegistry.PIsland island) {
+        if (!IslandCommands.tryMainClaim(island, "frozen-arrival")) return;
+        try {
+            // A queued Nether transfer still has priority over this publication.
+            synchronized (island.unitAdmissionLock) {
+                if (NetherPortalTransfers.blocksAutonomousUnit(island)) return;
+            }
+            CrossDimArrivals.publishIsland(island);
+        } finally {
+            IslandCommands.mainRelease(island);
+        }
     }
 
     void installGlobalFenceIntent(Object receipt) {
@@ -1026,7 +1039,13 @@ public final class RegionizedServer {
     /** False: rebuild the index from vanilla's ticker list, which stays authoritative. */
     public volatile boolean beCellsValid = false;
 
-    private record PendingBeAdd(TickingBlockEntity ticker, long cellKey) {}
+    record PendingBeAdd(TickingBlockEntity ticker, long cellKey, long admission) {}
+
+    private long nextBeAdmission;
+    /** Main only: live registrations not yet folded whose cell temporarily has no island. */
+    private ArrayList<PendingBeAdd> ownerlessFreshBes;
+    /** Rebuild callbacks register against the successor map, not a retiring owner. */
+    private ArrayList<PendingBeAdd> topologyFreshBes;
 
     public long beCellKeyFor(BlockPos pos) {
         return regionizer.grid.keyFor(ChunkPos.pack(pos));
@@ -1040,30 +1059,29 @@ public final class RegionizedServer {
     /** Any thread under the registration lock: capture position before removal/sleep can rebind the wrapper. */
     public void stashPendingBeAdd(TickingBlockEntity ticker) {
         BlockPos pos = RegionScheduler.resolveBlockEntityTickerPosition(ticker);
-        boolean pendingOverflow = pendingBeAdds.offer(new PendingBeAdd(ticker,
-                pos == null || fabroliaIsMainOnlyTicker(ticker) ? Long.MIN_VALUE : beCellKeyFor(pos)));
-        // Route same-tick BE additions by position (not creating context) so a same-island BE ticks this unit
-        // like vanilla, while cross-island/frontier/posless BEs wait for the fold and tick with their owner.
-        if (asyncActive && !fabroliaIsMainOnlyTicker(ticker)
-                && Thread.currentThread() instanceof RegionWorkerThread w) {
-            Region cur = w.currentRegion;
-            EpochDomain d = cur != null ? cur.domain : w.currentDomain;
-            IslandRegistry.PIsland p = d != null ? d.owner : null;
-            if (p != null && pos != null) {
-                IslandRegistry.PIsland posOwner = islandOwnerOfChunk(ChunkPos.pack(pos));
-                if (posOwner != p) {
-                    p = null;
-                }
-            }
-            if (p != null && pos != null) {
-                synchronized (p.pendingUnitBes) {
-                    p.pendingUnitBes.add(ticker);
-                }
-            }
+        long cell = pos == null || fabroliaIsMainOnlyTicker(ticker) ? Long.MIN_VALUE : beCellKeyFor(pos);
+        var receipt = new PendingBeAdd(ticker, cell, nextBeAdmission++);
+        boolean pendingOverflow = pendingBeAdds.offer(receipt);
+        if (pendingOverflow) beCellsValid = false;
+        if (!asyncActive || cell == Long.MIN_VALUE) return;
+        boolean claimed = currentThreadHoldsAllClaims();
+        if (claimed && topologyFreshBes != null) {
+            topologyFreshBes.add(receipt);
+            return;
         }
-        // The bounded queue dropped its backlog.
-        if (pendingOverflow) {
-            beCellsValid = false;
+        IslandRegistry.PIsland owner = islandOwnerOfCell(cell);
+        if (owner == null) return;
+        // A command on Main can still be part of the parked owner's current unit.
+        if (Thread.currentThread() instanceof RegionWorkerThread worker) {
+            Region cur = worker.currentRegion;
+            EpochDomain domain = cur != null ? cur.domain : worker.currentDomain;
+            if (domain != owner.domain) return;
+        } else if (!claimed && !IslandCommands.mainHolds(owner)
+                && !IslandCommands.mainFenceOwns(owner)) {
+            return;
+        }
+        synchronized (owner.pendingUnitBes) {
+            owner.pendingUnitBes.add(receipt);
         }
     }
 
@@ -1076,12 +1094,14 @@ public final class RegionizedServer {
         for (PendingBeAdd p : pendingBeAdds.drain()) {
             beIndexAdd(p.ticker, p.cellKey);
         }
+        pruneIndexedOwnerlessBes();
     }
 
     /** Main, after vanilla BE fallback: drop derived index so removed wrappers are not retained. */
     void releaseBeIndexForVanillaFallback() {
         beCellsValid = false;
         pendingBeAdds.clear();
+        ownerlessFreshBes = null;
         BlockEntityIndexRetention.clear(beCells, beSeqOf, beCellOf, pendingBeSweep, unitRemovedBes);
         beSeqCounter = 0;
     }
@@ -1134,6 +1154,36 @@ public final class RegionizedServer {
         beSeqOf.keySet().removeIf(t -> !beCellOf.containsKey(t));
         beCells = nextCells;
         beCellsValid = true;
+        pruneIndexedOwnerlessBes();
+    }
+
+    private void pruneIndexedOwnerlessBes() {
+        if (ownerlessFreshBes == null) return;
+        ownerlessFreshBes.removeIf(p -> beCellOf.containsKey(p.ticker));
+        if (ownerlessFreshBes.isEmpty()) ownerlessFreshBes = null;
+    }
+
+    private void routeFreshBesAfterRebuild() {
+        var moved = topologyFreshBes;
+        topologyFreshBes = null;
+        var orphaned = ownerlessFreshBes;
+        ownerlessFreshBes = null;
+        if (!asyncActive) return;
+        if (orphaned != null) moved.addAll(orphaned);
+        // Owner iteration, deferred placements and returning cells can interleave in registration order.
+        if (moved.size() > 1) moved.sort((a, b) -> Long.compare(a.admission, b.admission));
+        for (var receipt : moved) {
+            if (receipt.ticker.isRemoved()) continue;
+            IslandRegistry.PIsland owner = islandOwnerOfCell(receipt.cellKey);
+            if (owner == null) {
+                if (ownerlessFreshBes == null) ownerlessFreshBes = new ArrayList<>();
+                ownerlessFreshBes.add(receipt);
+            } else {
+                synchronized (owner.pendingUnitBes) {
+                    owner.pendingUnitBes.add(receipt);
+                }
+            }
+        }
     }
 
     /** Rebuild-time grid cell -> islandId lookup (Main thread only). */
@@ -1187,11 +1237,15 @@ public final class RegionizedServer {
                 if (asyncActive && currentThreadHoldsAllClaims()) {
                     evictIdleGlobalRegionsAtQuiesce();
                 }
+                topologyFreshBes = new ArrayList<>();
                 topologyRebuildInFlight = true;
                 try {
                     rebuildIslandsBody();
+                    if (topologyBlockEvents != null) IslandBlockEvents.restorePending(this, topologyBlockEvents);
                 } finally {
+                    topologyBlockEvents = null;
                     topologyRebuildInFlight = false;
+                    topologyFreshBes = null;
                 }
                 lastTopologyRebuildGameTime = level.getGameTime();
                 regionCountAtLastRebuild = regionizer.regionCount();
@@ -1308,7 +1362,6 @@ public final class RegionizedServer {
         // Collect per-island carry-state before ownership changes; re-deliver to new owners below.
         // Deferred cross-region ops replay here under the rebuild quiesce rather than the claimless global queue.
         ArrayList<IslandRegistry.PIsland.StampedEvent> unstashedEvs = null;
-        ArrayList<TickingBlockEntity> unstashedBes = new ArrayList<>();
         ArrayList<Runnable> unstashedOps = null;
         ArrayList<Long> unstashedSnapshotKeys = null;
         ArrayList<ChunkHolder> unstashedBlockUpdates = null;
@@ -1322,15 +1375,15 @@ public final class RegionizedServer {
             for (IslandRegistry.PIsland p : islandRegistry.islands()) {
                 var evs = p.takeAllStampedEvents(level.getGameTime());
                 if (evs != null) {
-                    if (unstashedEvs == null) unstashedEvs = new ArrayList<>();
-                    unstashedEvs.addAll(evs);
+                    if (unstashedEvs == null) unstashedEvs = evs;
+                    else unstashedEvs.addAll(evs);
                 }
                 Runnable op;
                 while ((op = p.domain.deferredOps.poll()) != null) {
                     if (unstashedOps == null) unstashedOps = new ArrayList<>();
                     unstashedOps.add(op);
                 }
-                p.takeFreshBes(unstashedBes);
+                p.takeFreshBes(topologyFreshBes);
                 Long snapKey;
                 while ((snapKey = p.pendingChunkSnapshots.poll()) != null) {
                     p.pendingSnapshotKeys.remove(snapKey);
@@ -1344,6 +1397,10 @@ public final class RegionizedServer {
                     unstashedBlockUpdates.addAll(p.pendingBlockUpdates);
                     p.pendingBlockUpdates.clear();
                 }
+            }
+            if (unstashedEvs != null) {
+                if (topologyBlockEvents == null) topologyBlockEvents = unstashedEvs;
+                else topologyBlockEvents.addAll(unstashedEvs);
             }
             if (unstashedOps != null) replayIslandOpsUnderQuiesce(unstashedOps);
         }
@@ -1385,7 +1442,7 @@ public final class RegionizedServer {
                 List<Region> members = result.get(ii).members();
                 IslandRegistry.PIsland p = members.isEmpty()
                         ? null : islandRegistry.byCell(members.get(0).gridKey);
-                if (p != null) p.level = level;
+                if (p != null) p.bindTickDomain(level);
             }
             // 1-cell frontier halo around each island's core shares its domain so edge mechanics
             // (fluids, fire, pistons) stay in-domain. haloCells tracks all closure cells, present or not: a region
@@ -1406,11 +1463,6 @@ public final class RegionizedServer {
             }
             applyPreparedTopologyTargets(topologyRebaseBatch, 0, cellDomains, true);
             completeTopologyDomainRebaseFixedPoint(topologyRebaseBatch, topologyRebaseMembers, cellDomains, true);
-            synchronized (islandLastL) {
-                for (IslandRegistry.PIsland p : islandRegistry.islands()) {
-                    islandLastL.put(p.id, p.logicalTick);
-                }
-            }
         } else if (domainsIslandized) {
             // ON->OFF collapse: return all regions to globalDomain and rebase scheduled ticks to wall time.
             applyPreparedTopologyTargets(topologyRebaseBatch, 0, null, false);
@@ -1435,16 +1487,6 @@ public final class RegionizedServer {
             }
             RaidIslandDispatch.reassignAfterTopology(this, arrivalCarryIslands);
         }
-        // Events go straight to their new owner's stash; ownerless ones to the shared queue Main drains this tick.
-        if (unstashedEvs != null) {
-            for (int i = 0, n = unstashedEvs.size(); i < n; i++) {
-                IslandRegistry.PIsland.StampedEvent ev = unstashedEvs.get(i);
-                IslandRegistry.PIsland owner = asyncActive
-                        ? islandOwnerOfChunk(ChunkPos.pack(ev.ev().pos()))
-                        : null;
-                IslandBlockEvents.carryPendingEvent(level, owner, ev);
-            }
-        }
         if (unstashedSnapshotKeys != null && asyncActive) {
             for (int i = 0, n = unstashedSnapshotKeys.size(); i < n; i++) {
                 ChunkDelivery.requeueToCurrentOwner(this, unstashedSnapshotKeys.get(i));
@@ -1466,22 +1508,6 @@ public final class RegionizedServer {
         if (asyncActive) {
             TemporalControl.remap(this);
         }
-        // To the new owner, so that a moving piston keeps vanilla's same-tick first tick.
-        if (asyncActive) {
-            for (int i = 0, n = unstashedBes.size(); i < n; i++) {
-                TickingBlockEntity tbe = unstashedBes.get(i);
-                if (tbe.isRemoved()) continue;
-                BlockPos pos = RegionScheduler.resolveBlockEntityTickerPosition(tbe);
-                // Registration also wrote the index's pending lane, so an unresolved wrapper just stays there.
-                if (pos == null || fabroliaIsMainOnlyTicker(tbe)) continue;
-                IslandRegistry.PIsland owner = islandOwnerOfChunk(ChunkPos.pack(pos));
-                if (owner != null) {
-                    synchronized (owner.pendingUnitBes) {
-                        owner.pendingUnitBes.add(tbe);
-                    }
-                }
-            }
-        }
         // To the new owner, whose unit of this tick then runs their onLoad.
         if (asyncActive) {
             FreshBlockEntities.carryAtRebuild(this);
@@ -1490,6 +1516,7 @@ public final class RegionizedServer {
         // Inside the rebuild quiesce so link/anchor writes on this level cannot race completing units; the partner
         // level's islands are touched only under a try-claim. Runs on the OFF collapse too, to drop the links.
         CrossDimLinks.onRebuild(this);
+        routeFreshBesAfterRebuild();
     }
 
     /** Commit target domains for a drained slice without creation WRITE (migration FIFO may create Regions). */
@@ -1786,10 +1813,17 @@ public final class RegionizedServer {
         EpochDomain old = r.domain;
         if (old == null || old.owner == null || d.owner == null) return;
         long from = old.tickToken(), to = d.tickToken();
-        if (from == to) return;
+        long horizonLag = d.tickMarkLagFrom(old);
+        if (from == to && horizonLag == 0L) return;
         for (Entity e : r.entities) {
-            ((RegionKeyed) e).fabrolia$carryRegionTickMark(from, to);
-            if (e instanceof ServerPlayer player) AsyncIslandPlayerTicks.state(player).session.carryTerminal(from, to);
+            if (e instanceof ServerPlayer player) {
+                if (from != to) {
+                    ((RegionKeyed) e).fabrolia$carryRegionTickMark(from, to);
+                    AsyncIslandPlayerTicks.state(player).session.carryTerminal(from, to);
+                }
+            } else {
+                EpochDomain.carryTickMark((RegionKeyed) e, from, to, horizonLag);
+            }
         }
     }
 
@@ -1797,14 +1831,6 @@ public final class RegionizedServer {
         // Pending triggers are in the old domain's clock. Shift them by (new now - old now), or they would fire
         // overdue in one burst or freeze. Each container shifts from its own tag, not from the region's old domain:
         // freshly loaded chunks may differ. Both domains are quiescent, so getGameTime() is the raw counter.
-        // Snapshot the old owner's final L first so containers tagged to a dying island stay resolvable.
-        EpochDomain old = r.domain;
-        RegionizedServer rsSelf = RegionScheduler.forLevel(r.level);
-        if (old != null && old.owner != null && rsSelf != null) {
-            synchronized (rsSelf.islandLastL) {
-                rsSelf.islandLastL.put(old.owner.id, old.owner.logicalTick);
-            }
-        }
         long newNow = d.owner != null ? d.owner.logicalTick : r.level.getGameTime();
         long targetId = d.owner != null ? d.owner.id : FabroliaTickDomain.WALL;
         long targetGen = d.owner != null ? d.owner.gen : -1;
@@ -1855,6 +1881,14 @@ public final class RegionizedServer {
         Region r = regionizer.peekByGridKey(regionizer.grid.keyFor(target.getX() >> 4, target.getZ() >> 4));
         EpochDomain d = r != null && r.domain != null ? r.domain : globalDomain;
         d.deferredOps.add(op);
+    }
+
+    /** Replay and migration callbacks must not enqueue against a half-published map. */
+    boolean captureTopologyBlockEvent(BlockEventData event) {
+        if (!currentThreadHoldsAllClaims() || !topologyRebuildInFlight) return false;
+        if (topologyBlockEvents == null) topologyBlockEvents = new ArrayList<>();
+        topologyBlockEvents.add(new IslandRegistry.PIsland.StampedEvent(event, level.getGameTime()));
+        return true;
     }
 
     /** Replay collected island deferred effects while Main holds every island claim for a rebuild. */
@@ -2012,11 +2046,17 @@ public final class RegionizedServer {
         removeFromIndex(from, e);
         Region to = regionizer.admitEntity(newKey, e);
         ((RegionKeyed) e).fabrolia$setRegionKey(newKey);
-        // Carry the tick mark across domains so the target does not tick it again. A CAS from the old domain's
-        // current token: an entity that has not ticked this epoch keeps the tick it is owed. A5 counts a player's.
-        if (from.domain != null && to.domain != null && from.domain != to.domain) {
-            ((RegionKeyed) e).fabrolia$carryRegionTickMark(from.domain.tickToken(),
-                    fenced && !(e instanceof ServerPlayer) ? to.domain.tokenAfter(from.domain) : to.domain.tickToken());
+        // Carry the tick mark so the target does not repeat a consumed phase. A5 counts a player's turns.
+        EpochDomain source = from.domain, target = to.domain;
+        if (source != null && target != null && source != target) {
+            RegionKeyed keyed = (RegionKeyed) e;
+            long fromToken = source.tickToken(), toToken = target.tickToken();
+            if (fenced && !(e instanceof ServerPlayer)) {
+                long lag = target.tickMarkLagFrom(source);
+                EpochDomain.carryTickMark(keyed, fromToken, toToken, lag);
+            } else {
+                keyed.fabrolia$carryRegionTickMark(fromToken, toToken);
+            }
         }
     }
 
@@ -2536,36 +2576,7 @@ public final class RegionizedServer {
                     // /tick freeze: vanilla still applies command mutations at once. Units are gated and the claim is
                     // free, so Main delivers pending cross-dim arrivals.
                     if (!level.getServer().tickRateManager().runsNormally()) {
-                        if (!p.pendingArrivals.isEmpty()) {
-                            boolean arrivalClaimed = false;
-                            Throwable arrivalFailure = null;
-                            try {
-                                if (p.tryClaimAutonomousWork()) {
-                                    arrivalClaimed = true;
-                                    p.noteClaim("frozen-arrival");
-                                    CrossDimArrivals.publishIsland(p);
-                                }
-                            } catch (Throwable primary) {
-                                arrivalFailure = RegionScheduler.publishFatalAndSelectWinner(primary);
-                            }
-                            if (arrivalClaimed) {
-                                try {
-                                    p.clearClaim();
-                                } catch (Throwable cleanupFailure) {
-                                    arrivalFailure = RegionScheduler.publishFatalAndSelectWinner(
-                                            FailStops.mergeFailureCapped(arrivalFailure, cleanupFailure));
-                                }
-                                try {
-                                    p.unitClaim.set(false);
-                                } catch (Throwable cleanupFailure) {
-                                    arrivalFailure = RegionScheduler.publishFatalAndSelectWinner(
-                                            FailStops.mergeFailureCapped(arrivalFailure, cleanupFailure));
-                                }
-                            }
-                            if (arrivalFailure != null) {
-                                FailStops.<RuntimeException>rethrow(arrivalFailure);
-                            }
-                        }
+                        if (!p.pendingArrivals.isEmpty()) publishFrozenArrivals(p);
                         return;
                     }
                     // Local sprint chains at completion; kick-start if stalled without double-driving.

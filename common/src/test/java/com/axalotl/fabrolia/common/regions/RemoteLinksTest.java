@@ -53,13 +53,17 @@ class RemoteLinksTest {
     /** What {@code CopperIslandClaims.trySource} does for a unit. */
     private static boolean startUnit(IslandRegistry.PIsland island) {
         if (!island.tryClaimAutonomousWork()) return false;
-        if (RemoteLinks.admitsUnit(island)) return true;
+        if (RemoteLinks.admitsUnit(island)) {
+            island.domain.unitGameTime = island.logicalTick + 1;
+            return true;
+        }
         island.unitClaim.set(false);
         return false;
     }
 
     private static void endUnit(IslandRegistry.PIsland island) {
-        island.unitClaim.set(false);
+        island.logicalTick++;
+        RemoteLinks.releaseUnit(island, true);
     }
 
     @Test
@@ -144,6 +148,204 @@ class RemoteLinksTest {
         assertEquals(0, RemoteLinks.count());
         assertTrue(startUnit(a) && startUnit(b));
         assertFalse(RemoteLinks.excludes(a, b));
+    }
+
+    @Test
+    void aLinkCannotExpireWhileTheAdmittedUnitCanRenewIt() {
+        RemoteLinks.link(inA, inB);
+        enterExpiringUnit();
+
+        boolean bRunning = startUnit(b);
+        RemoteLinks.link(inA, inB);
+        assertTrue(RemoteLinks.excludes(a, b), "A was admitted to use B's storage");
+        assertFalse(bRunning, "B cannot start while A is admitted to use its storage");
+        endUnit(a);
+        assertEquals(1, RemoteLinks.count(), "renewing the link keeps it for the next unit");
+    }
+
+    @Test
+    void releaseRetiresTheLinkAndWakesOnlyThatUnitsLightWaiters() throws Exception {
+        RemoteLinks.link(inA, inB);
+        enterExpiringUnit();
+        var first = a.afterTick.whenOver(a.unitClaim);
+        assertFalse(startUnit(b));
+        endUnit(a);
+
+        assertTrue(startUnit(a) && startUnit(b), "the old link must be gone");
+        var next = a.afterTick.whenOver(a.unitClaim);
+        first.get(5, TimeUnit.SECONDS);
+        assertFalse(next.isDone(), "the next tick still owns the chunk");
+        endUnit(a);
+        next.get(5, TimeUnit.SECONDS);
+        endUnit(b);
+    }
+
+    @Test
+    void anExpiringLinkStillExcludesTransitivePartnersUntilRelease() {
+        RemoteLinks.link(inA, inB);
+        RemoteLinks.link(inC, inB);
+        enterExpiringUnit();
+
+        assertTrue(RemoteLinks.excludes(a, c), "A and C can both work on B's storage");
+        assertFalse(startUnit(c), "the transitive partner cannot start before A releases");
+        endUnit(a);
+        assertEquals(1, RemoteLinks.count(), "the unused link is retired at release");
+
+        assertTrue(startUnit(a) && startUnit(c));
+        RemoteLinks.link(inA, inB);
+        assertFalse(RemoteLinks.excludes(a, b), "a new link cannot use the expired admission");
+        assertFalse(RemoteLinks.excludes(a, c));
+    }
+
+    @Test
+    void unrelatedLinksCanChangeOnEveryAdmissionWithoutHoldingUpAFreePair() {
+        RemoteLinks.link(inA, inB);
+        int admitted = 0;
+        var inD = new Place(d);
+        for (int i = 0; i < 12; i++) {
+            boolean expire = i % 2 == 1;
+            if (expire) {
+                for (int idle = 0; idle < RemoteLinks.KEEP_UNITS; idle++) {
+                    assertTrue(startUnit(c));
+                    endUnit(c);
+                }
+                assertTrue(startUnit(c));
+            }
+            assertTrue(a.tryClaimAutonomousWork());
+            if (RemoteLinks.admits(a, true, partner -> {
+                if (expire) endUnit(c);
+                else RemoteLinks.link(inC, inD);
+                return false;
+            })) admitted++;
+            a.unitClaim.set(false);
+        }
+        assertEquals(12, admitted, "C and D cannot starve A");
+    }
+
+    @Test
+    void validationKeepsTheWaitingIslandsPlaceWhenItsComponentChanges() {
+        RemoteLinks.link(inA, inB);
+        assertTrue(startUnit(b));
+        assertFalse(startUnit(a));
+        endUnit(b);
+        long since = a.linkWaitSince;
+        assertTrue(a.tryClaimAutonomousWork());
+        assertFalse(RemoteLinks.admits(a, true, partner -> {
+            RemoteLinks.link(inC, inB);
+            return false;
+        }), "C was not among the partners checked");
+        a.unitClaim.set(false);
+        assertEquals(since, a.linkWaitSince, "only a successful admission ends the wait");
+        assertTrue(startUnit(a));
+        assertTrue(RemoteLinks.excludes(a, c));
+        assertEquals(0L, a.linkWaitSince);
+        endUnit(a);
+    }
+
+    @Test
+    void aReplacementLinkToTheSameIslandCannotReuseAClaimCheck() {
+        RemoteLinks.link(inA, inB);
+        RemoteLinks.link(inC, inB);
+        enterExpiringUnit();
+        assertTrue(b.tryClaimAutonomousWork());
+        assertFalse(RemoteLinks.admits(b, false, partner -> {
+            if (partner == a) endUnit(a);
+            if (partner == c) {
+                assertTrue(startUnit(a));
+                RemoteLinks.link(inA, inB);
+            }
+            return false;
+        }), "A restarted while detached, after B had checked its claim");
+        b.unitClaim.set(false);
+        endUnit(a);
+    }
+
+    @Test
+    void admissionCannotAuthorizeAccessFromAnExpiredPartnerSnapshot() {
+        var release = new java.util.concurrent.atomic.AtomicBoolean();
+        RemoteLinks.link(inA, () -> {
+            // A finishes between B's partner lookup and its claim check.
+            if (release.getAndSet(false)) endUnit(a);
+            return b;
+        });
+        enterExpiringUnit();
+        release.set(true);
+        boolean bAdmitted = startUnit(b);
+        assertEquals(0, RemoteLinks.count());
+        assertTrue(startUnit(a));
+        RemoteLinks.link(inB, inA);
+        assertFalse(bAdmitted && RemoteLinks.excludes(b, a),
+                "the retired snapshot must not authorize B to use actively ticking A");
+    }
+
+    private void enterExpiringUnit() {
+        for (int i = 0; i < RemoteLinks.KEEP_UNITS; i++) {
+            assertTrue(startUnit(a));
+            endUnit(a);
+        }
+        assertTrue(startUnit(a));
+    }
+
+    @Test
+    void aReturningUserCannotLoseItsLinkToAnOldOrphanObservation() {
+        class Cell implements RemoteLinks.End {
+            boolean rebind;
+            @Override public IslandRegistry.PIsland owner() {
+                if (!rebind) return inA.island;
+                rebind = false;
+                inA.island = a;
+                assertTrue(startUnit(a));
+                return null; // D observed the old topology before A was admitted.
+            }
+        }
+        var cell = new Cell();
+        RemoteLinks.link(cell, inB);
+        inA.island = null;
+        for (int i = 0; i < RemoteLinks.KEEP_UNITS; i++) {
+            assertTrue(startUnit(d));
+            endUnit(d);
+        }
+        assertTrue(startUnit(d));
+        cell.rebind = true;
+        endUnit(d);
+        assertTrue(RemoteLinks.excludes(a, b));
+        assertFalse(startUnit(b), "D must not retire A's active link");
+    }
+
+    @Test
+    void claimingAgainCannotReviveThePreviousUnitsGrant() {
+        RemoteLinks.link(inA, inB);
+        assertTrue(startUnit(a));
+        endUnit(a);
+        assertTrue(startUnit(b));
+        assertTrue(a.tryClaimAutonomousWork());
+        assertFalse(RemoteLinks.admitsUnit(a));
+        assertFalse(RemoteLinks.excludes(a, b), "only an admitted unit can use storage");
+        a.unitClaim.set(false);
+        endUnit(b);
+    }
+
+    @Test
+    void theUnitThatUsedStorageIsNotAnIdleUnit() {
+        RemoteLinks.link(inA, inB);
+        assertTrue(startUnit(a));
+        RemoteLinks.link(inA, inB);
+        endUnit(a);
+        enterExpiringUnit();
+        assertFalse(startUnit(b));
+        endUnit(a);
+        assertTrue(startUnit(b));
+    }
+
+    @Test
+    void aHoldCannotRetireAnUnusedLink() {
+        RemoteLinks.link(inA, inB);
+        enterExpiringUnit();
+        RemoteLinks.releaseUnit(a, false);
+        assertTrue(startUnit(a));
+        assertFalse(startUnit(b));
+        endUnit(a);
+        assertTrue(startUnit(b));
     }
 
     @Test

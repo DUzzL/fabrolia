@@ -1,6 +1,9 @@
 package com.axalotl.fabrolia.common.regions;
 
 import com.axalotl.fabrolia.common.testsupport.TestSources;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.dedicated.DedicatedPlayerList;
+import net.minecraft.server.players.PlayerList;
 import net.minecraft.server.level.ServerLevel;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
@@ -9,6 +12,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.parallel.Isolated;
 
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -54,6 +58,40 @@ class StopAfterFailureTest {
         for (String name : SCHEDULER) set(RegionScheduler.class, null, name, before.get(name));
         set(RegionalPlayerEntityTicksV2.class, null, "enabled", enabled);
         StopAfterFailure.forget();
+    }
+
+    @Test
+    void aDeferredLastTaskCannotCrossIntoTheNextServer() throws Exception {
+        var changes = new ArrayList<String>();
+        var pending = (java.util.Deque<?>) get(RegionScheduler.class, null, "DEFERRED_LIFECYCLE_TRANSITIONS");
+        assertTrue(pending.isEmpty());
+        try {
+            try (var first = new RegionPreparationRoutedCommandTest.Fixture()) {
+                startEmptyServer(first);
+                RegionScheduler.drainDeferredLifecycleTransitionsAtPostTickBoundary(first.server);
+                first.pool.runSuccessBodyIfHealthy(() -> assertTrue(RegionScheduler.deferLifecycleTransitionFromCurrentBody(
+                        first.server, () -> changes.add("first off"))));
+            }
+            assertTrue(RegionScheduler.retireForFinalSave(false));
+            RegionScheduler.forgetFinalSave();
+            try (var next = new RegionPreparationRoutedCommandTest.Fixture()) {
+                startEmptyServer(next);
+                next.pool.runSuccessBodyIfHealthy(() -> assertTrue(RegionScheduler.deferLifecycleTransitionFromCurrentBody(
+                        next.server, () -> changes.add("second off"))));
+                RegionScheduler.drainDeferredLifecycleTransitionsAtPostTickBoundary(next.server);
+                assertEquals(List.of("second off"), changes);
+            }
+        } finally {
+            pending.clear();
+        }
+    }
+
+    private static void startEmptyServer(RegionPreparationRoutedCommandTest.Fixture f) throws Exception {
+        f.levels.remove(f.level);
+        var players = allocate(DedicatedPlayerList.class);
+        set(PlayerList.class, players, "players", List.of());
+        set(MinecraftServer.class, f.server, "playerList", players);
+        f.pool.start();
     }
 
     /** The gates of the failed generation refused every body of the save: a chunk, a player, a container. */

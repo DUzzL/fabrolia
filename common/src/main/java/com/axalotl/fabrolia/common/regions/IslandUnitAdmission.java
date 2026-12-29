@@ -1,6 +1,7 @@
 package com.axalotl.fabrolia.common.regions;
 
 import it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap;
+import java.util.function.BooleanSupplier;
 import java.util.function.LongPredicate;
 
 /** Admission policy for queued island-unit work and bounded entity-unload retry fairness. */
@@ -52,6 +53,50 @@ public final class IslandUnitAdmission {
                 && attempt.manager == manager
                 && attempt.chunkPos == chunkPos
                 && attempt.forceQueuedClaim;
+    }
+
+    /**
+     * Runs {@code save} under {@code owner}'s claim, or yields. The claim is registered as Main's own: unload
+     * listeners run inside, and a fence or claim that one of them takes must not wait for Main.
+     */
+    public static boolean saveUnderMainClaim(Object manager, long chunkPos, IslandRegistry.PIsland owner,
+                                             BooleanSupplier save) {
+        // Queued units are checked on both sides of the claim.
+        if (!entityUnloadSaveMayClaim(manager, chunkPos, owner.submitQueued.get())
+                || !IslandCommands.tryMainClaim(owner, "entitySave")) {
+            noteEntityUnloadOwnershipYield(manager, chunkPos);
+            return false;
+        }
+        boolean saved = false;
+        Throwable failure = null;
+        try {
+            // Unlike an ordinary Main claim, an optional save must still yield to an incoming transfer.
+            boolean transferPending;
+            synchronized (owner.unitAdmissionLock) {
+                transferPending = NetherPortalTransfers.blocksAutonomousUnit(owner);
+            }
+            if (!transferPending && entityUnloadSaveMayClaim(manager, chunkPos, owner.submitQueued.get())) {
+                saved = save.getAsBoolean();
+            } else {
+                noteEntityUnloadOwnershipYield(manager, chunkPos);
+            }
+        } catch (Throwable thrown) {
+            failure = RegionScheduler.publishFatalAndSelectWinner(thrown);
+        }
+        try {
+            IslandCommands.mainRelease(owner);
+        } catch (Throwable cleanup) {
+            failure = RegionScheduler.publishFatalAndSelectWinner(FailStops.mergeFailure(failure, cleanup));
+        }
+        if (failure == null) {
+            try {
+                RegionScheduler.commitSuccessIfHealthy(() -> {});
+            } catch (Throwable peerFailure) {
+                failure = RegionScheduler.publishFatalAndSelectWinner(peerFailure);
+            }
+        }
+        if (failure != null) IslandCommands.publishAndPropagate(failure);
+        return saved;
     }
 
     static boolean isEntityUnloadAttempt(Object manager, long chunkPos) {

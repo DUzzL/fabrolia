@@ -33,7 +33,7 @@ public final class CopperIslandClaims {
                         || !mayContainGolem(runtime, source);
                 if (keep) return null;
             } finally {
-                if (!keep) source.unitClaim.set(false);
+                if (!keep) RemoteLinks.releaseUnit(source, false);
             }
         }
         synchronized (admissions) {
@@ -45,7 +45,7 @@ public final class CopperIslandClaims {
                 success = window != Window.BUSY;
                 return window;
             } finally {
-                if (!success) source.unitClaim.set(false);
+                if (!success) RemoteLinks.releaseUnit(source, false);
             }
         }
     }

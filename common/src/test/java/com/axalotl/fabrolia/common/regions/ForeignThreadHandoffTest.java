@@ -1,14 +1,27 @@
 package com.axalotl.fabrolia.common.regions;
 
+import com.axalotl.fabrolia.common.mixin.server.PlayerListMixin;
+import com.axalotl.fabrolia.common.testsupport.TestUnsafe;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.TickTask;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.level.ChunkPos;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.parallel.Isolated;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutionException;
@@ -137,6 +150,63 @@ class ForeignThreadHandoffTest {
         assertEquals("mod", ranOn.get().getName());
         task.run();
         assertEquals(1, runs.get(), "the server thread finds the task later on");
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void aPlayerSaveWhileStoppingRunsOnceOnMainUnderTheOwnerClaim(boolean crash) throws Exception {
+        try (var f = new RegionPreparationRoutedCommandTest.Fixture()) {
+            f.pool.start();
+            set(MinecraftServer.class, f.server, "running", crash);
+            set(MinecraftServer.class, f.server, "stopped", crash);
+            var cells = new Long2ObjectOpenHashMap<EpochDomain>();
+            cells.put(0L, f.island.domain);
+            set(RegionizedServer.class, f.runtime, "cellDomainSnapshot", cells);
+            var player = TestUnsafe.allocate(ServerPlayer.class);
+            player.setUUID(UUID.randomUUID());
+            set(Entity.class, player, "level", f.level);
+            set(Entity.class, player, "chunkPosition", ChunkPos.ZERO);
+            var players = new PlayerListMixin() {};
+            set(PlayerListMixin.class, players, "server", f.server);
+            set(PlayerListMixin.class, players, "playersByUUID", Map.of(player.getUUID(), player));
+            set(PlayerListMixin.class, players, "players", List.of(player));
+            var writes = new ArrayList<Thread>();
+            Operation<Void> write = args -> {
+                assertTrue(IslandCommands.mainHolds(f.island));
+                writes.add(Thread.currentThread());
+                return null;
+            };
+            var save = TestUnsafe.method(PlayerListMixin.class, "fabrolia$ownerSafePlayerSave",
+                    ServerPlayer.class, Operation.class);
+            var saveAll = TestUnsafe.method(PlayerListMixin.class, "fabrolia$deferPlayerFileWrites", Operation.class);
+            Operation<Void> pass = args -> {
+                assertSame(f.main, Thread.currentThread());
+                try {
+                    TestUnsafe.invoke(save, players, player, write);
+                } catch (Exception failure) {
+                    throw new AssertionError(failure);
+                }
+                return null;
+            };
+            for (boolean all : new boolean[] {false, true}) {
+                writes.clear();
+                var queue = new java.util.concurrent.LinkedBlockingQueue<TickTask>();
+                set(net.minecraft.util.thread.BlockableEventLoop.class, f.server, "pendingRunnables", queue);
+                var call = CompletableFuture.runAsync(() -> {
+                    try {
+                        if (all) TestUnsafe.invoke(saveAll, players, pass);
+                        else TestUnsafe.invoke(save, players, player, write);
+                    } catch (Exception failure) {
+                        throw new AssertionError(failure);
+                    }
+                });
+                TickTask task = queue.poll(5, TimeUnit.SECONDS);
+                if (task != null) task.run();
+                call.get(5, TimeUnit.SECONDS);
+                assertEquals(List.of(Thread.currentThread()), writes);
+                assertFalse(f.island.unitClaim.get());
+            }
+        }
     }
 
     @Test

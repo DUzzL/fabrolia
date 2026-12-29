@@ -1154,12 +1154,11 @@ public final class IslandTickUnit {
                     failure = FailStops.publishMergedFailure(failure, releaseFailure);
                 }
                 try {
-                    island.unitClaim.set(false);
+                    RemoteLinks.releaseUnit(island, receipt.outcome() == AttemptOutcome.ADVANCED);
                 } catch (Throwable releaseFailure) {
                     failure = FailStops.publishMergedFailure(failure, releaseFailure);
                 }
                 claimAcquired = false;
-                island.afterTick.end();
                 if (failure == null && island.mainServiceWanted()) {
                     try {
                         RegionScheduler.requestMainSyncService();

@@ -10,6 +10,7 @@ import com.axalotl.fabrolia.common.regions.RegionalPlayerEntityTicksV2;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
+import net.minecraft.resources.Identifier;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.world.level.timers.FunctionCallback;
 import net.minecraft.world.level.timers.FunctionTagCallback;
@@ -24,7 +25,9 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
+import java.util.HashSet;
 import java.util.Queue;
+import java.util.Set;
 
 /**
  * Grants the unbounded function-fence capability only at vanilla's {@code FunctionCallback}/
@@ -119,12 +122,25 @@ public abstract class TimerQueueMixin<T> implements IslandFunctionHead.Timers {
     public boolean fabrolia$orderedFunctionDue(FunctionPlan plan, long time) {
         TimerQueue.Event<T> head = this.queue.peek();
         if (head == null || head.triggerTime() > time) return false;
+        Set<Identifier> dueLoops = null;
         for (TimerQueue.Event<T> event : this.queue) {
             if (event.triggerTime() > time) continue;
-            if (event.callback() instanceof FunctionCallback fc && !plan.looseTimer(fc.functionId(), false)
-                    || event.callback() instanceof FunctionTagCallback tag && !plan.looseTimer(tag.tagId(), true)) {
-                return true;
+            boolean tag = event.callback() instanceof FunctionTagCallback;
+            Identifier id;
+            if (event.callback() instanceof FunctionCallback fc) id = fc.functionId();
+            else if (event.callback() instanceof FunctionTagCallback tc) id = tc.tagId();
+            else continue;
+            if (plan.looseTimer(id, tag)) continue;
+            if (!plan.partitionedLoops) return true;
+            if (dueLoops == null) {
+                // Heap iteration is unordered. Collect once, only for a potentially conflicting timer.
+                dueLoops = new HashSet<>();
+                for (TimerQueue.Event<T> other : this.queue) {
+                    if (other.triggerTime() <= time && other.callback() instanceof FunctionCallback loop
+                            && plan.partitionedLoop(loop.functionId()) != null) dueLoops.add(loop.functionId());
+                }
             }
+            if (plan.orderedWith(id, tag, dueLoops)) return true;
         }
         return false;
     }

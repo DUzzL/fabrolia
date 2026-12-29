@@ -1,6 +1,11 @@
 package com.axalotl.fabrolia.common.regions;
 
+import com.axalotl.fabrolia.common.mixin.commands.TimerQueueMixin;
+import com.axalotl.fabrolia.common.testsupport.TestUnsafe;
 import net.minecraft.resources.Identifier;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.world.level.timers.FunctionCallback;
+import net.minecraft.world.level.timers.TimerQueue;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -176,8 +181,7 @@ class FunctionOrderRulesTest {
                 oneLine("execute as @a if score #game state matches 1 run function p:f", "scoreboard players add @s time 1"),
                 oneLine("execute as @e[type=cow] at @s if block ~ ~-1 ~ stone run setblock 0 70 0 dirt"),
                 oneLine("execute as @e[type=cow] at @s if block 0 70 0 stone run setblock ~ ~-1 ~ dirt"),
-                oneLine("execute as @e[type=cow] at @s unless entity @e[type=marker,distance=..20] run summon marker"),
-                oneLine("execute as @a[scores={use=1..}] run function p:f {n:1}", "$scoreboard players set @a use $(n)")}) {
+                oneLine("execute as @e[type=cow] at @s unless entity @e[type=marker,distance=..20] run summon marker")}) {
             islands(plan, "p:t");
         }
     }
@@ -228,6 +232,15 @@ class FunctionOrderRulesTest {
                         "execute if score #t timer matches 20.. run scoreboard players set #t timer 0")
                 .function("p:pay", "execute if score #t timer matches 0 as @a run scoreboard players add @s coins 1").plan();
         main(plan, "p:pay", "p:pay:1: reads fake player #t timer, which is written by p:clock");
+    }
+
+    @Test
+    void anEmptyScoreSourceLeavesTheOldValueForTheNextCommand() {
+        FunctionPlan plan = pack("p:write", "p:read")
+                .function("p:write", "execute as @e[type=marker] run scoreboard players set #tmp n 1")
+                .function("p:read", "scoreboard players operation #tmp n = @e[type=pig,tag=absent] n",
+                        "scoreboard players operation #seen n = #tmp n").plan();
+        main(plan, "p:write", "fake player #tmp n");
     }
 
     /** What a function sets itself before it reads it hangs on no order. */
@@ -288,6 +301,17 @@ class FunctionOrderRulesTest {
     }
 
     @Test
+    void aMacroMayChangeWhoMatchesOnOtherIslands() {
+        FunctionPlan plan = pack("p:run")
+                .function("p:run", "execute as @e[tag=ready] run function p:consume {t:\"done\"}")
+                .function("p:consume", "$tag @s add $(t)", "tag @e[tag=ready] remove ready").plan();
+        assertFalse(root(plan, "p:run").partitioned(), "select all subjects before the macro removes ready");
+        FunctionPlan adds = oneLine("execute as @a[scores={use=1..}] run function p:f {n:1}",
+                "$scoreboard players set @a use $(n)");
+        assertFalse(root(adds, "p:t").partitioned(), "a player becoming eligible must not join the fork");
+    }
+
+    @Test
     void nobodyLooksIntoAMacro() {
         FunctionPlan plan = pack("p:run", "p:own")
                 .function("p:run", "function p:macro {n:\"x\"}")
@@ -317,6 +341,38 @@ class FunctionOrderRulesTest {
         assertFalse(plan.looseTimer(Identifier.parse("p:unknown"), false));
         assertTrue(plan.notes.contains("Scheduled functions that must follow the tick functions (all of these run on Main"
                 + " in their ticks): p:second, #p:group"), String.join("\n", plan.notes));
+    }
+
+    @Test
+    void aDormantLoopDoesNotFenceAnIndependentDueLoop() throws Exception {
+        FunctionPlan plan = new FunctionPlanFixture()
+                .function("p:d", "execute as @e[type=marker] run tag @s add ready", "schedule function p:d 1t")
+                .function("p:e", "execute as @a run scoreboard players add @s hits 1", "schedule function p:e 1t")
+                .function("p:read", "execute if entity @e[type=marker,tag=ready] run say ready")
+                .function("p:start", "schedule function p:d 3t", "schedule function p:e 2t",
+                        "schedule function p:read 2t").plan();
+        islands(plan, "p:d", "p:e");
+        TimerQueue<MinecraftServer> queue = new TimerQueue<>();
+        TimerQueueMixin<MinecraftServer> timers = new TimerQueueMixin<>() {};
+        TestUnsafe.set(TimerQueueMixin.class, timers, "queue", TestUnsafe.get(TimerQueue.class, queue, "queue"));
+        queue.schedule("p:e", 2, new FunctionCallback(Identifier.parse("p:e")));
+        queue.schedule("p:read", 2, new FunctionCallback(Identifier.parse("p:read")));
+        queue.schedule("p:d", 3, new FunctionCallback(Identifier.parse("p:d")));
+        assertFalse(timers.fabrolia$orderedFunctionDue(plan, 2), "the timer reads only the dormant loop's tag");
+        assertTrue(timers.fabrolia$orderedFunctionDue(plan, 3), "both the tag writer and reader are now due");
+    }
+
+    @Test
+    void aScheduledReaderMustFollowTheLoopEvenWithoutATickTag() {
+        FunctionPlan plan = new FunctionPlanFixture()
+                .function("p:loop", "execute as @e[type=marker] run tag @s add ready", "schedule function p:loop 1t")
+                .function("p:read", "execute if entity @e[type=marker,tag=ready] run say ready")
+                .function("p:other", "scoreboard players add #independent n 1")
+                .function("p:start", "schedule function p:loop 2t", "schedule function p:read 2t",
+                        "schedule function p:other 2t").plan();
+        islands(plan, "p:loop");
+        assertFalse(plan.looseTimer(Identifier.parse("p:read"), false));
+        assertTrue(plan.looseTimer(Identifier.parse("p:other"), false));
     }
 
     @Test

@@ -3,8 +3,6 @@ package com.axalotl.fabrolia.common.regions;
 import net.minecraft.server.MinecraftServer;
 
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.Executor;
-import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 /**
@@ -20,10 +18,6 @@ public final class IslandServerTasks {
 
     private static final ThreadLocal<int[]> DEPTH = ThreadLocal.withInitial(() -> new int[1]);
 
-    // Task classes CompletableFuture submits to an executor when the caller awaits the future.
-    private static final Class<?> SUPPLY_TASK = taskClass(executor -> CompletableFuture.supplyAsync(() -> null, executor));
-    private static final Class<?> RUN_TASK = taskClass(executor -> CompletableFuture.runAsync(() -> { }, executor));
-
     private IslandServerTasks() {}
 
     /** Whether {@code eventLoop} is the server and this thread is running an island tick. */
@@ -38,8 +32,9 @@ public final class IslandServerTasks {
     }
 
     public static boolean isAwaited(Runnable command) {
-        Class<?> type = command.getClass();
-        return type == SUPPLY_TASK || type == RUN_TASK;
+        // A chained stage can be joined in the same tick as the initial submission.
+        return command instanceof CompletableFuture.AsynchronousCompletionTask
+                && command.getClass().getNestHost() == CompletableFuture.class;
     }
 
     public static void run(Runnable task) {
@@ -64,11 +59,5 @@ public final class IslandServerTasks {
         } finally {
             depth[0]--;
         }
-    }
-
-    private static Class<?> taskClass(Consumer<Executor> submission) {
-        Class<?>[] seen = new Class<?>[1];
-        submission.accept(task -> seen[0] = task.getClass());
-        return seen[0];
     }
 }

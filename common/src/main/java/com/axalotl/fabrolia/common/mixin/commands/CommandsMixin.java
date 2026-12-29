@@ -139,10 +139,13 @@ public abstract class CommandsMixin {
         }
         boolean cleanPlayerRoot = PlayerCommandFenceScope.claimParsedCommand(
                 source, parsed, command);
-        if (!IslandModCommands.runHere(source, parsed, command)) {
+        var route = IslandModCommands.route(source, parsed, command);
+        if (route == IslandModCommands.Route.MAIN) {
             IslandMainCall.run("a command", () -> original.call(source, parsed, command));
             return;
         }
+        if (route == IslandModCommands.Route.IMMEDIATE_MAIN
+                && IslandMainCall.runHere("a command", () -> original.call(source, parsed, command))) return;
         if (Thread.currentThread() instanceof RegionWorkerThread
                 || IslandCommands.inRoutedBatch()
                 || !IslandCommands.requiresMainFence()) {

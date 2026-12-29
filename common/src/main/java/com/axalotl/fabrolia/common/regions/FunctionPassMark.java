@@ -1,5 +1,7 @@
 package com.axalotl.fabrolia.common.regions;
 
+import net.minecraft.server.level.ServerPlayer;
+
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -11,10 +13,12 @@ import java.util.concurrent.atomic.AtomicLong;
 public interface FunctionPassMark {
 
     long OWED = 0L;
+    /** A normal head can claim a new entity, but there is no older tick to catch up. */
+    long FRESH = Long.MAX_VALUE;
 
     enum Claim { NEW, SAME, TAKEN }
 
-    /** Move {@code OWED -> passId}; SAME when this exact pass already holds it. */
+    /** Claim a fresh or owed entity; SAME when this exact pass already holds it. */
     Claim fabrolia$claimFunctionPass(long passId);
 
     Claim fabrolia$claimRestingPass(long passId);
@@ -25,7 +29,7 @@ public interface FunctionPassMark {
     /** Tick boundary: the next interval owes a pass again. */
     void fabrolia$functionPassTick();
 
-    /** Whether no pass took this entity since its last tick (plain read). */
+    /** Whether Main can recover an unclaimed pass at the next entity turn. */
     boolean fabrolia$functionPassOwed();
 
     /**
@@ -36,8 +40,17 @@ public interface FunctionPassMark {
 
     void fabrolia$visibleOrder(long number);
 
+    static AtomicLong newMark(FunctionPassMark entity) {
+        // A login may miss both heads before its first Main turn. A mob summoned after them owes neither.
+        return new AtomicLong(entity instanceof ServerPlayer ? OWED : FRESH);
+    }
+
     static Claim claim(AtomicLong mark, long passId) {
         long observed = mark.get();
+        if (observed == FRESH) {
+            observed = mark.compareAndExchange(FRESH, passId);
+            if (observed == FRESH) return Claim.NEW;
+        }
         if (observed == OWED) observed = mark.compareAndExchange(OWED, passId);
         if (observed == OWED) return Claim.NEW;
         return observed == passId ? Claim.SAME : Claim.TAKEN;
@@ -52,6 +65,7 @@ public interface FunctionPassMark {
     }
 
     static void restingEnds(AtomicLong mark) {
-        if (mark.get() > OWED) mark.set(OWED);
+        long observed = mark.get();
+        if (observed > OWED && observed != FRESH) mark.set(OWED);
     }
 }

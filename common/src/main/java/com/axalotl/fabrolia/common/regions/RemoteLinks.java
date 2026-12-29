@@ -44,8 +44,9 @@ public final class RemoteLinks {
     private record Cell(ServerLevel level, long key) implements End {
         @Override
         public IslandRegistry.PIsland owner() {
-            RegionizedServer runtime = RegionScheduler.forLevel(level);
-            if (runtime == null || !runtime.asyncActive) return null;
+            // Link maintenance must not create a runtime under TABLE.
+            RegionizedServer runtime = RegionScheduler.publishedForLevel(level);
+            if (!RegionScheduler.isActive() || runtime == null || !runtime.asyncActive) return null;
             IslandRegistry.PIsland owner = runtime.islandOwnerOfCell(key);
             return owner == null || owner.retired ? null : owner;
         }
@@ -62,11 +63,19 @@ public final class RemoteLinks {
     private static final class Link {
         final End user;
         final End target;
-        volatile int idleUnits;
+        int idleUnits;
+        long lastUse;
 
         Link(End user, End target) {
             this.user = user;
             this.target = target;
+            renew();
+        }
+
+        void renew() {
+            IslandRegistry.PIsland owner = user.owner();
+            lastUse = owner == null ? Long.MIN_VALUE : owner.domain.unitGameTime;
+            idleUnits = 0;
         }
     }
 
@@ -110,10 +119,19 @@ public final class RemoteLinks {
     }
 
     static boolean admitsUnit(IslandRegistry.PIsland source) {
-        Link[] all = links;
         if (!admits(source, true, own -> false)) return false;
-        if (all.length != 0) age(source, all);
+        if (source.linkedPartners.length != 0) source.linkedUnit = true;
         return true;
+    }
+
+    static void releaseUnit(IslandRegistry.PIsland source, boolean completed) {
+        if (source.linkedUnit) source.linkedUnit = false;
+        try {
+            // Last storage access is over; a partner still sees the claim until retirement is published.
+            if (completed) age(source);
+        } finally {
+            source.afterTick.end(source.unitClaim);
+        }
     }
 
     /** After taking {@code island}'s claim, returns true iff no linked partner is running or waiting longer. */
@@ -123,6 +141,7 @@ public final class RemoteLinks {
         List<IslandRegistry.PIsland> partners = all.length == 0 ? List.of() : partners(island, all);
         if (partners.isEmpty()) {
             if (island.linkedPartners.length != 0) island.linkedPartners = NO_ISLANDS;
+            if (island.linkWaitSince != 0L) island.linkWaitSince = 0L;
             return true;
         }
         long now = System.nanoTime();
@@ -138,10 +157,36 @@ public final class RemoteLinks {
                     return false;
                 }
             }
-            island.linkWaitSince = 0L;
+        }
+        synchronized (TABLE) {
+            // Unrelated storage networks may change on every attempt.
+            Link[] current = links;
+            if (current != all && componentChanged(island, partners, all, current)) {
+                if (waits && island.linkWaitSince != 0L) island.linkWaitSeen = now;
+                return false;
+            }
         }
         island.linkedPartners = partners.toArray(NO_ISLANDS);
+        island.linkWaitSince = 0L;
         return true;
+    }
+
+    private static boolean componentChanged(IslandRegistry.PIsland source, List<IslandRegistry.PIsland> checked,
+                                            Link[] before, Link[] after) {
+        // Removal preserves order and new links append. Even a replacement with identical ends can
+        // hide a gap during which a checked partner restarted without seeing our claim.
+        int kept = 0;
+        for (Link link : before) {
+            if (kept < after.length && after[kept] == link) kept++;
+        }
+        for (int i = kept; i < after.length; i++) {
+            var user = after[i].user.owner();
+            var target = after[i].target.owner();
+            if (user == source || target == source || checked.contains(user) || checked.contains(target)) return true;
+        }
+        if (kept == before.length) return false;
+        var remaining = partners(source, after);
+        return remaining.size() != checked.size() || !remaining.containsAll(checked);
     }
 
     // Fairness: without it, an island that is always behind would never let its partner start.
@@ -153,6 +198,11 @@ public final class RemoteLinks {
     }
 
     static boolean excludes(IslandRegistry.PIsland island, IslandRegistry.PIsland other) {
+        return island.linkedUnit && lastAdmissionCovered(island, other);
+    }
+
+    /** Main predicts the next player venue between units; a worker must first win a fresh admission. */
+    static boolean lastAdmissionCovered(IslandRegistry.PIsland island, IslandRegistry.PIsland other) {
         for (IslandRegistry.PIsland partner : island.linkedPartners) {
             if (partner == other) return true;
         }
@@ -181,27 +231,28 @@ public final class RemoteLinks {
         return found;
     }
 
-    private static void age(IslandRegistry.PIsland source, Link[] all) {
-        for (Link link : all) {
+    private static void age(IslandRegistry.PIsland source) {
+        for (Link link : links) {
             IslandRegistry.PIsland user = link.user.owner();
             if (user != source && user != null) continue;
-            int idle = link.idleUnits + 1;
-            link.idleUnits = idle;
-            if (idle > KEEP_UNITS) remove(link);
+            synchronized (TABLE) {
+                // Another level may have repopulated an orphan since the lookup above.
+                if (user == null ? link.user.owner() != null : link.lastUse == source.logicalTick) continue;
+                if (++link.idleUnits > KEEP_UNITS) remove(link);
+            }
         }
     }
 
     static void link(End user, End target) {
         if (user == null || target == null) return;
-        Link known = find(links, user, target);
-        if (known != null) {
-            known.idleUnits = 0;
-            return;
-        }
         boolean log;
         synchronized (TABLE) {
             Link[] old = links;
-            if (find(old, user, target) != null) return;
+            Link known = find(old, user, target);
+            if (known != null) {
+                known.renew();
+                return;
+            }
             Link[] next = Arrays.copyOf(old, old.length + 1);
             next[old.length] = new Link(user, target);
             links = next;
@@ -222,11 +273,9 @@ public final class RemoteLinks {
     }
 
     private static void remove(Link gone) {
-        synchronized (TABLE) {
-            Link[] old = links;
-            Link[] next = Arrays.stream(old).filter(link -> link != gone).toArray(Link[]::new);
-            if (next.length != old.length) links = next.length == 0 ? NO_LINKS : next;
-        }
+        Link[] old = links;
+        Link[] next = Arrays.stream(old).filter(link -> link != gone).toArray(Link[]::new);
+        if (next.length != old.length) links = next.length == 0 ? NO_LINKS : next;
     }
 
     static void clear() {

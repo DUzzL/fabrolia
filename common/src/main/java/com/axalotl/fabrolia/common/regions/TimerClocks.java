@@ -180,11 +180,15 @@ public final class TimerClocks {
             original.call(output);
             return;
         }
+        VillagerTimerAccessor villager = timers instanceof VillagerTimerAccessor access ? access : null;
+        boolean gossipOriginHitsZero = villager != null && villager.fabrolia$lastGossipDecayTime() == -delta;
         timers.fabrolia$shiftTimers(delta, true);
         try {
             original.call(output);
         } finally {
             timers.fabrolia$shiftTimers(-delta, false);
+            // The disk sentinel cannot represent an elapsed interval starting at 0.
+            if (gossipOriginHitsZero) villager.fabrolia$setLastGossipDecayTime(-delta);
         }
     }
 
@@ -264,7 +268,12 @@ public final class TimerClocks {
         if (e instanceof Villager v) {
             VillagerTimerAccessor a = (VillagerTimerAccessor) (Object) v;
             a.fabrolia$setLastRestockGameTime(shift(a.fabrolia$lastRestockGameTime(), d, 0L, clamp));
-            a.fabrolia$setLastGossipDecayTime(shift(a.fabrolia$lastGossipDecayTime(), d, 0L, clamp));
+            long origin = a.fabrolia$lastGossipDecayTime();
+            if (origin != 0L) {
+                long moved = origin + d;
+                // Negative origins are valid; only 0 means the interval has not started.
+                a.fabrolia$setLastGossipDecayTime(moved == 0L ? 1L : moved);
+            }
             a.fabrolia$setLastGossipTime(shift(a.fabrolia$lastGossipTime(), d, 0L, clamp));
         }
         if (e instanceof Camel c) {

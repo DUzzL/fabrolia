@@ -88,6 +88,8 @@ public final class IslandCommands {
         ModCall modCall;
         /** Immutable after queue: request a fence lease ({@link #leaseCandidate}). */
         boolean wantsLease;
+        /** Only a synchronous waiter lends its collected ticks, through either the queue or an open lease. */
+        IslandScheduledTicks.SliceExecution<?> scheduledSlice;
         /** Coordinator moved on without this body; Main only completes the receipt. */
         private boolean takenBack;
 
@@ -504,6 +506,7 @@ public final class IslandCommands {
                                        Invocation inv, BooleanSupplier body, String lane) {
         CommandState.beforeIslandPark();
         PlayerTickOrder.noteRouted(owner, inv);
+        inv.scheduledSlice = IslandScheduledTicks.CURRENT_SLICE.get();
         LockCircle.Watch locks = inv.returnable ? new LockCircle.Watch() : null;
         Lease lease = LEASE;
         if (lease != null && lease.owner == owner
@@ -1440,7 +1443,9 @@ public final class IslandCommands {
         IslandRegistry.PIsland routedOwner = rc.waiter != null ? rc.owner : null;
         IslandRegistry.PIsland outerRoutedOwner = IslandBlockEvents.enterRoutedBody(routedOwner);
         var packet = MainPacketBlockCorrections.suspend();
+        var outerSlice = IslandScheduledTicks.CURRENT_SLICE.get();
         try {
+            IslandScheduledTicks.CURRENT_SLICE.set(rc.inv.scheduledSlice);
             rc.inv.result = IslandClock.callWithRoutedOwnerTime(rc.ownerTime, rc.beforeTick, rc.body) ? 1 : 0;
         } catch (Throwable t) {
             Throwable failure = publishFatalPreserving(t);
@@ -1448,6 +1453,7 @@ public final class IslandCommands {
             RegionScheduler.throwWorkerFailureIfAny();
             FailStops.<RuntimeException>rethrow(failure);
         } finally {
+            IslandScheduledTicks.CURRENT_SLICE.set(outerSlice);
             MainPacketBlockCorrections.restore(packet);
             IslandBlockEvents.exitRoutedBody(outerRoutedOwner);
         }
@@ -1939,6 +1945,14 @@ public final class IslandCommands {
         return !MAIN_HELD.isEmpty();
     }
 
+    /** Main took {@code owner}'s claim by hand: its fences and claims must not wait for it. No-op off Main. */
+    static void noteMainHeld(IslandRegistry.PIsland owner, boolean held) {
+        var server = RegionScheduler.getServer();
+        if (server == null || !RegionalPlayerEntityTicksV2.isPhysicalServerThread(server)) return;
+        if (held) MAIN_HELD.add(owner);
+        else MAIN_HELD.remove(owner);
+    }
+
     /**
      * Thread-owned capability for scheduled-function timer callbacks at {@code TimerQueue.tick ->
      * TimerCallback.handle}, where no caller monitor is held so the function may take an unbounded
@@ -1977,13 +1991,13 @@ public final class IslandCommands {
     static final long FENCE_PUMP_MAX_NANOS = 2_000_000L;
 
     /**
-     * Services level chunk executors round-robin during Main claim spins so a worker parked on a
+     * Services ticket requests and level chunk executors during Main claim spins so a worker parked on a
      * main-serviced chunk load while holding its island claim cannot ABBA-deadlock with Main.
      * Bounded by {@link #FENCE_PUMP_MAX_TASKS}/{@link #FENCE_PUMP_MAX_NANOS}; never pumps
      * {@code MinecraftServer.pollTask}. Server-thread-only because {@code pollTask} runs distance
      * manager updates.
      *
-     * @return number of chunk-executor tasks run
+     * @return number of ticket and chunk-executor tasks run
      */
     public static int drainMainChunkServices() {
         var server = RegionScheduler.getServer();
@@ -2002,7 +2016,9 @@ public final class IslandCommands {
         int ran = 0;
         boolean progressed;
         do {
-            progressed = false;
+            progressed = RegionScheduler.pollMainTicketRequest();
+            if (progressed && (++ran >= FENCE_PUMP_MAX_TASKS
+                    || System.nanoTime() - startNanos >= FENCE_PUMP_MAX_NANOS)) return ran;
             for (ServerLevel lvl : levels) {
                 if (RegionScheduler.callSuccessBooleanIfHealthy(
                         () -> lvl.getChunkSource().mainThreadProcessor.pollTask())) {
@@ -2493,6 +2509,8 @@ public final class IslandCommands {
         if (!fenceWindowHeld()) return;
         RegionScheduler.runSuccessBodyIfHealthy(RegionScheduler::drainMainSafeNow);
         AdvancementBuffer.applyDeferred();
+        // A routed command can borrow a claim from a unit that precedes Main's chunk phase.
+        if (!inRoutedBatch()) RegionScheduler.settleDeferredVisibility();
     }
 
     /** True while a published global frame is only intent (not HELD). */

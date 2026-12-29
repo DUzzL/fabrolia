@@ -15,6 +15,7 @@ import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import net.minecraft.core.BlockPos;
 import net.minecraft.network.protocol.common.ServerboundCustomPayloadPacket;
+import net.minecraft.network.protocol.common.custom.CustomPacketPayload;
 import net.minecraft.network.protocol.game.*;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
@@ -34,7 +35,7 @@ import java.util.List;
  * already-claimed venue and never blocks on Main; raw Netty entry defers to vanilla requeue.
  */
 @Mixin(ServerGamePacketListenerImpl.class)
-public abstract class PlayerInteractionOwnerMixin {
+public abstract class PlayerInteractionOwnerMixin implements PlayerRemoteState.PayloadOwner {
 
     @Shadow public ServerPlayer player;
 
@@ -210,11 +211,16 @@ public abstract class PlayerInteractionOwnerMixin {
     /** Claim menu island for mod payloads while a container menu is open; others claim on demand via
      *  {@link ForeignMainWork}. */
     @WrapMethod(method = "handleCustomPayload")
-    private void fabrolia$ownMenuPayload(ServerboundCustomPayloadPacket packet, Operation<Void> original) {
+    private void fabrolia$guardPayload(ServerboundCustomPayloadPacket packet, Operation<Void> original) {
+        fabrolia$ownMenuPayload(packet.payload(), () -> original.call(packet));
+    }
+
+    @Override
+    public void fabrolia$ownMenuPayload(CustomPacketPayload payload, Runnable handler) {
         AsyncIslandPlayerTicks.runVanillaPacketBody(body -> {
             if (fabrolia$rawEntry() || this.player.containerMenu == this.player.inventoryMenu) body.run();
             else withMenuOwner(body);
-        }, () -> ForeignMainWork.runPacket(packet.payload(), this.player, () -> original.call(packet)));
+        }, () -> ForeignMainWork.runPacket(payload, this.player, handler));
     }
 
     /** Claim at the deferred main-thread sign write after async chat filtering, not in handleSignUpdate. */

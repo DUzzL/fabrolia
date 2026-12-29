@@ -26,8 +26,8 @@ import java.util.stream.Stream;
 
 /**
  * Scheduled-tick clock-domain engine over {@link FabroliaTickDomain}-tagged containers.
- * {@link #resolveNow} resolves a container's tagged clock (WALL, live registry, {@code islandLastL},
- * retained {@code FINAL_CLOCKS}) and fail-stops if unresolved. {@link #rebaseTo} shifts every trigger
+ * {@link #resolveNow} resolves a container's tagged clock (WALL, live or retired owner, retained
+ * {@code FINAL_CLOCKS}) and fail-stops if unresolved. {@link #rebaseTo} shifts every trigger
  * by {@code targetNow - tagNow} preserving type/pos/priority/sub-tick order and retags atomically
  * under the container monitor. {@link #collapseAllToWall} returns all island-tagged containers to
  * WALL before shutdown/async-off teardown so saves pack accurate remaining delays.
@@ -57,11 +57,13 @@ public final class TickDomains {
     /** Snapshot live and retired island clocks before {@code active=false} takes effect. */
     public static void retainFinalClocks(Collection<RegionizedServer> levels) {
         for (RegionizedServer rs : levels) {
-            Long2LongOpenHashMap m = new Long2LongOpenHashMap();
-            synchronized (rs.islandLastL) {
-                m.putAll(rs.islandLastL);
+            IslandRegistry registry = rs.islandRegistry();
+            var live = registry.identitySnapshot();
+            Long2LongOpenHashMap m;
+            synchronized (registry.retiredClocks) {
+                m = new Long2LongOpenHashMap(registry.retiredClocks);
             }
-            for (IslandRegistry.PIsland p : rs.islandRegistry().islands()) {
+            for (IslandRegistry.PIsland p : live) {
                 m.put(p.id, p.logicalTick);
             }
             FINAL_CLOCKS.put(rs.level, m);
@@ -99,24 +101,24 @@ public final class TickDomains {
         throw new IllegalStateException("unresolved scheduled-tick slice clock island#" + island);
     }
 
-    /** Resolution order: WALL, live registry, islandLastL, FINAL_CLOCKS; MIN_VALUE if unresolved. */
+    /** Resolution order: WALL, live owner, retired clock, FINAL_CLOCKS; MIN_VALUE if unresolved. */
     private static long probeNow(ServerLevel level, long id) {
         if (id == FabroliaTickDomain.WALL) {
             return wallNow(level);
         }
         RegionizedServer rs = RegionScheduler.forLevel(level);
         if (rs != null) {
-            for (IslandRegistry.PIsland p : rs.islandRegistry().islands()) {
+            IslandRegistry registry = rs.islandRegistry();
+            for (IslandRegistry.PIsland p : registry.identitySnapshot()) {
                 if (p.id == id) {
-                    return p.domain != null
+                    return !p.retired && p.domain != null
                             ? VibrationDomains.domainNow(p.logicalTick, p.domain.unitGameTime)
                             : p.logicalTick;
                 }
             }
-            synchronized (rs.islandLastL) {
-                if (rs.islandLastL.containsKey(id)) {
-                    return rs.islandLastL.get(id);
-                }
+            synchronized (registry.retiredClocks) {
+                long retired = registry.retiredClocks.get(id);
+                if (retired != Long.MIN_VALUE) return retired;
             }
         }
         // Shutdown window or pre-existing id: fall back to retained final-clock snapshot.
@@ -461,16 +463,22 @@ public final class TickDomains {
             return wall; // proto/worldgen chunks: vanilla wall semantics
         }
         long saveChunkKey = chunk.getPos().pack();
+        var tag = (FabroliaTickDomain) (Object) c;
+        long b = tag.fabrolia$domainIsland();
+        long basis = resolveNow(level, c, saveChunkKey, "block");
+        // The packet's island has a candidate tick but has not advanced yet. Peers can already be there.
+        var sender = IslandClock.mainBeforeTick() ? IslandBlockEvents.routedOwner() : null;
+        if (sender != null && sender.level == level && sender.id == b && sender.gen == tag.fabrolia$domainGen()) {
+            basis = IslandClock.routedOwnerTime();
+        }
         var ft = chunk.getFluidTicks();
         if (ft instanceof LevelChunkTicks<?> fc) {
-            long b = ((FabroliaTickDomain) (Object) c).fabrolia$domainIsland();
             long f = ((FabroliaTickDomain) (Object) fc).fabrolia$domainIsland();
             if (b != f) {
-                long bNow = resolveNow(level, c, saveChunkKey, "block");
                 LevelTicksIslandAccess<?> fa = (LevelTicksIslandAccess<?>) level.getFluidTicks();
                 fa.fabrolia$tickStripes().lock(saveChunkKey);
                 try {
-                    rebaseTo(level, fc, b, ((FabroliaTickDomain) (Object) c).fabrolia$domainGen(), bNow);
+                    rebaseTo(level, fc, b, tag.fabrolia$domainGen(), basis);
                 } finally {
                     fa.fabrolia$tickStripes().unlock(saveChunkKey);
                 }
@@ -479,8 +487,6 @@ public final class TickDomains {
                         chunk.getPos(), b, f);
             }
         }
-        long now = resolveNow(level, c, saveChunkKey, "block");
-        long basis = now;
         fabrolia$warnDelayOverflow(level, c, basis, "block");
         if (ft instanceof LevelChunkTicks<?> fscan) {
             fabrolia$warnDelayOverflow(level, fscan, basis, "fluid");

@@ -120,10 +120,13 @@ final class FunctionPlanFixture implements FunctionPlanner.Sources {
         }
     }
 
-    /** A datapack advancement that functions name (its body is irrelevant to plans). */
     FunctionPlanFixture advancement(String id) {
+        return advancement(id, AdvancementRewards.EMPTY);
+    }
+
+    FunctionPlanFixture advancement(String id, AdvancementRewards reward) {
         Registry.register(advancements, ResourceKey.create(Registries.ADVANCEMENT, Identifier.parse(id)),
-                new Advancement(Optional.empty(), Optional.empty(), AdvancementRewards.EMPTY,
+                new Advancement(Optional.empty(), Optional.empty(), reward,
                         Map.of(), AdvancementRequirements.EMPTY, false));
         return this;
     }
@@ -221,8 +224,11 @@ final class FunctionPlanFixture implements FunctionPlanner.Sources {
         return tags.get(id);
     }
 
+    int predicateLookups;
+
     @Override
     public JsonElement predicate(String id) {
+        predicateLookups++;
         return predicates.get(id);
     }
 

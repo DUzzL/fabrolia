@@ -12,6 +12,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -190,6 +191,48 @@ class AsyncSaveWriterTest {
         writer.await(next);
         assertEquals(List.of("next"), written);
         assertFalse(fatal.size() > 1);
+    }
+
+    @Test
+    void shutdownWaitsForTheFailedWriteToPublishItsFailure() throws Exception {
+        ManualExecutor executor = new ManualExecutor();
+        CountDownLatch publishing = new CountDownLatch(1);
+        CountDownLatch publish = new CountDownLatch(1);
+        AtomicReference<Throwable> reported = new AtomicReference<>();
+        AsyncSaveWriter writer = new AsyncSaveWriter(1, failure -> {
+            publishing.countDown();
+            try {
+                if (!publish.await(10, TimeUnit.SECONDS)) throw new AssertionError("publication not released");
+            } catch (InterruptedException interrupted) {
+                throw new AssertionError(interrupted);
+            }
+            reported.set(failure);
+        }, executor);
+        var boom = new IllegalStateException("encode failed");
+        writer.submit(file("p"), () -> { throw boom; });
+        Thread writing = Thread.ofPlatform().daemon().start(executor::runAll);
+        var shutdown = new FutureTask<>(() -> {
+            var failure = assertThrows(IllegalStateException.class, writer::awaitAll);
+            assertSame(failure, reported.get(), "shutdown observed an unpublished failure");
+            return failure;
+        });
+        Thread stopping = Thread.ofPlatform().daemon().unstarted(shutdown);
+        try {
+            assertTrue(publishing.await(5, TimeUnit.SECONDS));
+            stopping.start();
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (!shutdown.isDone() && stopping.getState() != Thread.State.TIMED_WAITING
+                    && System.nanoTime() < deadline) {
+                LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(1));
+            }
+            assertFalse(shutdown.isDone(), "shutdown completed while the writer still owed fatal publication");
+            assertEquals(Thread.State.TIMED_WAITING, stopping.getState(), "shutdown did not reach the barrier");
+        } finally {
+            publish.countDown();
+            writing.join(5_000);
+            stopping.join(5_000);
+        }
+        assertSame(boom, shutdown.get(5, TimeUnit.SECONDS));
     }
 
     @Test

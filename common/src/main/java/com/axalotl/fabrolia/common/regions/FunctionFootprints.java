@@ -90,10 +90,9 @@ final class FunctionFootprints {
          * Returns why the line cannot run island-by-island without changing cross-island effects, or null.
          */
         String dependsOnItself(Set<Key> scratch) {
-            // The blocks beside an entity are not those at a fixed place, and code nobody can look into says nothing.
+            // Nearby blocks are distinct from fixed blocks. An opaque call can change any selector.
             Set<Key> ignored = new HashSet<>(scratch);
             ignored.add(BLOCK);
-            ignored.add(Key.EVERYTHING);
             for (int i = 0; i < conditions.size(); i++) {
                 FunctionFootprint condition = conditions.get(i);
                 if (sameBlocks(condition, command)) return "it changes blocks that both its condition and its command use";
@@ -305,7 +304,10 @@ final class FunctionFootprints {
                 FunctionIR.Node operation = command.arg("operation");
                 if (lits.get(2).equals("set")) {
                     addFake(command.arg("targets"), command.arg("objective"));
-                } else if (operation != null && operation.text().equals("=")) {
+                } else if (operation != null && operation.text().equals("=")
+                        && textOf(command.arg("source")).startsWith("#")
+                        && textOf(command.arg("sourceObjective")).equals(textOf(command.arg("targetObjective")))) {
+                    // An empty selector or missing source objective leaves the old target intact.
                     addFake(command.arg("targets"), command.arg("targetObjective"));
                 }
             }
@@ -899,7 +901,7 @@ final class FunctionFootprints {
     /** What a predicate looks at, by the words of its JSON. {@link FunctionPredicateEffects} knows its scores. */
     private void predicate(String id, Place at, FunctionFootprint f) {
         FunctionEffects known = new FunctionEffects();
-        FunctionPredicateEffects.classify(id, sources::predicate, false, true, known, id);
+        FunctionPredicateEffects.classify(id, sources::predicate, false, true, false, known, id);
         if (known.isGlobal()) {
             f.read(false, ANY, ANY);
             return;

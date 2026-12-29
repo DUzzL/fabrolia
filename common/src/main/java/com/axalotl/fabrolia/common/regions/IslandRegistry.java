@@ -12,11 +12,11 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.raid.Raid;
 import net.minecraft.world.level.BlockEventData;
 import net.minecraft.world.level.block.entity.BlockEntity;
-import net.minecraft.world.level.block.entity.TickingBlockEntity;
 
 import java.time.Instant;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashSet;
 import java.util.List;
@@ -50,7 +50,23 @@ public final class IslandRegistry {
 
     public static final class PIsland {
         public final long id;
-        public final LongOpenHashSet cells = new LongOpenHashSet(8);
+        /** Main replaces the core membership; unclaimed readers may finish using the previous set. */
+        public volatile LongOpenHashSet cells = new LongOpenHashSet(8);
+        private long[] publishedBfsOrder;
+
+        private void publishCells(LongArrayList bfs) {
+            long[] previous = publishedBfsOrder;
+            if (previous != null && Arrays.equals(previous, 0, previous.length, bfs.elements(), 0, bfs.size())) {
+                return;
+            }
+            // Chunk passes consume hash encounter order, including the survivor's prior capacity.
+            LongOpenHashSet next = cells.clone();
+            next.clear();
+            for (int i = 0; i < bfs.size(); i++) next.add(bfs.getLong(i));
+            // Growth may rehash collisions in a different order from the next refill at full capacity.
+            publishedBfsOrder = bfs.size() > cells.size() ? null : bfs.toLongArray();
+            cells = next;
+        }
         /** Logical tick (shadow in sync mode, real in async mode; single writer, volatile for readers). */
         public volatile long logicalTick;
         public volatile long lagNanos;
@@ -74,7 +90,7 @@ public final class IslandRegistry {
         /** Scheduling timeline following this identity through merges/splits. */
         final EpochDomain domain = new EpochDomain();
         /** BEs registered mid-unit (under LevelMixin's registration lock), ticked same tick. Guarded by itself. */
-        final ArrayList<TickingBlockEntity> pendingUnitBes = new ArrayList<>(4);
+        final ArrayList<RegionizedServer.PendingBeAdd> pendingUnitBes = new ArrayList<>(4);
 
         public record StampedEvent(BlockEventData ev, long gen) {}
 
@@ -153,14 +169,14 @@ public final class IslandRegistry {
             return eventWave;
         }
 
-        ArrayList<BlockEventData> takeCapturedBlockEvents() {
+        ArrayList<StampedEvent> takeHeldBlockEvents() {
             synchronized (pendingBlockEvents) {
                 waveRemaining = 0;
                 eventWave = 0;
                 if (unitBlockEvents.isEmpty()) return null;
-                var out = new ArrayList<>(unitBlockEvents);
+                nextUnitEvents.addAll(unitBlockEvents);
                 unitBlockEvents.clear();
-                return out;
+                return takeAllStampedEvents(logicalTick + 1);
             }
         }
 
@@ -223,7 +239,7 @@ public final class IslandRegistry {
         }
 
         /** Coordinator-only: fresh BEs waiting for Main's {@code beCells} fold so fast islands still tick them. */
-        final ArrayList<TickingBlockEntity> carryBes = new ArrayList<>(4);
+        final ArrayList<RegionizedServer.PendingBeAdd> carryBes = new ArrayList<>(4);
 
         /** NeoForge fresh block entities loaded ({@code onLoad}) at the head of this island's BE phase. */
         final ConcurrentLinkedQueue<BlockEntity> freshBlockEntities = FreshBlockEntities.newQueue();
@@ -231,12 +247,11 @@ public final class IslandRegistry {
         /** Light updates queued for the end of this island's tick. */
         final OwedLight light = new OwedLight();
 
-        ArrayList<TickingBlockEntity> drainPendingUnitBes() {
+        void foldPendingUnitBes() {
             synchronized (pendingUnitBes) {
-                if (pendingUnitBes.isEmpty()) return null;
-                ArrayList<TickingBlockEntity> out = new ArrayList<>(pendingUnitBes);
+                if (pendingUnitBes.isEmpty()) return;
+                carryBes.addAll(pendingUnitBes);
                 pendingUnitBes.clear();
-                return out;
             }
         }
 
@@ -244,11 +259,13 @@ public final class IslandRegistry {
          * At a rebuild, with this island quiescent: every fresh BE that no cell pass has seen yet, in registration order.
          * Left behind, a moving piston in a retired or split island would miss a tick until Main folds it.
          */
-        void takeFreshBes(List<TickingBlockEntity> out) {
+        void takeFreshBes(List<RegionizedServer.PendingBeAdd> out) {
             out.addAll(carryBes);
             carryBes.clear();
-            ArrayList<TickingBlockEntity> pending = drainPendingUnitBes();
-            if (pending != null) out.addAll(pending);
+            synchronized (pendingUnitBes) {
+                out.addAll(pendingUnitBes);
+                pendingUnitBes.clear();
+            }
         }
 
         /** Chunk keys whose packet snapshot the unit builds at its end, under its claim: Main waits for no packet. */
@@ -298,8 +315,8 @@ public final class IslandRegistry {
             return claimInterestAnnounced() || statusClaimWanted || mainSyncWanted || mainTrackingWanted;
         }
 
-        /** Per-island mod state maps ({@link IslandModState}), keyed by field name. */
-        final Map<String, Map<Object, Object>> modState = new ConcurrentHashMap<>(4);
+        /** Fabric factory maps by destination level, plus the NeoForge factory's single map. */
+        final Map<Object, Map<Object, Object>> modState = new ConcurrentHashMap<>(4);
         public volatile long chainedUnits;
 
         /** Monotonic creation generation (ids can be reused, gen never is). */
@@ -504,8 +521,9 @@ public final class IslandRegistry {
         /** Another unit reserved this idle island for a container window; callers must still verify the claim. */
         volatile PIsland containerClaimSource;
 
-        /** {@link RemoteLinks}: partner islands blocked from starting while this unit runs. */
+        /** Last admission predicts the next player venue; only a live unit can use the grant. */
         volatile PIsland[] linkedPartners = RemoteLinks.NO_ISLANDS;
+        volatile boolean linkedUnit;
         /** {@link RemoteLinks}: {@code nanoTime} of first refusal since last unit (0: none) and latest refusal. */
         volatile long linkWaitSince;
         volatile long linkWaitSeen;
@@ -524,6 +542,12 @@ public final class IslandRegistry {
 
         /** Owning level (set by RegionizedServer at domain assignment). */
         volatile ServerLevel level;
+        private boolean publishedTickDomain;
+
+        void bindTickDomain(ServerLevel level) {
+            this.level = level;
+            publishedTickDomain = true;
+        }
 
         public ServerLevel domainLevel() {
             return level;
@@ -602,7 +626,12 @@ public final class IslandRegistry {
     final OwedLight lightOfEndedIslands = new OwedLight();
     /** Light updates queued for a server-thread-only light engine. */
     final OwedLight lightForMain = new OwedLight();
-    { cellToIsland.defaultReturnValue(-1L); }
+    /** Final clocks for tags that outlive their owner; guarded by this map's monitor. */
+    final Long2LongOpenHashMap retiredClocks = new Long2LongOpenHashMap();
+    {
+        cellToIsland.defaultReturnValue(-1L);
+        retiredClocks.defaultReturnValue(Long.MIN_VALUE);
+    }
     private final Long2ObjectOpenHashMap<PIsland> islands = new Long2ObjectOpenHashMap<>();
     private final ArrayDeque<IslandEvent> events = new ArrayDeque<>(128);
     private long lastAdvanceGameTime = Long.MIN_VALUE;
@@ -672,10 +701,8 @@ public final class IslandRegistry {
             LongArrayList bfs = bfsIslands.get(i);
             Long2LongOpenHashMap votes = new Long2LongOpenHashMap();
             votes.defaultReturnValue(0);
-            LongOpenHashSet cells = new LongOpenHashSet(bfs.size());
             for (int m = 0; m < bfs.size(); m++) {
                 long cell = bfs.getLong(m);
-                cells.add(cell);
                 long prior = cellToIsland.get(cell);
                 if (prior >= 0) votes.addTo(prior, 1);
             }
@@ -706,7 +733,7 @@ public final class IslandRegistry {
                 BirthClock.noteBirth(birthLead);
                 if (ClockTrace.ENABLED) ClockTrace.birth(String.valueOf(dim), best, gameTime, birthLead);
                 if (restarted < 0) {
-                    logEvent(gameTime, "BORN", best, new long[0], cells.size(), "new populated area");
+                    logEvent(gameTime, "BORN", best, new long[0], bfs.size(), "new populated area");
                 } else {
                     // New identity moves timers onto the new clock via assignDomain, preserving delays.
                     PIsland from = islands.get(restarted);
@@ -714,7 +741,7 @@ public final class IslandRegistry {
                     born.alias = from.alias;
                     born.backlogSkippedNanos = from.backlogSkippedNanos;
                     born.domain.adoptTickIdentityFrom(from.domain);
-                    logEvent(gameTime, "RESTART", best, contributors.toLongArray(), cells.size(),
+                    logEvent(gameTime, "RESTART", best, contributors.toLongArray(), bfs.size(),
                             "clock back on the server's tick");
                 }
             } else if (contributors.size() > 1) {
@@ -729,7 +756,7 @@ public final class IslandRegistry {
                         CouplingGroups.noteMergeClock(survivor.logicalTick - gone.logicalTick);
                     }
                 }
-                logEvent(gameTime, "MERGE", best, merged, cells.size(), "cell adjacency (≤2-cell gap closed)");
+                logEvent(gameTime, "MERGE", best, merged, bfs.size(), "cell adjacency (≤2-cell gap closed)");
             }
             chosen[i] = best;
         }
@@ -785,25 +812,28 @@ public final class IslandRegistry {
                 p = new PIsland(id, gameTime);
                 islands.put(id, p);
             }
-            p.cells.clear();
-            for (int m = 0; m < bfsIslands.get(i).size(); m++) {
-                long cell = bfsIslands.get(i).getLong(m);
-                p.cells.add(cell);
-                cellToIsland.put(cell, id);
-            }
+            LongArrayList bfs = bfsIslands.get(i);
+            p.publishCells(bfs);
+            for (int m = 0; m < bfs.size(); m++) cellToIsland.put(bfs.getLong(m), id);
         }
         var it = islands.long2ObjectEntrySet().fastIterator();
         while (it.hasNext()) {
             var e = it.next();
             if (!live.contains(e.getLongKey())) {
-                logEvent(gameTime, "RETIRE", e.getLongKey(), new long[0],
-                        e.getValue().cells.size(), "no populated cells left");
-                synchronized (e.getValue().pendingIslandTasks) {
-                    e.getValue().retiredWallTime = gameTime;
-                    e.getValue().retired = true;
+                PIsland retired = e.getValue();
+                if (retired.publishedTickDomain) {
+                    synchronized (retiredClocks) {
+                        retiredClocks.put(retired.id, retired.logicalTick);
+                    }
                 }
-                FreshBlockEntities.retire(e.getValue(), orphanFreshBlockEntities);
-                e.getValue().light.leaveTo(lightOfEndedIslands);
+                logEvent(gameTime, "RETIRE", retired.id, new long[0],
+                        retired.cells.size(), "no populated cells left");
+                synchronized (retired.pendingIslandTasks) {
+                    retired.retiredWallTime = gameTime;
+                    retired.retired = true;
+                }
+                FreshBlockEntities.retire(retired, orphanFreshBlockEntities);
+                retired.light.leaveTo(lightOfEndedIslands);
                 it.remove();
             }
         }

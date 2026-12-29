@@ -10,6 +10,8 @@ import net.minecraft.world.level.ChunkPos;
 
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.IdentityHashMap;
+import java.util.List;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.Predicate;
 
@@ -34,6 +36,10 @@ public final class IslandBlockEvents {
     /** Island whose routed command body runs on this thread (Main) while its coordinator is parked;
      *  its own-position posts join the open capture or next-unit stash instead of arriving one unit late. */
     private static final ThreadLocal<IslandRegistry.PIsland> ROUTED_OWNER = new ThreadLocal<>();
+
+    static IslandRegistry.PIsland routedOwner() {
+        return ROUTED_OWNER.get();
+    }
 
     static IslandRegistry.PIsland enterRoutedBody(IslandRegistry.PIsland owner) {
         IslandRegistry.PIsland previous = ROUTED_OWNER.get();
@@ -73,6 +79,7 @@ public final class IslandBlockEvents {
                 return true;
             }
         }
+        if (rs != null && rs.captureTopologyBlockEvent(ev)) return true;
         IslandRegistry.PIsland ctx = null;
         if (CAPTURING.get()) {
             ctx = CAPTURING_ISLAND.get();
@@ -116,7 +123,7 @@ public final class IslandBlockEvents {
         if (island != null) island.unitCaptureOpen = true;
     }
 
-    /** Ends capture and flushes any aborted-unit leftovers back to the shared set. */
+    /** A late scheduled HOLD leaves this head behind the previous unit's tail, not in Main's prefix. */
     public static void endUnitCapture(ServerLevel level) {
         IslandRegistry.PIsland island = CAPTURING_ISLAND.get();
         CAPTURING.set(Boolean.FALSE);
@@ -124,16 +131,9 @@ public final class IslandBlockEvents {
         if (island == null) return;
         BlockEventQueueAccess acc = (BlockEventQueueAccess) level;
         synchronized (acc.fabrolia$blockEventLock()) {
-            // Closed under the lock routed enqueues hold so no routed post joins after leftovers are taken.
             island.unitCaptureOpen = false;
-            ArrayList<BlockEventData> leftovers = island.takeCapturedBlockEvents();
-            if (leftovers != null) {
-                for (BlockEventData ev : leftovers) {
-                    if (acc.fabrolia$pendingBlockEventIdentities().contains(ev)) {
-                        acc.fabrolia$blockEvents().add(ev);
-                    }
-                }
-            }
+            var held = island.takeHeldBlockEvents();
+            if (held != null) restorePending(RegionScheduler.forLevel(level), held);
         }
     }
 
@@ -160,15 +160,48 @@ public final class IslandBlockEvents {
         return changed;
     }
 
-    /** Retains admission across topology transfers without resurrecting a cancelled event. */
-    public static void carryPendingEvent(ServerLevel level, IslandRegistry.PIsland owner,
-                                         IslandRegistry.PIsland.StampedEvent event) {
-        BlockEventQueueAccess acc = (BlockEventQueueAccess) level;
+    /** At a HOLD or a rebuild, transfer each owner's prefix in admission order, not source-queue order. */
+    static void restorePending(RegionizedServer rs, List<IslandRegistry.PIsland.StampedEvent> events) {
+        BlockEventQueueAccess acc = (BlockEventQueueAccess) rs.level;
         synchronized (acc.fabrolia$blockEventLock()) {
-            // Object identity distinguishes a cancelled admission from an equal event posted during carry.
-            if (acc.fabrolia$pendingBlockEventIdentities().get(event.ev()) != event.ev()) return;
-            if (owner == null) acc.fabrolia$blockEvents().add(event.ev());
-            else owner.stashStamped(event);
+            var pending = acc.fabrolia$pendingBlockEventIdentities();
+            var shared = acc.fabrolia$blockEvents();
+            // An equal repost is not the cancelled admission.
+            var carried = new IdentityHashMap<BlockEventData, IslandRegistry.PIsland.StampedEvent>(events.size());
+            for (var stamp : events) carried.put(stamp.ev(), stamp);
+            var through = new IdentityHashMap<IslandRegistry.PIsland, BlockEventData>();
+            for (var event : pending) {
+                if (carried.containsKey(event)) {
+                    through.put(rs.asyncActive ? rs.islandOwnerOfChunk(ChunkPos.pack(event.pos())) : null, event);
+                }
+            }
+            if (through.isEmpty()) return;
+            // A retiring island's events can precede entries already in Main's queue.
+            var global = through.containsKey(null) ? new ArrayList<BlockEventData>() : null;
+            for (var event : pending) {
+                var stamp = carried.get(event);
+                if (stamp == null && !shared.contains(event)) continue;
+                var owner = rs.asyncActive ? rs.islandOwnerOfChunk(ChunkPos.pack(event.pos())) : null;
+                var tail = through.get(owner);
+                if (owner == null || tail == null) {
+                    if (global != null) global.add(event);
+                    continue;
+                }
+                if (stamp == null) {
+                    shared.remove(event);
+                    owner.stashBlockEvent(event, rs.level.getGameTime());
+                } else {
+                    owner.stashStamped(stamp);
+                }
+                if (event == tail) {
+                    through.remove(owner);
+                    if (through.isEmpty()) break;
+                }
+            }
+            if (global != null) {
+                shared.clear();
+                shared.addAll(global);
+            }
         }
     }
 

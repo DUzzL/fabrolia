@@ -2,6 +2,7 @@ package com.axalotl.fabrolia.common.mixin.utils;
 
 import com.axalotl.fabrolia.common.compat.ForeignTickHandlers;
 import com.axalotl.fabrolia.common.compat.ModSharedState;
+import com.axalotl.fabrolia.common.compat.OtherModOptions;
 import com.axalotl.fabrolia.common.utils.C2meRegionalHolderCompatibility;
 import com.axalotl.fabrolia.common.utils.ProximityRosterTransform;
 import com.axalotl.fabrolia.common.utils.RandomTickSequence;
@@ -113,6 +114,10 @@ public class SynchronisePlugin implements IMixinConfigPlugin {
 
     @Override
     public boolean shouldApplyMixin(String targetClassName, String mixinClassName) {
+        if (mixinClassName.equals("com.axalotl.fabrolia.common.mixin.server.ModernFixHolderMixin")) {
+            return MixinCanceller.modLoaded("modernfix")
+                    && OtherModOptions.modernFixPublishesFullEarly(MixinCanceller.modLoaded("neoforge"));
+        }
         if (mixinClassName.startsWith(VMP_MIXIN_PREFIX)) {
             if (vmpLoaded == null) {
                 vmpLoaded = MixinCanceller.modLoaded("vmp");
@@ -131,6 +136,10 @@ public class SynchronisePlugin implements IMixinConfigPlugin {
         }
         if (mixinClassName.startsWith(MOD_COMPAT_MIXIN_PREFIX)) {
             return ModSharedState.wants(targetClassName, MixinCanceller::modLoaded, SynchronisePlugin::classExists);
+        }
+        if (mixinClassName.endsWith(".c2me.FabroliaC2meBlockTickingMixin")
+                || mixinClassName.endsWith(".lithium.FabroliaLithiumBlockTickingMixin")) {
+            return MixinCanceller.modLoaded("c2me-rewrites-chunk-system");
         }
         if (mixinClassName.endsWith(".c2me.FabroliaC2meRegionalHolderProbeMixin")
                 || mixinClassName.endsWith(".c2me.FabroliaC2meRegionalHolderProviderMixin")) {

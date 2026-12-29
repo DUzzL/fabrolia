@@ -17,6 +17,10 @@ public final class IslandPairingQueue<K, V> extends Reference2ReferenceLinkedOpe
         super(expected);
     }
 
+    public V peekFirst() {
+        return first < 0 ? null : value[first];
+    }
+
     /** Snapshot the attempt budget, never the contents: callbacks can change the FIFO. */
     public int beginDrain() {
         return drainDemand = size();

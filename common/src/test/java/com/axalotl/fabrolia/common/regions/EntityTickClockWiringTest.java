@@ -22,10 +22,10 @@ class EntityTickClockWiringTest {
         String guarded = section(processor, "private static void tickVanillaGuarded(",
                 "private static final Runnable NO_METRIC_COMMIT");
         assertEquals(2, occurrences(guarded, "System.nanoTime()"));
-        int recording = guarded.indexOf("boolean recording = RECORDING_TICKS_LEFT.get() > 0;");
-        int start = guarded.indexOf("long start = recording ? System.nanoTime() : 0L;");
+        int recording = guarded.indexOf("TickStats.Recording recording = TickStats.currentRecording();");
+        int start = guarded.indexOf("long start = recording == null ? 0L : System.nanoTime();");
         int body = guarded.indexOf("guardedBody.run();");
-        int metric = guarded.indexOf("if (recording && RECORDING_TICKS_LEFT.get() > 0) {");
+        int metric = guarded.indexOf("if (recording != null && TickStats.currentRecording() == recording) {");
         int end = guarded.indexOf("System.nanoTime() - start", metric);
         assertTrue(recording >= 0 && start > recording && body > start && metric > body
                         && end > metric,

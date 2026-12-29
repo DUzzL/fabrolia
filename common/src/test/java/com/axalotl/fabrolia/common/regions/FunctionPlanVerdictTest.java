@@ -1,8 +1,14 @@
 package com.axalotl.fabrolia.common.regions;
 
+import net.minecraft.advancements.AdvancementRewards;
+import net.minecraft.commands.CacheableFunction;
+import net.minecraft.core.HolderSet;
+import net.minecraft.resources.Identifier;
 import org.junit.jupiter.api.Test;
 
+import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 import static com.axalotl.fabrolia.common.regions.FunctionPlan.LineKind.ESCALATE;
 import static com.axalotl.fabrolia.common.regions.FunctionPlan.LineKind.GLOBAL;
@@ -30,6 +36,53 @@ class FunctionPlanVerdictTest {
     private static String dimension(String dim) {
         return "{\"type\":\"minecraft:entity_properties\",\"entity\":\"this\",\"predicate\":"
                 + "{\"location\":{\"dimension\":\"" + dim + "\"}}}";
+    }
+
+    @Test
+    void aCopiedPositionIsNotProofOfTheColumnLevel() {
+        FunctionPlanFixture pack = new FunctionPlanFixture()
+                .predicate("p:wet", IN_LIQUID)
+                .function("p:column", "execute positioned over world_surface run tag @s add seen")
+                .function("p:pulse", "execute positioned 0 0 0 positioned as @s run function p:column")
+                .reward("p:every_tick", "p:pulse")
+                .function("p:tick",
+                        "execute as @e[type=marker] positioned as @s positioned over world_surface run tag @s add seen",
+                        "execute as @e[type=marker] positioned as @s if predicate p:wet run tag @s add wet",
+                        "execute as @e[type=marker] positioned as @s run function p:column",
+                        "execute as @e[type=marker] positioned as @s at @s run function p:column",
+                        "execute as @e[type=marker] positioned as @s run tag @s add seen",
+                        "execute as @e[type=marker] at @s positioned as @s run function p:column",
+                        "execute as @e[type=marker] at @s positioned 0 0 0 positioned as @s run function p:column",
+                        "execute as @e[type=marker,distance=..48] positioned as @s run function p:column")
+                .tag("minecraft:tick", "p:tick");
+        FunctionPlan plan = pack.plan();
+        assertEquals(Map.of(1, ESCALATE, 2, ESCALATE, 3, ESCALATE, 4, PARTITION,
+                        5, PARTITION, 6, PARTITION, 7, PARTITION, 8, PARTITION),
+                FunctionPlanFixture.kinds(plan.tickRoots.getFirst()));
+        assertTrue(plan.ownerLocal(pack.fn("p:pulse")));
+    }
+
+    @Test
+    void aSharedCalleeIsNotReplannedForEachOffsetPath() {
+        int small = lookupsInBranchingPack(6);
+        int large = lookupsInBranchingPack(12);
+        assertTrue(large <= 2 * small, () -> "predicate lookups " + small + " -> " + large);
+    }
+
+    private static int lookupsInBranchingPack(int depth) {
+        FunctionPlanFixture pack = new FunctionPlanFixture()
+                .predicate("p:ground", ON_GROUND)
+                .function("p:tick", "execute as @e[type=marker] at @s run function p:f0")
+                .tag("minecraft:tick", "p:tick");
+        for (int i = 0; i < depth; i++) {
+            String step = java.math.BigDecimal.ONE.divide(java.math.BigDecimal.valueOf(2L << i)).toPlainString();
+            String next = " run function p:f" + (i + 1);
+            pack.function("p:f" + i, "execute if entity @s[tag=b" + i + "] positioned ~" + step + " ~ ~" + next,
+                    "execute unless entity @s[tag=b" + i + "]" + next);
+        }
+        pack.function("p:f" + depth, "execute if predicate p:ground run tag @s add seen");
+        assertTrue(pack.plan().tickRoots.getFirst().partitioned());
+        return pack.predicateLookups;
     }
 
     /** BACAP: #minecraft:tick root and its closure, rewards, the 1s timer. */
@@ -105,6 +158,35 @@ class FunctionPlanVerdictTest {
                 FunctionPlanFixture.kinds(root));
         assertTrue(root.lines().get(0).reason().contains("bac_eventhorizon"));
         assertTrue(root.lines().get(5).reason().contains("bac_divers_dozen_count"));
+    }
+
+    @Test
+    void aRewardCanFinishOnItsOwnerEvenWhenACallingTickLineMustWait() {
+        FunctionPlanFixture pack = new FunctionPlanFixture()
+                .advancement("p:child", new AdvancementRewards(0, HolderSet.empty(), List.of(),
+                        Optional.of(new CacheableFunction(Identifier.parse("p:apply")))))
+                .function("p:apply", "setblock 8 -63 24 emerald_block", "tag @s add done")
+                .function("p:grant", "advancement grant @s only p:child")
+                .reward("p:pulse", "p:grant")
+                .function("p:caller", "function p:grant", "execute if entity @s[tag=done] run tag @s add seen")
+                .function("p:tick", "execute as @a run function p:caller")
+                .tag("minecraft:tick", "p:tick");
+        FunctionPlan plan = pack.plan();
+        assertTrue(plan.ownerLocal(pack.fn("p:grant")), "the repeating parent must not miss the player's flush");
+        assertEquals(Map.of(1, ESCALATE), FunctionPlanFixture.kinds(plan.tickRoots.getFirst()));
+    }
+
+    @Test
+    void aTickRewardThatGrantsOnlyExperienceRunsBeforeThePlayerFlush() {
+        FunctionPlanFixture f = new FunctionPlanFixture()
+                .advancement("p:xp", new AdvancementRewards(5, HolderSet.empty(), List.of(), Optional.empty()))
+                .function("p:reward", "advancement grant @s only p:xp")
+                .reward("p:every_tick", "p:reward")
+                .function("p:tick", "execute as @a run function p:reward")
+                .tag("minecraft:tick", "p:tick");
+        FunctionPlan plan = f.plan();
+        assertTrue(plan.ownerLocal(f.fn("p:reward")), "the repeating trigger must not queue the completion");
+        assertEquals(Map.of(1, PARTITION), FunctionPlanFixture.kinds(plan.tickRoots.getFirst()));
     }
 
     @Test
@@ -229,6 +311,15 @@ class FunctionPlanVerdictTest {
     }
 
     @Test
+    void aLiteralUuidCanResolveToAnEntityOnAnotherIsland() {
+        FunctionPlan plan = new FunctionPlanFixture()
+                .function("pack:copy", "execute as @e[type=marker,tag=copy] run scoreboard players operation "
+                        + "@s dst = 00000000-0000-0000-0000-000000000001 src")
+                .tag("minecraft:tick", "pack:copy").plan();
+        assertEquals(Map.of(1, ESCALATE), FunctionPlanFixture.kinds(plan.tickRoots.getFirst()));
+    }
+
+    @Test
     void rootGlobalLinesKeepTheRootMainResident() {
         FunctionPlanFixture f = new FunctionPlanFixture()
                 .function("pack:tick",
@@ -253,6 +344,17 @@ class FunctionPlanVerdictTest {
         assertEquals(GLOBAL, plan.tickRoots.get(3).lines().getFirst().kind(), "limit needs a global view");
         assertEquals(ESCALATE, plan.tickRoots.get(4).lines().getFirst().kind(), "@e in a body");
         assertEquals(GLOBAL, plan.tickRoots.get(5).lines().getFirst().kind(), "player NBT");
+    }
+
+    @Test
+    void returnBeforeFanOutEndsTheRootButNotItsCaller() {
+        FunctionPlan plan = new FunctionPlanFixture()
+                .function("pack:direct", "return run execute as @e[type=marker] run tag @s add returned")
+                .function("pack:wrapper", "execute as @e[type=marker] run function pack:callee")
+                .function("pack:callee", "return run tag @s add nested")
+                .tag("minecraft:tick", "pack:direct", "pack:wrapper").plan();
+        assertFalse(plan.tickRoots.getFirst().partitioned());
+        assertTrue(plan.tickRoots.getLast().partitioned());
     }
 
     @Test

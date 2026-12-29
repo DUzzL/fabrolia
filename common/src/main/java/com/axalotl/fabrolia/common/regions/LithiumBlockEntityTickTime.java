@@ -38,6 +38,10 @@ public final class LithiumBlockEntityTickTime {
 
     /** At the quiescent ownership cut, before the new owner can tick this hopper. */
     static void clearHopperVisit(Object hopper) {
+        if (hopper instanceof HopperClockHeal searches) {
+            // Even an equal stamp can hide movement during the new owner's pre-tick head.
+            searches.fabrolia$healSearchStamps(NONE);
+        }
         if (PRESENT) {
             Lithium.clearHopperVisit(hopper);
         }

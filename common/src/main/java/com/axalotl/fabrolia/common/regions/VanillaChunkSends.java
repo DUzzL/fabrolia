@@ -44,8 +44,12 @@ public final class VanillaChunkSends {
             session.pendingChunkSent.clear();
             for (SentChunk sent : owed) {
                 if (session.closed || !sent.owedTo(session, player, level)) continue;
-                if (islands.hold(sent.record.chunkKey)) vanillaBody.accept(sent);
-                else session.pendingChunkSent.add(sent);
+                if (!islands.hold(sent.record.chunkKey)) {
+                    session.pendingChunkSent.add(sent);
+                } else if (!session.closed && sent.owedTo(session, player, level)) {
+                    // A ready mark on the chunk's island can replace its record before we claim it.
+                    vanillaBody.accept(sent);
+                }
             }
         });
     }
@@ -64,12 +68,11 @@ public final class VanillaChunkSends {
         int chosen = 0;
         for (Rec record : session.candidates.prepare(player.chunkPosition().pack())) {
             if (chosen == size) break;
-            LevelChunk chunk = record.st != ChunkDelivery.St.TRACKED ? null
-                    : level.getChunkSource().chunkMap.getChunkToSend(record.chunkKey);
-            if (chunk == null) continue;
-            // A chunk that has to wait keeps its place: farther ones must not use up the batch.
+            if (record.st != ChunkDelivery.St.TRACKED) continue;
+            // Vanilla limits pending keys before asking whether their chunks are ready.
             chosen++;
-            if (islands.hold(record.chunkKey) && record.beginVanillaSend()) {
+            LevelChunk chunk = level.getChunkSource().chunkMap.getChunkToSend(record.chunkKey);
+            if (chunk != null && islands.hold(record.chunkKey) && record.beginVanillaSend()) {
                 chunks.add(chunk);
                 records.add(record);
             }

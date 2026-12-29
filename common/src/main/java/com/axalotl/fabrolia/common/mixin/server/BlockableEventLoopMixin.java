@@ -40,7 +40,7 @@ public abstract class BlockableEventLoopMixin {
         return CompletableFuture.completedFuture(null);
     }
 
-    /** Only the tasks of {@code CompletableFuture.supplyAsync} and {@code runAsync}: a plain task runs on Main, later. */
+    /** Include CompletableFuture continuations; a plain task runs on Main, later. */
     @WrapMethod(method = "execute(Ljava/lang/Runnable;)V")
     private void fabrolia$execute(Runnable task, Operation<Void> original) {
         if (IslandServerTasks.isAwaited(task) && IslandServerTasks.runHere(this)) {

@@ -2,20 +2,26 @@ package com.axalotl.fabrolia.common.regions;
 
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import net.minecraft.SharedConstants;
+import net.minecraft.core.BlockPos;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.storage.SavedDataStorage;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.Isolated;
 
 import java.lang.reflect.Field;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.field;
@@ -473,6 +479,34 @@ class CrossDimArrivalOwnerRoutingTest {
     }
 
     @Test
+    void lazyRestorePrecedesAnOfferFromAnEarlierLevelTick() throws Exception {
+        try (Fixture f = new Fixture(true)) {
+            f.publishTopology(new Long2ObjectOpenHashMap<>());
+            BlockPos platform = new ChunkPos(ChunkPos.getX(A), ChunkPos.getZ(A)).getMiddleBlockPosition(50);
+            var saved = new CrossDimArrivals.StagedOp(f.level, A, () -> {}, "regen", 19, -5,
+                    null, null, platform, false);
+            var snapshot = EndArrivalSavedData.encode(List.of(saved), List.of());
+            f.level.data = new SavedDataStorage(Path.of("."), null, null);
+            f.level.blockWrite = pos -> {
+                if (pos.equals(platform.below())) f.delivered.add("saved");
+            };
+
+            f.onSource(() -> {
+                f.stage(A, "fresh", null);
+                CrossDimArrivals.seal(f.source);
+            });
+            var unreadable = snapshot.copy();
+            unreadable.putInt("schema", -1);
+            f.level.data.set(EndArrivalSavedData.TYPE, new EndArrivalSavedData(unreadable));
+            assertThrows(IllegalStateException.class, () -> EndArrivalSavedData.restoreInto(f.runtime));
+            f.level.data.set(EndArrivalSavedData.TYPE, new EndArrivalSavedData(snapshot));
+            EndArrivalSavedData.restoreInto(f.runtime);
+            CrossDimArrivals.publishGlobal(f.runtime);
+            assertEquals(List.of("saved", "fresh"), f.delivered);
+        }
+    }
+
+    @Test
     @SuppressWarnings("unchecked")
     void mainInsertsAtOnceWhereItHoldsTheDestination() throws Exception {
         var held = (ArrayList<IslandRegistry.PIsland>) field(IslandCommands.class, "MAIN_HELD").get(null);
@@ -613,8 +647,17 @@ class CrossDimArrivalOwnerRoutingTest {
     }
 
     private static final class TestLevel extends ServerLevel {
+        SavedDataStorage data;
+        Consumer<BlockPos> blockWrite;
+
         private TestLevel() { super(null, null, null, null, null, null, null, false); }
         @Override public ResourceKey<Level> dimension() { return Level.OVERWORLD; }
         @Override public long getGameTime() { return 100L; }
+        @Override public SavedDataStorage getDataStorage() { return data; }
+        @Override public BlockState getBlockState(BlockPos pos) { return Blocks.AIR.defaultBlockState(); }
+        @Override public boolean setBlockAndUpdate(BlockPos pos, BlockState state) {
+            blockWrite.accept(pos);
+            return true;
+        }
     }
 }
