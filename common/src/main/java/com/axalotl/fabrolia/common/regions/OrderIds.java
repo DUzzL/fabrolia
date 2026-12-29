@@ -95,6 +95,8 @@ public final class OrderIds {
         private OrderIdResolver.Unit unit;
         // On Main's clock: game tick the unit ranks and reads detectors in, fixed at admission.
         private long unitTick;
+        // Only successful units count. A retained HOLD or an admission alone cannot service a boundary.
+        long lastCompletedUnitTick = Long.MIN_VALUE;
         private volatile boolean active;
         private volatile boolean parallel;
         private int phase;
@@ -445,6 +447,8 @@ public final class OrderIds {
                 round = Math.max(round, other.nextRound(floor));
                 other.sealUnit(resolver);
             } else {
+                // A split inherits the parent's clock. Merges keep the survivor's clock.
+                other.lastCompletedUnitTick = survivor.lastCompletedUnitTick;
                 other.enterTopology(resolver, floor, round);
             }
         }
@@ -459,7 +463,9 @@ public final class OrderIds {
 
     /** Called at success commit, under the unit claim, after members join. */
     public static void completeIslandUnit(IslandRegistry.PIsland island) {
-        state(island).sealUnit(of(island.level.getServer()).resolver);
+        var state = state(island);
+        if (MainClock.ENABLED) state.lastCompletedUnitTick = state.unitTick;
+        state.sealUnit(of(island.level.getServer()).resolver);
     }
 
     public static void phase(int phase, boolean parallel) {
@@ -647,6 +653,14 @@ public final class OrderIds {
     /** With a {@link #detectorEpoch} only: does this unit open it? */
     public static boolean opensDetectorEpoch(ServerLevel level) {
         return ((LevelAccess) level).fabrolia$levelOrder().detector.opensEpoch(detectorSlot(currentIsland(level)));
+    }
+
+    public static boolean detectorDue(ServerLevel level, long last, long epoch) {
+        if (last == DetectorOrderClock.memo(epoch)) return false;
+        var island = currentIsland(level);
+        var detector = ((LevelAccess) level).fabrolia$levelOrder().detector;
+        return detector.dueInUnit(last, epoch, detectorSlot(island),
+                MainClock.ENABLED ? state(island).lastCompletedUnitTick : Long.MIN_VALUE);
     }
 
     public static DetectorOrderClock.Sample detectorSample(ServerLevel level, long epoch) {
