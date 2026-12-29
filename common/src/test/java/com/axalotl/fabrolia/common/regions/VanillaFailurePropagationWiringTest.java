@@ -184,7 +184,8 @@ final class VanillaFailurePropagationWiringTest {
         assertTrue(chunkMap.contains(".publishAndPropagate(failure)"));
 
         String entities = TestSources.fabroliaSourceOrThrow("common/mixin/server/EntitySectionSaveMixin.java");
-        assertTrue(TestSources.occurrences(entities, "FailStops.mergeFailure(failure, cleanup)") == 2);
+        String admission = TestSources.fabroliaSourceOrThrow("common/regions/IslandUnitAdmission.java");
+        assertTrue(admission.contains("FailStops.mergeFailure(failure, cleanup)"));
         assertTrue(entities.contains("IslandCommands.publishAndPropagate(failure)"));
 
         String playerList = TestSources.fabroliaSourceOrThrow("common/mixin/server/PlayerListMixin.java");

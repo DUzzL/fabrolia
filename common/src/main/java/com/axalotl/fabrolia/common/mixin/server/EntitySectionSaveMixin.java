@@ -1,6 +1,5 @@
 package com.axalotl.fabrolia.common.mixin.server;
 
-import com.axalotl.fabrolia.common.regions.FailStops;
 import com.axalotl.fabrolia.common.regions.IslandCommands;
 import com.axalotl.fabrolia.common.regions.IslandRegistry;
 import com.axalotl.fabrolia.common.regions.IslandUnitAdmission;
@@ -18,7 +17,7 @@ import java.util.function.Consumer;
 /**
  * Serializes entity chunk sections under the owning island's claim so autosaves and unloads
  * do not read torn live entity NBT. {@code storeChunkSections} runs inside
- * {@code chunksToUnload.removeIf} on Main, so it uses a non-blocking claim CAS (yielding on
+ * {@code chunksToUnload.removeIf} on Main, so it only tries for the claim (yielding on
  * busy/queued islands unless an aged retry lease permits contention) instead of a blocking
  * pump that could re-enter the iterated set.
  */
@@ -47,48 +46,10 @@ public abstract class EntitySectionSaveMixin {
             if (IslandCommands.mainHolds(owner)) {
                 return fabrolia$runOptionalEntitySave(chunkPos, onRemove, original);
             }
-            // Non-blocking CAS: yield if a unit is in flight or queued (checked on both sides of CAS)
-            // unless PersistentEntityUnloadRetryMixin attached an aged retry lease.
-            if (!IslandUnitAdmission.entityUnloadSaveMayClaim(this, chunkPos, owner.submitQueued.get())) {
-                IslandUnitAdmission.noteEntityUnloadOwnershipYield(this, chunkPos);
-                return false;
-            }
-            if (!owner.tryClaimAutonomousWork()) {
-                IslandUnitAdmission.noteEntityUnloadOwnershipYield(this, chunkPos);
-                return false;
-            }
-            if (!IslandUnitAdmission.entityUnloadSaveMayClaim(this, chunkPos, owner.submitQueued.get())) {
-                owner.unitClaim.set(false);
-                IslandUnitAdmission.noteEntityUnloadOwnershipYield(this, chunkPos);
-                return false;
-            }
-            boolean saved = false;
-            Throwable failure = null;
-            try {
-                owner.noteClaim("entitySave");
-                saved = fabrolia$runOptionalEntitySave(chunkPos, onRemove, original);
-            } catch (Throwable thrown) {
-                failure = RegionScheduler.publishFatalAndSelectWinner(thrown);
-            }
-            try {
-                owner.clearClaim();
-            } catch (Throwable cleanup) {
-                failure = RegionScheduler.publishFatalAndSelectWinner(FailStops.mergeFailure(failure, cleanup));
-            }
-            try {
-                owner.unitClaim.set(false);
-            } catch (Throwable cleanup) {
-                failure = RegionScheduler.publishFatalAndSelectWinner(FailStops.mergeFailure(failure, cleanup));
-            }
-            if (failure == null) {
-                try {
-                    RegionScheduler.commitSuccessIfHealthy(() -> {});
-                } catch (Throwable peerFailure) {
-                    failure = RegionScheduler.publishFatalAndSelectWinner(peerFailure);
-                }
-            }
-            if (failure != null) IslandCommands.publishAndPropagate(failure);
-            return saved;
+            // Non-blocking: yields if a unit is in flight or queued, unless PersistentEntityUnloadRetryMixin
+            // attached an aged retry lease.
+            return IslandUnitAdmission.saveUnderMainClaim(this, chunkPos, owner,
+                    () -> fabrolia$runOptionalEntitySave(chunkPos, onRemove, original));
         }
         return fabrolia$runOptionalEntitySave(chunkPos, onRemove, original);
     }
