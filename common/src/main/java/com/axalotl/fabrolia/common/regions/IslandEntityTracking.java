@@ -1416,6 +1416,20 @@ public final class IslandEntityTracking {
                 && eligibleNonPlayer(entity, owner);
     }
 
+    /** A queued tracking task can trail several MAIN_SYNC turns. Publish before physics replaces its sample. */
+    static void publishBeforeMainTick(ServerLevel level, Entity entity) {
+        RegionizedServer runtime = runtime(entity);
+        if (runtime == null || !runtime.asyncActive) return;
+        if (!(entity instanceof ServerPlayer) && requiresPersistentMainPublisher(entity)
+                && level.getChunkSource().chunkMap instanceof TrackedEntityMapAccess trackers
+                && trackers.fabrolia$trackerOf(entity) instanceof IslandTrackedEntityAccess tracker
+                && tracker.fabrolia$trackedEntity() == entity) {
+            // Re-enter normal routing: the rider may not share the vehicle's claim.
+            tracker.fabrolia$sendIslandChanges();
+        }
+        for (Entity passenger : entity.getPassengers()) publishBeforeMainTick(level, passenger);
+    }
+
     /** Called under the exact tracker monitor immediately before original sendChanges. */
     public static boolean beginMainPublication(Object synchronizer, Entity entity) {
         if (!(synchronizer instanceof IslandTrackedEntityAccess tracker)) return true;

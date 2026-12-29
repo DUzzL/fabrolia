@@ -307,8 +307,7 @@ class IslandEntityTrackingWiringTest {
         int beginWrite = fieldIndex(beginMain, Opcodes.PUTFIELD, TRACKED_ENTITY_MIXIN, "fabrolia$lastMainTrackingServerTick");
         assertTrue(beginRead >= 0 && beginWrite > beginRead
                         && hasBranchBetween(beginMain, beginRead, beginWrite),
-                "the exact tracker accepts at most one persistent Main publication stamp per "
-                        + "server tick");
+                "players and frozen worlds retain the server-tick gate");
         assertEquals(1, fieldCount(generation, Opcodes.GETFIELD, TRACKED_ENTITY_MIXIN, "fabrolia$islandTrackingPublicationGeneration"));
         assertEquals(1, fieldCount(markPublished, Opcodes.GETFIELD, TRACKED_ENTITY_MIXIN, "fabrolia$islandTrackingPublicationGeneration"));
         assertEquals(1, fieldCount(markPublished, Opcodes.PUTFIELD, TRACKED_ENTITY_MIXIN, "fabrolia$islandTrackingPublicationGeneration"));
@@ -809,8 +808,7 @@ class IslandEntityTrackingWiringTest {
                         && beginRuntime > beginBypassReturn
                         && persistentPublisher > beginRuntime
                         && serverTick > persistentPublisher && exactStamp > serverTick,
-                "an authenticated recursive island publication bypasses hard-Main stamping; only "
-                        + "a real persistent Main publisher stamps the exact current server tick");
+                "only persistent Main publishers consult the tracker clock gate");
 
         MethodNode deferDuplicate = method(tracking, "deferDuplicateMainPublication",
                 "(Ljava/lang/Object;)V");
