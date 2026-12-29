@@ -153,7 +153,7 @@ jobs:
       matrix:
         include:
           - seed: 1
-            cases: player_portals
+            cases: player_portals island_churn
           - seed: 2
             cases: player_teleports
     name: load (${{ matrix.cases }})
