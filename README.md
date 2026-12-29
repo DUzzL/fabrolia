@@ -106,9 +106,10 @@ reason appears on the same line, including whether a restart is required. For ex
 an unreviewed mixin in natural spawning keeps idle workers from probing spawn attempts;
 the island still spawns mobs itself.
 
-The parallel mob pass shows the share of counted turns that used the parallel path.
-Switching it on or off with `/fabrolia regions islandcrowd` requires a restart; the
-status line shows when the saved setting differs from the running one.
+The parallel mob pass and cache placement are on by default. Existing settings are
+kept. `/fabrolia status` shows the share of mob turns that used the parallel path and
+the actual worker placement. `/fabrolia regions islandcrowd on` or `off` changes the
+saved mob setting for the next restart. The status line shows any pending change.
 The same startup setting enables island random-tick screening. The chunk and
 spawn-attempt counts tell you how much work has used those screening paths.
 
@@ -127,7 +128,8 @@ for scheduler activity and the per-dimension island breakdown.
 | `enableRegionThreading` | `true` | Enable regional workers; does not select the clock. |
 | `enablePlayerTickActor` | `true` | Tick eligible players on their own island. |
 | `regionWorkerCount` | `-1` | Worker threads; `-1` uses the core count minus two. |
-| `regionWorkerCores` | `"off"` | `"cache"` keeps region workers and mob helpers on CPUs sharing an L3 cache (64-bit Linux, restart required). It respects the server's CPU mask. If there is only one cache or placement fails, workers run unpinned. Check `/fabrolia status`. |
+| `regionWorkerCores` | `"cache"` | Groups workers and mob helpers by shared L3 cache within the server CPU mask. Requires 64-bit Linux and at least two cache groups. Otherwise, or if placement fails, workers run unpinned and `/fabrolia status` shows `off` and the reason. Set `"off"` to disable. Restart required. NeoForge: `[regions]`. |
+| `islandCrowdParallel` | `true` | Shares mob turns within each island. Set `false` for a single worker per island. Restart required. NeoForge: `[islands]`. |
 | `islandEntityParallel` | `true` | Allow workers to share Java AI sensor sorts (2,048+ candidates), tracker page preparation and C2ME holder probes. The island owner runs entity ticks and callbacks in tick-list order. `false` keeps these calculations on the calling thread. |
 | `fabroliaCrossDimCoupling` | `true` | Overworld and Nether islands that overlap share one clock anchor. |
 | `synchronizedEntities` | TNT, item, XP orb | Entity types ticked serially; used only with `enableRegionThreading = false`. |

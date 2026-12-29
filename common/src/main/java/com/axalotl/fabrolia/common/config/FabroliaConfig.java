@@ -34,13 +34,15 @@ public class FabroliaConfig {
     public static boolean fabroliaRedstoneCrossRegionGuard = true;
 
     public static int regionWorkerCount = -1;
-    public static String regionWorkerCores = "off";
+    public static String regionWorkerCores = "cache";
     /** Event-driven region scheduler (false restores legacy group dispatch). */
     public static boolean regionEventScheduler = true;
     /** Split dense entity calculations across shared workers; sampled once per island unit. */
     public static volatile boolean islandEntityParallel = true;
+    // Inlined by the mixin selector before the loader initializes the runtime configuration.
+    public static final boolean DEFAULT_ISLAND_CROWD_PARALLEL = true;
     /** Requested at the next process start; mixins cannot be installed by a config reload. */
-    public static volatile boolean islandCrowdParallel = false;
+    public static volatile boolean islandCrowdParallel = DEFAULT_ISLAND_CROWD_PARALLEL;
     /** Couples linked Overworld/Nether islands to one deadline anchor and lower-TPS-wins cadence. */
     public static volatile boolean fabroliaCrossDimCoupling = true;
     /**

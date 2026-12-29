@@ -7,6 +7,8 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 
+import static com.axalotl.fabrolia.common.config.FabroliaConfig.DEFAULT_ISLAND_CROWD_PARALLEL;
+
 /** Mixin selection precedes mod init. Read the same loader config once, without resolving game classes. */
 public final class CrowdStartup {
     public static final boolean ENABLED = configured();
@@ -32,9 +34,10 @@ public final class CrowdStartup {
 
     private static boolean read(Path folder, String key) throws IOException {
         Path path = folder.resolve("fabrolia.toml");
-        if (!Files.exists(path)) return false;
+        if (!Files.exists(path)) return DEFAULT_ISLAND_CROWD_PARALLEL;
         try (var reader = Files.newBufferedReader(path)) {
-            return Boolean.TRUE.equals(new TomlParser().parse(reader).get(key));
+            Object value = new TomlParser().parse(reader).get(key);
+            return value instanceof Boolean enabled ? enabled : DEFAULT_ISLAND_CROWD_PARALLEL;
         }
     }
 }

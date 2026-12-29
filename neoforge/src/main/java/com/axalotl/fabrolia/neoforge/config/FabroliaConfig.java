@@ -74,14 +74,15 @@ public class FabroliaConfig {
                 .define("enablePlayerTickActor", com.axalotl.fabrolia.common.config.FabroliaConfig.enablePlayerTickActor);
         regionWorkerCount = BUILDER.comment("Region worker threads. -1 = cores minus 2.")
                 .defineInRange("regionWorkerCount", com.axalotl.fabrolia.common.config.FabroliaConfig.regionWorkerCount, -1, Integer.MAX_VALUE);
-        regionWorkerCores = BUILDER.comment("Region worker placement: off or cache (Linux shared L3 groups). Requires a restart.")
-                .defineInList("regionWorkerCores", "off", List.of("off", "cache"));
+        regionWorkerCores = BUILDER.comment("Region worker placement: cache (default, Linux L3 groups) or off. Requires a restart.")
+                .defineInList("regionWorkerCores", com.axalotl.fabrolia.common.config.FabroliaConfig.regionWorkerCores,
+                        List.of("off", "cache"));
         BUILDER.pop();
 
         BUILDER.push("islands");
         islandEntityParallel = BUILDER.comment("Parallelize dense entity calculations. Entity ticks stay in vanilla order. Runtime: /fabrolia regions islandentities vanilla|parallel.")
                 .define("islandEntityParallel", com.axalotl.fabrolia.common.config.FabroliaConfig.islandEntityParallel);
-        islandCrowdParallel = BUILDER.comment("Tick vanilla mobs together using start-of-wave neighbours and per-turn randomness. Requires a restart.")
+        islandCrowdParallel = BUILDER.comment("Tick vanilla mobs together using start-of-wave neighbours and per-turn randomness. On by default; requires a restart.")
                 .define("islandCrowdParallel", com.axalotl.fabrolia.common.config.FabroliaConfig.islandCrowdParallel);
         fabroliaCrossDimCoupling = BUILDER.comment("Overworld and Nether islands that overlap share one clock anchor and the lower TPS. Runtime: /fabrolia regions crossdim on|off.")
                 .define("fabroliaCrossDimCoupling", com.axalotl.fabrolia.common.config.FabroliaConfig.fabroliaCrossDimCoupling);

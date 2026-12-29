@@ -116,7 +116,7 @@ public class FabroliaConfig {
                 () -> regionWorkerCount, v -> regionWorkerCount = v));
         e.add(new Entry() {
             public String key() { return "regionWorkerCores"; }
-            public String comment() { return "Region worker placement: off or cache (Linux shared L3 groups). Requires a restart."; }
+            public String comment() { return "Region worker placement: cache (default, Linux L3 groups) or off. Requires a restart."; }
             public Object read() { return regionWorkerCores; }
             public void write(Object value) { regionWorkerCores = "cache".equals(value) ? "cache" : "off"; }
         });
@@ -124,7 +124,7 @@ public class FabroliaConfig {
                 "Parallelize dense entity calculations. Entity ticks stay in vanilla order. Runtime: /fabrolia regions islandentities vanilla|parallel.",
                 () -> islandEntityParallel, v -> islandEntityParallel = v));
         e.add(bool("islandCrowdParallel", null,
-                "Tick vanilla mobs together using start-of-wave neighbours and per-turn randomness. Requires a restart.",
+                "Tick vanilla mobs together using start-of-wave neighbours and per-turn randomness. On by default; requires a restart.",
                 () -> islandCrowdParallel, v -> islandCrowdParallel = v));
         e.add(bool("fabroliaCrossDimCoupling", null,
                 "Overworld and Nether islands that overlap share one clock anchor and the lower TPS. Runtime: /fabrolia regions crossdim on|off.",
