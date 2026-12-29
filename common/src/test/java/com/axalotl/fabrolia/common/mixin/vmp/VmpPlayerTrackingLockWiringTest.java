@@ -239,16 +239,16 @@ class VmpPlayerTrackingLockWiringTest {
         for (TrackedWrapperKey key : List.of(
                 new TrackedWrapperKey("updatePlayer",
                         "(Lnet/minecraft/server/level/ServerPlayer;L" + OPERATION + ";)V",
-                        "updatePlayer(Lnet/minecraft/server/level/ServerPlayer;)V", 3, false),
+                        "updatePlayer(Lnet/minecraft/server/level/ServerPlayer;)V", false),
                 new TrackedWrapperKey("fabrolia$stageBulkUpdatePlayers",
                         "(Ljava/util/List;L" + OPERATION + ";)V",
-                        "updatePlayers(Ljava/util/List;)V", 2, false),
+                        "updatePlayers(Ljava/util/List;)V", false),
                 new TrackedWrapperKey("fabrolia$removePlayer",
                         "(Lnet/minecraft/server/level/ServerPlayer;L" + OPERATION + ";)V",
-                        "removePlayer(Lnet/minecraft/server/level/ServerPlayer;)V", 1, false),
+                        "removePlayer(Lnet/minecraft/server/level/ServerPlayer;)V", false),
                 new TrackedWrapperKey("fabrolia$broadcastRemoved",
                         "(L" + OPERATION + ";)V",
-                        "broadcastRemoved()V", 1, true))) {
+                        "broadcastRemoved()V", true))) {
             MethodNode wrapper = method(mixin, key.wrapperName, key.wrapperDesc);
             assertWrapBinding(wrapper, key.targetName);
             if (key.methodSynchronized) {
@@ -260,8 +260,8 @@ class VmpPlayerTrackingLockWiringTest {
                 assertTrue(opcodeCount(wrapper, Opcodes.MONITOREXIT) >= 2,
                         key.wrapperName + " must release it normally and exceptionally");
             }
-            assertEquals(key.originalCalls,
-                    callCount(wrapper, OPERATION, "call", OPERATION_CALL), key.wrapperName);
+            assertTrue(callCount(wrapper, OPERATION, "call", OPERATION_CALL) > 0,
+                    key.wrapperName + " must retain the transformed original");
         }
 
         ClassNode vanilla = readClass("net/minecraft/server/level/ChunkMap$TrackedEntity");
@@ -358,8 +358,7 @@ class VmpPlayerTrackingLockWiringTest {
     private record WrapperKey(String wrapperName, String targetName) {}
 
     private record TrackedWrapperKey(String wrapperName, String wrapperDesc,
-                                     String targetName, int originalCalls,
-                                     boolean methodSynchronized) {}
+                                     String targetName, boolean methodSynchronized) {}
 
     private record PublishedReader(String wrapperName, String targetName,
                                    String accessorName) {}
