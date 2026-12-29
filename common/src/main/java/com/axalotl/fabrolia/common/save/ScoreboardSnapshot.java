@@ -44,8 +44,11 @@ import net.minecraft.server.dialog.input.SingleOptionInput;
 import net.minecraft.server.dialog.input.TextInput;
 import net.minecraft.world.item.ItemStackTemplate;
 import net.minecraft.world.item.component.ContainerComponent;
+import net.minecraft.world.item.component.ItemAttributeModifiers;
 import net.minecraft.world.item.component.ItemLore;
+import net.minecraft.world.item.component.UseRemainder;
 import net.minecraft.world.item.component.WrittenBookContent;
+import net.minecraft.world.level.block.entity.SignText;
 import net.minecraft.world.scores.Objective;
 import net.minecraft.world.scores.PlayerTeam;
 import net.minecraft.world.scores.Score;
@@ -189,6 +192,13 @@ final class ScoreboardSnapshot {
             Object value = switch (entry.value()) {
                 case Component c -> component(c);
                 case ItemLore lore -> new ItemLore(changed(lore.lines(), this::component));
+                case UseRemainder remainder -> new UseRemainder(item(remainder.convertInto()));
+                case SignText sign -> new SignText(changed(sign.getMessages(false), this::component),
+                        changed(sign.getMessages(true), this::component), sign.getColor(), sign.hasGlowingText());
+                case ItemAttributeModifiers attrs -> new ItemAttributeModifiers(changed(attrs.modifiers(), e ->
+                        e.display() instanceof ItemAttributeModifiers.Display.OverrideText label
+                                ? new ItemAttributeModifiers.Entry(e.attribute(), e.modifier(), e.slot(),
+                                        new ItemAttributeModifiers.Display.OverrideText(component(label.component()))) : e));
                 case WrittenBookContent book -> book.withReplacedPages(
                         changed(book.pages(), page -> page.map(this::component)));
                 case ContainerComponent<?> container -> container.copyWithContents(container.itemCopies().map(
