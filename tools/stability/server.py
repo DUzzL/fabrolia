@@ -355,6 +355,9 @@ class Server:
         Path('server.properties').write_text(''.join(f'{k}={v}\n' for k, v in props.items()))
         java = ['java', '-Xms256M', '-Xmx2G', f'-XX:ActiveProcessorCount={self.settings["processors"]}', f'-Duser.home={self.home}',
                 f'-Djava.io.tmpdir={self.home / "tmp"}', '-Duser.language=en', '-Duser.country=US']
+        if self.load:
+            # On SIGTERM Log4j's hook can close the console before Minecraft's hook logs the save.
+            java.append('-Dlog4j.shutdownHookEnabled=false')
         self.note('boot', profile=self.profile, mods=self.mods, terrain=self.terrain, start=self.starts)
         with log.open('wb') as out:
             self.proc = subprocess.Popen([*java, *self.settings['launch'], '--nogui'], stdin=subprocess.PIPE,
@@ -469,7 +472,7 @@ class Server:
         self.until(lambda: self.cmd('list').startswith('There are 0 of a max of ') and self.count('type=player') == 0,
                    'Roster did not empty after logout', 35)
 
-    def _stop(self, active=False):
+    def _stop(self, active=False, terminate=False):
         errors = []
         def attempt(fn):
             try:
@@ -486,10 +489,14 @@ class Server:
         if proc:
             def stop_server():
                 if proc.poll() is None:
-                    proc.stdin.write(b'stop\n')
-                    proc.stdin.flush()
+                    self.note('shutdown', method='SIGTERM' if terminate else 'stop', active=active)
+                    if terminate:
+                        proc.terminate()
+                    else:
+                        proc.stdin.write(b'stop\n')
+                        proc.stdin.flush()
                 rc = finish(proc, 45)
-                check(rc == 0, f'JVM exited {rc}')
+                check(rc == (128 + signal.SIGTERM if terminate else 0), f'JVM exited {rc}')
             attempt(stop_server)
             self.proc = None
         self._port_leases.close()
@@ -513,8 +520,8 @@ class Server:
         if errors:
             raise ExceptionGroup('Server shutdown failed', errors)
 
-    def restart(self, active=False):
-        self._stop(active)
+    def restart(self, active=False, *, terminate=False):
+        self._stop(active, terminate)
         self._launch()
 
     def run(self, case):

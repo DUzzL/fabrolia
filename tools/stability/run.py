@@ -31,7 +31,7 @@ CANARIES = {'pearl_save', 'self_warp', 'tnt_admission', 'portal_ow'}
 PARITY = {'entities', 'redstone', 'transfers', 'riders', 'portal_hol', 'portal_hol_far', 'portal_hol_player',
           'portal_hol_skip', 'portal_burst'}
 # Seeded workloads under load; they take --seed and --minutes and run apart from the fixed cases.
-LOAD = {'player_portals', 'player_teleports', 'island_churn', 'command_mix'}
+LOAD = {'player_portals', 'player_teleports', 'island_churn', 'command_mix', 'restart_busy'}
 # A focused selection, not a partition: the new regressions also run in stability.
 MACHINES = {
     'redstone', 'redstone_inputs', 'piston_edges', 'sticky_blocks', 'torch_burnout', 'bulbs',
