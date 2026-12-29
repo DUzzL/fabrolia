@@ -2,6 +2,8 @@ package com.axalotl.fabrolia.common.mixin.entity;
 
 import com.axalotl.fabrolia.common.regions.CopperContainerFootprint;
 import com.axalotl.fabrolia.common.regions.FabroliaLocks;
+import com.axalotl.fabrolia.common.regions.CrowdRandom;
+import com.axalotl.fabrolia.common.regions.MobTurn;
 import com.axalotl.fabrolia.common.utils.ContainerQueryOwners;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
@@ -47,6 +49,8 @@ public class TransportItemsBetweenContainersMixin implements CopperContainerFoot
             Level level,
             Operation<Boolean> original
     ) {
+        // No opener changes in a wave. Treating a concurrent reader as an opener would depend on timing.
+        if (CrowdRandom.ENABLED && MobTurn.active()) return original.call(target, level);
         return ((ContainerQueryOwners.Access) level).fabrolia$containerQueryOwners().read(target, level, original);
     }
 }

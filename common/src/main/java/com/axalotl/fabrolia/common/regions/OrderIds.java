@@ -166,12 +166,22 @@ public final class OrderIds {
         private long attemptedCut = -1;
 
         OrderIdResolver.Lane get(OrderIdResolver resolver) {
+            if (Thread.currentThread() instanceof RegionWorkerThread worker) {
+                // The owner waits for this continuation. Its producer still has just one writer.
+                var producer = worker.mobTurn == null ? worker : worker.mobTurn.orderedProducer(worker);
+                if (producer.orderProducer == null) producer.orderProducer = new Producer();
+                return producer.orderProducer.getFor(resolver, producer);
+            }
+            return getFor(resolver, Thread.currentThread());
+        }
+
+        private OrderIdResolver.Lane getFor(OrderIdResolver resolver, Thread carrier) {
             OrderIdResolver.Lane current = lane == null ? null : lane.get();
             if (current != null) return current;
             long cut = resolver.cut();
             if (attemptedCut == cut) return null;
             attemptedCut = cut;
-            current = resolver.register(Thread.currentThread());
+            current = resolver.register(carrier);
             if (current != null) lane = new WeakReference<>(current);
             return current;
         }

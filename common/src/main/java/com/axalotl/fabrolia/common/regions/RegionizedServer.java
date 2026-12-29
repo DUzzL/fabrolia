@@ -22,6 +22,8 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.TickRateManager;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.entity.Mob;
 import net.minecraft.world.entity.animal.golem.CopperGolem;
 import net.minecraft.world.entity.item.PrimedTnt;
 import net.minecraft.world.entity.projectile.FishingHook;
@@ -3012,10 +3014,13 @@ public final class RegionizedServer {
                 TickRateManager tickRate = level.tickRateManager();
                 DistanceManager distance = level.getChunkSource().chunkMap.getDistanceManager();
                 LongPredicate readTickingRange = packed -> distance.inEntityTickingRange(packed);
+                boolean parallelMobs = CrowdRandom.ENABLED && visits.size > 0;
+                if (parallelMobs) new MobPass(visits, serial, tickRate, readTickingRange).tick();
                 // One nanoTime read per region switch (macOS nanoTime contends on a JVM-wide word).
                 IslandEntityRegionPhase timed = null;
                 long mark = 0L;
                 for (int i = 0, n = visits.size; i < n; i++) {
+                    if (parallelMobs && visits.seqs[i] != 0) continue;
                     IslandEntityRegionPhase phase = visits.phases[i];
                     Entity entity = visits.entities[i];
                     // A fenced callback may have re-keyed a later entity to another island; do not spend its token.
@@ -3131,6 +3136,156 @@ public final class RegionizedServer {
         visits.sortByListOrder();
     }
 
+    /** The tick-list order array is scratch after sorting. Mark participants before a mount can change the tree. */
+    private final class MobPass implements MobBatch.Turns {
+        private final IslandVisits visits;
+        private final IslandEntityPhaseScope serial;
+        private final TickRateManager tickRate;
+        private final LongPredicate range;
+        private final CrowdRandom.Phase streams;
+        private final int activationTick = level.getServer().getTickCount();
+        private final int[] ranks = new int[MobBatch.WAVE];
+        private Object waveIdentity;
+        private int count;
+
+        MobPass(IslandVisits visits, IslandEntityPhaseScope serial, TickRateManager tickRate, LongPredicate range) {
+            this.visits = visits;
+            this.serial = serial;
+            this.tickRate = tickRate;
+            this.range = range;
+            this.streams = CrowdRandom.begin(level, visits.entities[0].getId());
+        }
+
+        void tick() {
+            for (int i = 0; i < visits.size; i++) {
+                Entity entity = visits.entities[i];
+                visits.seqs[i] = 0;
+                if (!(entity instanceof Mob) && !entity.isVehicle()) continue;
+                Entity root = entity.getRootVehicle();
+                if (!(root instanceof Mob) && root.getSelfAndPassengers().noneMatch(Mob.class::isInstance)) continue;
+                if (ParallelProcessor.containsServerPlayerTick(root)) {
+                    if (entity == root) MobTurn.ordered("player");
+                } else if (!vanillaTree(root)) {
+                    if (entity == root) MobTurn.ordered("modded");
+                } else if (entity == root) {
+                    visits.seqs[i] = 1;
+                }
+            }
+            for (int i = 0; i < visits.size; i++) {
+                if (visits.seqs[i] == 0) continue;
+                var phase = visits.phases[i];
+                Entity actor = visits.entities[i];
+                long packed = actor.chunkPosition().pack();
+                long key = ((RegionKeyed) actor).fabrolia$getRegionKey();
+                if (actor.isRemoved() || key != phase.region.gridKey || actor.isPassenger()) {
+                    visits.seqs[i] = 0;
+                    if (!actor.isRemoved() && !actor.isPassenger()) MobTurn.ordered("handoff");
+                    continue;
+                }
+                if (asyncActive && ParallelProcessor.containsCopperGolemTree(actor)) {
+                    // The owner alone can prove the container window, including claims made for open chests.
+                    serial.selectRegion(phase.region);
+                    if (CopperIslandClaims.treeNeedsMain(RegionizedServer.this, phase.region.domain.owner, actor)) {
+                        visits.seqs[i] = 0;
+                        MobTurn.ordered("copper-window");
+                        continue;
+                    }
+                }
+                long current = regionizer.grid.keyFor(packed);
+                if (current != key) indexMove(actor, phase.region, current);
+                if (!phase.gate.permits(packed, current, range) || tickRate.isEntityFrozen(actor)) {
+                    visits.seqs[i] = 0;
+                    continue;
+                }
+                ranks[count++] = i;
+                if (count == MobBatch.WAVE) wave();
+            }
+            if (count > 0) wave();
+        }
+
+        private boolean vanillaTree(Entity entity) {
+            if (!entity.getClass().getName().startsWith("net.minecraft.")
+                    || !EntityType.getKey(entity.getType()).getNamespace().equals("minecraft")) return false;
+            for (Entity rider : entity.getPassengers()) if (!vanillaTree(rider)) return false;
+            return true;
+        }
+
+        private void wave() {
+            long begin = System.nanoTime();
+            if (visits.turns == null) visits.turns = new MobTurn[MobBatch.WAVE];
+            waveIdentity = new Object();
+            try {
+                if (!visits.worker.tryReadInParts(count, 32, this::publish)) publish(0, count);
+                visits.worker.runMobTurns(count, this);
+                long elapsed = System.nanoTime() - begin;
+                visits.phases[ranks[0]].nanos += elapsed % count;
+                long share = elapsed / count;
+                for (int i = 0; i < count; i++) {
+                    visits.phases[ranks[i]].nanos += share;
+                    streams.advance(visits.turns[i].draws);
+                }
+            } finally {
+                for (int i = 0; i < count; i++) if (visits.turns[i] != null) visits.turns[i].clear();
+                count = 0;
+            }
+        }
+
+        private void publish(int from, int to) {
+            for (int i = from; i < to; i++) {
+                MobTurn turn = visits.turns[i];
+                if (turn == null) visits.turns[i] = turn = new MobTurn();
+                int rank = ranks[i];
+                turn.wave = waveIdentity;
+                if (!turn.publish(visits.entities[rank], activationTick)) visits.seqs[rank] = 0;
+            }
+        }
+
+        @Override public void run(int index, Consumer<String> gate) {
+            var worker = (RegionWorkerThread) Thread.currentThread();
+            int rank = ranks[index];
+            if (visits.seqs[rank] == 0) return;
+            var phase = visits.phases[rank];
+            MobTurn turn = visits.turns[index];
+            Object causal = worker.causalStep;
+            if (causal == null) worker.causalStep = visits.worker.causalStep;
+            worker.unitRuntime = RegionizedServer.this;
+            worker.currentDomain = phase.region.domain;
+            worker.currentRegion = phase.region;
+            worker.islandDispatchInFlight = true;
+            turn.enter(worker, visits.worker, gate);
+            CrowdRandom random = worker.enterVisit(streams, rank);
+            try {
+                tickMob(phase, visits.entities[rank], tickRate, range);
+            } finally {
+                try {
+                    turn.draws = random.leave();
+                    turn.leave(worker);
+                } finally {
+                    worker.currentRegion = null;
+                    worker.currentDomain = null;
+                    worker.unitRuntime = null;
+                    worker.islandDispatchInFlight = false;
+                    worker.causalStep = causal;
+                    if (causal == null) {
+                        worker.chunkCache.clear();
+                        worker.clearReadMemos();
+                    }
+                }
+            }
+        }
+
+        @Override public void apply(int index, String reason) {
+            int rank = ranks[index];
+            RegionScheduler.throwWorkerFailureIfAny();
+            serial.selectRegion(visits.phases[rank].region);
+            visits.turns[index].apply(visits.entities[rank]);
+        }
+    }
+
+    private void tickMob(IslandEntityRegionPhase phase, Entity actor, TickRateManager tickRate, LongPredicate range) {
+        tickOne(phase.region, actor, level, tickRate, range, phase.gate);
+    }
+
     /** Ordered (entity, phase at the cut) pairs. Only the idle frame is worker-reachable. */
     static final class IslandVisits implements AutoCloseable {
         // Bound idle memory, not gameplay: an oversized cut still grows normally.
@@ -3145,6 +3300,7 @@ public final class RegionizedServer {
         private IslandEntityRegionPhase[] phases = NO_PHASES;
         /** EntityTickList numbers of {@link #entities} until {@link #sortByListOrder}. */
         private long[] seqs = LongArrays.EMPTY_ARRAY;
+        private MobTurn[] turns;
         // Keep the last in-budget arrays while a larger cut is active.
         private Entity[] retainedEntities;
         private IslandEntityRegionPhase[] retainedPhases;
@@ -3314,10 +3470,10 @@ public final class RegionizedServer {
         }
         long packed = e.chunkPosition().pack();
         long curKey = regionizer.grid.keyFor(packed);
-        if (curKey != region.gridKey) {
+        RegionKeyed keyed = (RegionKeyed) e;
+        if (curKey != region.gridKey && keyed.fabrolia$getRegionKey() != curKey) {
             indexMove(e, region, curKey);
         }
-        RegionKeyed keyed = (RegionKeyed) e;
         if (!keyed.fabrolia$tryMarkRegionTick(region.domain.tickToken())) return;
         if (trm.isEntityFrozen(e)) return;
         if (((ParallelProcessor.TickGuard) e).fabrolia$tickLease().isArrivalPending()) return;

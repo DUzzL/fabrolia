@@ -6,6 +6,8 @@ import com.axalotl.fabrolia.common.regions.FabroliaLocks;
 import com.axalotl.fabrolia.common.regions.ForeignEntityEffects;
 import com.axalotl.fabrolia.common.regions.ForeignMainWork;
 import com.axalotl.fabrolia.common.regions.IslandMainCall;
+import com.axalotl.fabrolia.common.regions.CrowdRandom;
+import com.axalotl.fabrolia.common.regions.MobTurn;
 import com.axalotl.fabrolia.common.regions.RaidOwnership;
 import com.axalotl.fabrolia.common.utils.EffectMap;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
@@ -68,7 +70,8 @@ public abstract class LivingEntityMixin extends Entity {
 
     @WrapMethod(method = "isAlive")
     private boolean fabrolia$isAliveCached(Operation<Boolean> original) {
-        return !this.isRemoved() && fabrolia$healthPositive;
+        var published = CrowdRandom.ENABLED ? MobTurn.published(this) : null;
+        return published != null ? published.alive() : !this.isRemoved() && fabrolia$healthPositive;
     }
 
     public LivingEntityMixin(EntityType<?> type, Level world) {
@@ -90,6 +93,7 @@ public abstract class LivingEntityMixin extends Entity {
     /** A mod equips a player or mob of another island, see {@link InventoryMixin}. */
     @WrapMethod(method = "setItemSlot")
     private void fabrolia$equipFromAnotherIsland(EquipmentSlot slot, ItemStack stack, Operation<Void> original) {
+        if (CrowdRandom.ENABLED && MobTurn.active() && !MobTurn.owns(this)) MobTurn.gate("equip");
         if (!ForeignEntityEffects.isForeign(this)) {
             original.call(slot, stack);
         } else if ((Object) this instanceof Player player) {
@@ -101,6 +105,7 @@ public abstract class LivingEntityMixin extends Entity {
 
     @WrapMethod(method = "die")
     private void die(DamageSource source, Operation<Void> original) {
+        if (CrowdRandom.ENABLED) MobTurn.gate("death");
         synchronized (FabroliaLocks.entityLock(this)) {
             original.call(source);
         }
@@ -108,6 +113,7 @@ public abstract class LivingEntityMixin extends Entity {
 
     @WrapMethod(method = "dropFromLootTable(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/damagesource/DamageSource;Z)V")
     private void dropFromLootTable(ServerLevel level, DamageSource source, boolean playerKilled, Operation<Void> original) {
+        if (CrowdRandom.ENABLED) MobTurn.gate("loot");
         synchronized (FabroliaLocks.entityLock(this)) {
             original.call(level, source, playerKilled);
         }
@@ -115,6 +121,7 @@ public abstract class LivingEntityMixin extends Entity {
 
     @WrapMethod(method = "knockback(DDDLnet/minecraft/world/damagesource/DamageSource;FZ)V")
     private void knockback(double power, double xd, double zd, DamageSource source, float verticalLimit, boolean strong, Operation<Void> original) {
+        if (CrowdRandom.ENABLED && MobTurn.active() && !MobTurn.owns(this)) MobTurn.gate("knockback");
         synchronized (FabroliaLocks.entityLock(this.fabrolia$lock)) {
             original.call(power, xd, zd, source, verticalLimit, strong);
         }
@@ -142,6 +149,7 @@ public abstract class LivingEntityMixin extends Entity {
 
     @WrapMethod(method = "addEffect(Lnet/minecraft/world/effect/MobEffectInstance;Lnet/minecraft/world/entity/Entity;)Z")
     private boolean addEffect(MobEffectInstance newEffect, Entity source, Operation<Boolean> original) {
+        if (CrowdRandom.ENABLED && MobTurn.active() && !MobTurn.owns(this)) MobTurn.gate("add-effect");
         ForeignMainWork.changes(this);
         if (ForeignEntityEffects.isForeign(this)) {
             return IslandMainCall.call("an effect on another island's entity",
@@ -154,6 +162,7 @@ public abstract class LivingEntityMixin extends Entity {
 
     @WrapMethod(method = "removeEffect")
     private boolean removeEffect(Holder<MobEffect> effect, Operation<Boolean> original) {
+        if (CrowdRandom.ENABLED && MobTurn.active() && !MobTurn.owns(this)) MobTurn.gate("remove-effect");
         ForeignMainWork.changes(this);
         synchronized (FabroliaLocks.entityLock(this.fabrolia$lock)) {
             return effect != null ? original.call(effect) : false;
@@ -162,11 +171,13 @@ public abstract class LivingEntityMixin extends Entity {
 
     @WrapMethod(method = "hasEffect")
     public boolean hasEffect(Holder<MobEffect> effect, Operation<Boolean> original) {
-        return effect != null ? original.call(effect) : false;
+        var state = CrowdRandom.ENABLED ? MobTurn.published(this) : null;
+        return effect != null && (state == null ? original.call(effect) : state.effect(effect) != null);
     }
 
     @WrapMethod(method = "removeAllEffects")
     private boolean removeAllEffects(Operation<Boolean> original) {
+        if (CrowdRandom.ENABLED && MobTurn.active() && !MobTurn.owns(this)) MobTurn.gate("remove-effects");
         ForeignMainWork.changes(this);
         synchronized (FabroliaLocks.entityLock(this.fabrolia$lock)) {
             return original.call();

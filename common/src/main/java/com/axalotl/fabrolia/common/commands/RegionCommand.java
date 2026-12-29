@@ -6,6 +6,8 @@ import com.axalotl.fabrolia.common.platform.PlatformPermission;
 import com.axalotl.fabrolia.common.platform.PlatformUtils;
 import com.axalotl.fabrolia.common.regions.AsyncIslandPlayerTicks;
 import com.axalotl.fabrolia.common.regions.CrossDimLinks;
+import com.axalotl.fabrolia.common.regions.CrowdRandom;
+import com.axalotl.fabrolia.common.regions.MobTurn;
 import com.axalotl.fabrolia.common.regions.FailStops;
 import com.axalotl.fabrolia.common.regions.ForeignMainWork;
 import com.axalotl.fabrolia.common.regions.IslandClock;
@@ -206,6 +208,24 @@ public final class RegionCommand {
                     send(ctx, "island entity phase: ",
                             "parallel — split dense calculations, keep vanilla tick order "
                             + "(from the next unit)", true);
+                    return 1;
+                })));
+
+        regionsCmd.then(literal("islandcrowd").requires(PlatformPermission.require("command.regions.toggle", 4))
+                .executes(ctx -> {
+                    send(ctx, "island crowd: ", CrowdRandom.ENABLED ? "on" : "off", false);
+                    return 1;
+                })
+                .then(literal("on").executes(ctx -> {
+                    FabroliaConfig.islandCrowdParallel = true;
+                    FabroliaCommand.saveConfig(ctx.getSource());
+                    send(ctx, "island crowd: ", "on after restart", true);
+                    return 1;
+                }))
+                .then(literal("off").executes(ctx -> {
+                    FabroliaConfig.islandCrowdParallel = false;
+                    FabroliaCommand.saveConfig(ctx.getSource());
+                    send(ctx, "island crowd: ", "off after restart", true);
                     return 1;
                 })));
 
@@ -666,6 +686,8 @@ public final class RegionCommand {
         out.line("Players tick on their island", InfoText.onOff(FabroliaConfig.enablePlayerTickActor));
         out.line("Island entities", InfoText.text(FabroliaConfig.islandEntityParallel
                 ? "parallel calculations (vanilla order)" : "vanilla order (serial)", ChatFormatting.WHITE));
+        out.line("Island crowd", InfoText.join(InfoText.onOff(CrowdRandom.ENABLED),
+                InfoText.text(MobTurn.statistics(), ChatFormatting.WHITE)));
         out.line("Main thread", mainTick(server));
         if (!active) {
             out.note("Region threading is off: the whole server ticks on the main thread.");

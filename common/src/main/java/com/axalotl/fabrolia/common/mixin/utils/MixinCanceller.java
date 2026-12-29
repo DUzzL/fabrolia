@@ -18,6 +18,7 @@ public class MixinCanceller implements com.bawnorton.mixinsquared.api.MixinCance
     static final Map<String, String> LITHIUM_COMPANIONS = Map.ofEntries(
             Map.entry("FabroliaLithiumBrainMemoryCounterMixin", "ai.task.memory_changes.BrainMixin"),
             Map.entry("FabroliaLithiumBrainMemoryBumpMixin", "ai.task.memory_changes.BrainMixin"),
+            Map.entry("FabroliaLithiumCrowdSectionMixin", "util.section_data_storage.LevelChunkSectionMixin"),
             Map.entry("FabroliaLithiumPoiStorageMixin", "ai.poi.SectionStorageMixin"),
             Map.entry("FabroliaLithiumPoiSectionSnapshotMixin", "ai.poi.PoiSectionMixin"),
             Map.entry("FabroliaLithiumPoiTakeAtMixin", "ai.poi.PoiManagerMixin"),

@@ -1,5 +1,6 @@
 package com.axalotl.fabrolia.common.mixin.utils;
 
+import com.axalotl.fabrolia.common.compat.CrowdStartup;
 import com.axalotl.fabrolia.common.compat.ForeignTickHandlers;
 import com.axalotl.fabrolia.common.compat.ModSharedState;
 import com.axalotl.fabrolia.common.compat.OtherModOptions;
@@ -114,6 +115,8 @@ public class SynchronisePlugin implements IMixinConfigPlugin {
 
     @Override
     public boolean shouldApplyMixin(String targetClassName, String mixinClassName) {
+        if ((mixinClassName.contains(".mixin.mobs.") || mixinClassName.endsWith(".CrowdRandomMixin")
+                || mixinClassName.contains(".FabroliaLithiumCrowd")) && !CrowdStartup.ENABLED) return false;
         if (mixinClassName.equals("com.axalotl.fabrolia.common.mixin.server.ModernFixHolderMixin")) {
             return MixinCanceller.modLoaded("modernfix")
                     && OtherModOptions.modernFixPublishesFullEarly(MixinCanceller.modLoaded("neoforge"));

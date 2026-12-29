@@ -61,6 +61,7 @@ public final class RegionWorkerThread extends Thread {
 
     /** Thread-confined opaque order-id execution state (ThreadLocal on other threads). */
     Object orderExecution;
+    OrderIds.Producer orderProducer;
 
     /** Thread-confined tracker publication/commit markers ({@link IslandEntityTracking}). */
     final IslandEntityTracking.TrackingScope trackingScope = new IslandEntityTracking.TrackingScope();
@@ -85,13 +86,29 @@ public final class RegionWorkerThread extends Thread {
     /** Reusable serial entity cut, detached while in use on this worker. */
     RegionizedServer.IslandVisits idleIslandVisits;
 
+    /** Only set while running the parallel prefix of a mob turn. */
+    MobTurn mobTurn;
+    CrowdRandom crowdRandom;
+
+    CrowdRandom enterVisit(CrowdRandom.Phase phase, int rank) {
+        if (crowdRandom == null) crowdRandom = new CrowdRandom();
+        crowdRandom.enter(phase, rank);
+        return crowdRandom;
+    }
+
+    boolean isPoolWorker() { return readyOwner != null; }
+
+    void runMobTurns(int count, MobBatch.Turns turns) {
+        readyOwner.runMobTurns(count, turns);
+    }
+
     /** Carrier-confined preparation buffer and scoped hint for native table lookup. */
     RegionalHolderLookup idleHolderLookup;
     RegionalHolderLookup activeHolderLookup;
 
     /** Joined island entity passes keep the pre-join setting; other preparations read the live config. */
     public boolean allowsParallelCalculations() {
-        if (readyOwner == null || Thread.currentThread() != this
+        if (readyOwner == null || Thread.currentThread() != this || mobTurn != null
                 || FabroliaConfig.disabled || !FabroliaConfig.enableRegionThreading) return false;
         var scope = exclusiveEntityPhase;
         return scope == null ? FabroliaConfig.islandEntityParallel : scope.parallelCalculations;

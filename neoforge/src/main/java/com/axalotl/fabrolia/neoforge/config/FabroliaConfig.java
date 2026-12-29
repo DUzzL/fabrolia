@@ -39,6 +39,7 @@ public class FabroliaConfig {
     private static final ModConfigSpec.IntValue regionWorkerCount;
 
     private static final ModConfigSpec.BooleanValue islandEntityParallel;
+    private static final ModConfigSpec.BooleanValue islandCrowdParallel;
     private static final ModConfigSpec.BooleanValue fabroliaCrossDimCoupling;
 
     static {
@@ -77,6 +78,8 @@ public class FabroliaConfig {
         BUILDER.push("islands");
         islandEntityParallel = BUILDER.comment("Parallelize dense entity calculations. Entity ticks stay in vanilla order. Runtime: /fabrolia regions islandentities vanilla|parallel.")
                 .define("islandEntityParallel", com.axalotl.fabrolia.common.config.FabroliaConfig.islandEntityParallel);
+        islandCrowdParallel = BUILDER.comment("Tick vanilla mobs together using start-of-wave neighbours and per-turn randomness. Requires a restart.")
+                .define("islandCrowdParallel", com.axalotl.fabrolia.common.config.FabroliaConfig.islandCrowdParallel);
         fabroliaCrossDimCoupling = BUILDER.comment("Overworld and Nether islands that overlap share one clock anchor and the lower TPS. Runtime: /fabrolia regions crossdim on|off.")
                 .define("fabroliaCrossDimCoupling", com.axalotl.fabrolia.common.config.FabroliaConfig.fabroliaCrossDimCoupling);
         BUILDER.pop();
@@ -98,6 +101,7 @@ public class FabroliaConfig {
         com.axalotl.fabrolia.common.config.FabroliaConfig.regionWorkerCount = regionWorkerCount.get();
 
         com.axalotl.fabrolia.common.config.FabroliaConfig.islandEntityParallel = islandEntityParallel.get();
+        com.axalotl.fabrolia.common.config.FabroliaConfig.islandCrowdParallel = islandCrowdParallel.get();
         com.axalotl.fabrolia.common.config.FabroliaConfig.fabroliaCrossDimCoupling = fabroliaCrossDimCoupling.get();
 
         List<? extends String> entries = synchronizedEntities.get();
@@ -148,6 +152,7 @@ public class FabroliaConfig {
         regionWorkerCount.set(com.axalotl.fabrolia.common.config.FabroliaConfig.regionWorkerCount);
 
         islandEntityParallel.set(com.axalotl.fabrolia.common.config.FabroliaConfig.islandEntityParallel);
+        islandCrowdParallel.set(com.axalotl.fabrolia.common.config.FabroliaConfig.islandCrowdParallel);
         fabroliaCrossDimCoupling.set(com.axalotl.fabrolia.common.config.FabroliaConfig.fabroliaCrossDimCoupling);
 
         synchronizedEntities.set(new ArrayList<>(com.axalotl.fabrolia.common.config.FabroliaConfig.synchronizedEntities));

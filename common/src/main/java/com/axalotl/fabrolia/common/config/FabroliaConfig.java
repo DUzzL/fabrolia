@@ -38,6 +38,8 @@ public class FabroliaConfig {
     public static boolean regionEventScheduler = true;
     /** Split dense entity calculations across shared workers; sampled once per island unit. */
     public static volatile boolean islandEntityParallel = true;
+    /** Requested at the next process start; mixins cannot be installed by a config reload. */
+    public static volatile boolean islandCrowdParallel = false;
     /** Couples linked Overworld/Nether islands to one deadline anchor and lower-TPS-wins cadence. */
     public static volatile boolean fabroliaCrossDimCoupling = true;
     /**

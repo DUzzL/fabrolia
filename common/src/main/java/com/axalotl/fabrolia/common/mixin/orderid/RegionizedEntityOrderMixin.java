@@ -15,9 +15,9 @@ import org.spongepowered.asm.mixin.injection.Coerce;
 
 @Mixin(value = RegionizedServer.class, remap = false)
 abstract class RegionizedEntityOrderMixin {
-    @WrapOperation(method = "tickIslandEntitiesInVanillaOrder", at = @At(value = "INVOKE",
+    @WrapOperation(method = {"tickIslandEntitiesInVanillaOrder", "tickMob"}, at = @At(value = "INVOKE",
             target = "Lcom/axalotl/fabrolia/common/regions/RegionizedServer;tickOne(Lcom/axalotl/fabrolia/common/regions/Region;Lnet/minecraft/world/entity/Entity;Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/TickRateManager;Ljava/util/function/LongPredicate;Lcom/axalotl/fabrolia/common/regions/EntityChunkGate;)V"),
-            require = 1, allow = 1)
+            require = 2, allow = 2)
     private void fabrolia$entityTickSource(RegionizedServer server, Region region, Entity entity, ServerLevel level,
             TickRateManager tickRate, LongPredicate distance, @Coerce Object gate, Operation<Void> original) {
         long previous = OrderIds.enterSource(((OrderIds.EntityAccess) entity).fabrolia$entityTickOrder());

@@ -414,6 +414,11 @@ public final class Region {
         return ready;
     }
 
+    /** A stopped turn lends the existing claim without opening a window for another task. */
+    void handOffMobClaim(Thread from, Thread to) {
+        if (!currentWorker.compareAndSet(from, to)) throw new IllegalStateException("Lost mob turn region claim");
+    }
+
     void release(Thread worker) {
         currentWorker.compareAndSet(worker, null);
     }

@@ -9,6 +9,8 @@ import com.axalotl.fabrolia.common.regions.FailStops;
 import com.axalotl.fabrolia.common.regions.ForeignEntityEffects;
 import com.axalotl.fabrolia.common.regions.ForeignMainWork;
 import com.axalotl.fabrolia.common.regions.IslandMainCall;
+import com.axalotl.fabrolia.common.regions.CrowdRandom;
+import com.axalotl.fabrolia.common.regions.MobTurn;
 import com.axalotl.fabrolia.common.regions.NetherPortalPlayerAccess;
 import com.axalotl.fabrolia.common.regions.NetherPortalTransfers;
 import com.axalotl.fabrolia.common.regions.RegionKeyed;
@@ -283,6 +285,7 @@ public abstract class EntityMixin implements ParallelProcessor.TickGuard, Region
 
     @WrapMethod(method = "setRemoved(Lnet/minecraft/world/entity/Entity$RemovalReason;)V")
     private void setRemoved(Entity.RemovalReason reason, Operation<Void> original) {
+        if (CrowdRandom.ENABLED) MobTurn.gate("remove");
         Entity self = (Entity) (Object) this;
         ForeignMainWork.changes(self);
         if (fabrolia$portalPending && !(self instanceof ServerPlayer)
@@ -360,6 +363,7 @@ public abstract class EntityMixin implements ParallelProcessor.TickGuard, Region
 
     @WrapMethod(method = "ejectPassengers()V")
     private void ejectPassengers(Operation<Void> original) {
+        if (CrowdRandom.ENABLED && !((Entity) (Object) this).getPassengers().isEmpty()) MobTurn.gate("mount");
         Entity self = (Entity) (Object) this;
         fabrolia$withPlayerLifecycleLease(LifecycleMutationKind.SOFT_HANDOFF, new Entity[]{self}, () -> {
             synchronized (FabroliaLocks.entityLock(fabrolia$lock)) {
@@ -371,6 +375,7 @@ public abstract class EntityMixin implements ParallelProcessor.TickGuard, Region
 
     @WrapMethod(method = "startRiding(Lnet/minecraft/world/entity/Entity;ZZ)Z")
     private boolean startRiding(Entity entityToRide, boolean force, boolean sendEventAndTriggers, Operation<Boolean> original) {
+        if (CrowdRandom.ENABLED) MobTurn.gate("mount");
         if (ForeignEntityEffects.eitherForeign((Entity) (Object) this, entityToRide)) {
             return IslandMainCall.call("a ride",
                     () -> fabrolia$rideUnderLease(entityToRide, force, sendEventAndTriggers, original), () -> false);
@@ -399,6 +404,7 @@ public abstract class EntityMixin implements ParallelProcessor.TickGuard, Region
     @WrapMethod(method = "teleport(Lnet/minecraft/world/level/portal/TeleportTransition;)"
             + "Lnet/minecraft/world/entity/Entity;")
     private Entity fabrolia$teleportOnMain(TeleportTransition transition, Operation<Entity> original) {
+        if (CrowdRandom.ENABLED) MobTurn.gate("teleport");
         Entity self = (Entity) (Object) this;
         if (IslandMainCall.inIslandTick() && (ForeignEntityEffects.isForeign(self)
                 || transition.newLevel() != self.level() && ForeignEntityEffects.carriesPlayer(self))) {
@@ -426,6 +432,7 @@ public abstract class EntityMixin implements ParallelProcessor.TickGuard, Region
 
     @WrapMethod(method = "teleportTo(DDD)V")
     private void fabrolia$moveOnMain(double x, double y, double z, Operation<Void> original) {
+        if (CrowdRandom.ENABLED) MobTurn.gate("teleport");
         if (ForeignEntityEffects.isForeign((Entity) (Object) this)) {
             IslandMainCall.run("an entity's teleport", () -> original.call(x, y, z));
             return;
@@ -476,6 +483,7 @@ public abstract class EntityMixin implements ParallelProcessor.TickGuard, Region
     @WrapMethod(method = "removeVehicle()V")
     private void removeVehicle(Operation<Void> original) {
         Entity self = (Entity) (Object) this;
+        if (CrowdRandom.ENABLED && self.isPassenger()) MobTurn.gate("mount");
         Entity[] participants = new Entity[]{self};
         fabrolia$withPlayerLifecycleLease(LifecycleMutationKind.SOFT_HANDOFF, participants, () -> {
             synchronized (FabroliaLocks.entityLock(fabrolia$lock)) {

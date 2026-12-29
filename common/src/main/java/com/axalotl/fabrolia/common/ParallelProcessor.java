@@ -8,6 +8,7 @@ import com.axalotl.fabrolia.common.parallelised.advancement.AdvancementBuffer;
 import com.axalotl.fabrolia.common.parallelised.utils.FabroliaNavAudit;
 import com.axalotl.fabrolia.common.regions.ChunkDelivery;
 import com.axalotl.fabrolia.common.regions.EntityTickLease;
+import com.axalotl.fabrolia.common.regions.MobTurn;
 import com.axalotl.fabrolia.common.regions.FailStops;
 import com.axalotl.fabrolia.common.regions.FlatOwnerTasks;
 import com.axalotl.fabrolia.common.regions.IslandCommands;
@@ -364,7 +365,7 @@ public final class ParallelProcessor {
      * because region tasks are already serial per island.
      */
     public static boolean requiresMainThread(Entity entity) {
-        // Wither tracking/visibility teardown mutates its boss event; keep the whole tree on main.
+        // Outside a published mob turn, boss tracking and the multipart index still require Main.
         return requiresMainThreadTree(entity);
     }
 
@@ -557,7 +558,7 @@ public final class ParallelProcessor {
     }
 
     private static boolean requiresMainThreadTree(Entity entity) {
-        if (entity instanceof WitherBoss || entity instanceof EnderDragon
+        if ((entity instanceof WitherBoss || entity instanceof EnderDragon) && !MobTurn.owns(entity)
                 || entity instanceof ServerPlayer
                 || (immutableTypeFlags(entity) & SYNC_API_UNSUPPORTED) != 0) return true;
         for (Entity passenger : entity.getPassengers()) {
@@ -610,6 +611,18 @@ public final class ParallelProcessor {
      */
     private static void throwOwnFailure(Throwable thrown) {
         if (RegionScheduler.workerFailureOrNull() == null) FailStops.<RuntimeException>rethrow(thrown);
+    }
+
+    /** Preserve the loader's erroring-entity policy without re-entering the actor's body or counting a tick. */
+    public static void applyMobEffects(Entity actor, Runnable effects) {
+        actor.level().guardEntityTick(entity -> {
+            try {
+                effects.run();
+            } catch (Throwable thrown) {
+                throwOwnFailure(thrown);
+            }
+        }, actor);
+        RegionScheduler.throwWorkerFailureIfAny();
     }
 
     /** Runs a deferred passenger tick inside vanilla's {@code guardEntityTick} crash boundary. */

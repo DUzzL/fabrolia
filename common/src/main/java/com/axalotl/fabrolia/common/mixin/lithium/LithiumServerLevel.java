@@ -6,6 +6,8 @@ import com.axalotl.fabrolia.common.parallelised.utils.FabroliaPushableEntityQuer
 import com.axalotl.fabrolia.common.parallelised.utils.FabroliaSafeNavigation;
 import com.axalotl.fabrolia.common.parallelised.utils.NavAuditSupport;
 import com.axalotl.fabrolia.common.parallelised.utils.NavigationBatchState;
+import com.axalotl.fabrolia.common.regions.CrowdRandom;
+import com.axalotl.fabrolia.common.regions.MobTurn;
 import com.axalotl.fabrolia.common.regions.NavRecompute;
 import com.llamalad7.mixinextras.sugar.Local;
 import net.caffeinemc.mods.lithium.common.entity.NavigatingEntity;
@@ -90,13 +92,17 @@ public abstract class LithiumServerLevel extends Level implements WorldGenLevel,
     @Override
     public void lithium$setNavigationActive(Mob mobEntity) {
         PathNavigation nav = ((NavigatingEntity) mobEntity).lithium$getRegisteredNavigation();
-        if (nav != null) fabrolia$navigationState.activate(nav);
+        if (nav == null) return;
+        if (CrowdRandom.ENABLED && MobTurn.active()) MobTurn.record(() -> fabrolia$navigationState.activate(nav));
+        else fabrolia$navigationState.activate(nav);
     }
 
     @Override
     public void lithium$setNavigationInactive(Mob mobEntity) {
         PathNavigation nav = ((NavigatingEntity) mobEntity).lithium$getRegisteredNavigation();
-        if (nav != null) fabrolia$navigationState.deactivate(nav);
+        if (nav == null) return;
+        if (CrowdRandom.ENABLED && MobTurn.active()) MobTurn.record(() -> fabrolia$navigationState.deactivate(nav));
+        else fabrolia$navigationState.deactivate(nav);
     }
 
     /**

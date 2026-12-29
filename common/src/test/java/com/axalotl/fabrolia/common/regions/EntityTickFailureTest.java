@@ -76,6 +76,28 @@ final class EntityTickFailureTest {
     }
 
     @Test
+    void loaderCanContainAFailureInAPostponedEffect() throws Exception {
+        FailingLevel level = level(null);
+        level.contains = true;
+        Beast actor = beast();
+        TestUnsafe.set(Entity.class, actor, "level", level);
+        MobTurn turn = new MobTurn();
+        var task = new java.util.concurrent.FutureTask<Void>(() -> {
+            var worker = (RegionWorkerThread) Thread.currentThread();
+            worker.islandDispatchInFlight = true;
+            turn.enter(worker, null, reason -> { throw new AssertionError(reason); });
+            try { MobTurn.record(() -> { throw ForeignMod.exception("broken pickup"); }); }
+            finally { turn.leave(worker); }
+            return null;
+        });
+        new RegionWorkerThread(task, "post-effect").start();
+        task.get(3, java.util.concurrent.TimeUnit.SECONDS);
+        turn.apply(actor);
+        assertEquals(1, level.contained);
+        assertNull(RegionScheduler.workerFailureOrNull());
+    }
+
+    @Test
     void aContainedFailureIsNoReasonToStop() throws Exception {
         FailingLevel level = level(ForeignMod.exception("a broken entity"));
         level.contains = true;

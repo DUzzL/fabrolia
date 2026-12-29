@@ -53,6 +53,7 @@ public final class IslandMainCall {
 
     /** Runs {@code vanillaCall} on Main (or defers it and returns {@code unanswered} if this thread cannot park). */
     public static <T> T call(String label, Supplier<T> vanillaCall, Supplier<T> unanswered) {
+        if (CrowdRandom.ENABLED) MobTurn.gate("main");
         if (!(Thread.currentThread() instanceof RegionWorkerThread worker)) {
             MinecraftServer server = ParallelProcessor.getServer();
             return ForeignThreadHandoff.isForeign(server)
@@ -75,6 +76,7 @@ public final class IslandMainCall {
 
     /** {@link #call} for immediate changes; runs inline if this thread cannot park. */
     public static <T> T callNow(String label, Supplier<T> vanillaCall) {
+        if (CrowdRandom.ENABLED) MobTurn.gate("main");
         if (!(Thread.currentThread() instanceof RegionWorkerThread worker)) return vanillaCall.get();
         report(label);
         VanillaOutcome<T> outcome = parked(worker, label, vanillaCall);

@@ -11,6 +11,9 @@ import java.util.ArrayList;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.Executor;
+import java.util.concurrent.SynchronousQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
@@ -1134,6 +1137,7 @@ public final class RegionWorkerPool {
             }
         }
         try {
+            if (mobSpares != null) mobSpares.close();
             LOGGER.info("RegionWorkerPool: stopped");
         } catch (Throwable diagnosticFailure) {
             failure = FailStops.mergeFailureCapped(failure, diagnosticFailure);
@@ -2529,7 +2533,32 @@ public final class RegionWorkerPool {
         return enqueueRootTask(globalTasks, task, false, false, "deferred global task was rejected");
     }
 
+    private ThreadPoolExecutor mobSpares;
+
+    /** Direct handoff only. The live unit owns and joins every spare before its step token expires. */
+    private synchronized Executor mobSpares() {
+        if (mobSpares == null) {
+            mobSpares = new ThreadPoolExecutor(0, Integer.MAX_VALUE, 120, TimeUnit.SECONDS,
+                    new SynchronousQueue<>(), body -> {
+                var thread = new RegionWorkerThread(body, "Fabrolia-Region-Spare-" + WORKER_COUNTER.incrementAndGet());
+                thread.setDaemon(true);
+                thread.setPriority(FabroliaConfig.getThreadPriority());
+                return thread;
+            });
+        }
+        return mobSpares;
+    }
+
+    void runMobTurns(int count, MobBatch.Turns turns) {
+        var batch = new MobBatch(turns, mobSpares(), count);
+        if (!runParts(count, 8, (from, to) -> batch.help(), batch)) batch.finish(null);
+    }
+
     boolean tryRunEntityCalculation(int size, int minimumBatch, RegionScheduler.IntRangeTask body) {
+        return runParts(size, minimumBatch, body, null);
+    }
+
+    private boolean runParts(int size, int minimumBatch, RegionScheduler.IntRangeTask body, MobBatch mobs) {
         int ranges = Math.min(size(), size / minimumBatch);
         if (ranges < 2 || !(Thread.currentThread() instanceof RegionWorkerThread origin)
                 || origin.readyIndex(this) < 0 || currentThreadCausalStepForThisPoolOrNull() == null) {
@@ -2537,8 +2566,10 @@ public final class RegionWorkerPool {
         }
         var fanIn = new RegionTaskFanIn();
         var signals = new CalculationSignal[ranges];
+        Throwable dispatchFailure = null;
+        int first = mobs == null ? 0 : 1;
         try {
-            for (int i = 0; i < ranges; i++) {
+            for (int i = first; i < ranges; i++) {
                 int start = (int) ((long) size * i / ranges);
                 int end = (int) ((long) size * (i + 1) / ranges);
                 var part = fanIn.register(() -> {
@@ -2547,7 +2578,7 @@ public final class RegionWorkerPool {
                     RegionWorkerThread worker = (RegionWorkerThread) Thread.currentThread();
                     if (worker != origin) worker.remoteCalculations++;
                 });
-                signals[i] = new CalculationSignal(part);
+                signals[i] = new CalculationSignal(part, mobs != null);
             }
             synchronized (lifecycleLock) {
                 throwIfFailed();
@@ -2558,8 +2589,16 @@ public final class RegionWorkerPool {
                 }
             }
             wake(ranges - 1);
-            // Only this batch's own signals: no caller waits for its unstarted work or enters other regions' bodies.
-            for (CalculationSignal signal : signals) signal.run();
+        } catch (Throwable failure) {
+            dispatchFailure = publishAndSelectFatal(failure);
+            fanIn.fail(dispatchFailure);
+        }
+        try {
+            // Even a partial dispatch may have stopped a turn that only the coordinator can release.
+            if (mobs != null) mobs.finish(dispatchFailure);
+            if (dispatchFailure == null) {
+                for (int i = first; i < ranges; i++) signals[i].run();
+            }
         } catch (Throwable failure) {
             fanIn.fail(publishAndSelectFatal(failure));
         }
@@ -2572,8 +2611,11 @@ public final class RegionWorkerPool {
             implements Runnable, RegionTaskFanIn.CancellableQueueEntry {
         private final AtomicReference<RegionTaskFanIn.RegisteredTask> action;
 
-        CalculationSignal(RegionTaskFanIn.RegisteredTask action) {
+        private final boolean stoppable;
+
+        CalculationSignal(RegionTaskFanIn.RegisteredTask action, boolean stoppable) {
             this.action = new AtomicReference<>(action);
+            this.stoppable = stoppable;
         }
 
         @Override public void run() {
@@ -2584,6 +2626,13 @@ public final class RegionWorkerPool {
             EpochDomain domain = worker.currentDomain;
             IslandEntityPhaseScope exclusive = worker.exclusiveEntityPhase;
             FunctionPartition function = worker.functionScope;
+            // A coordinator pumping barrier dependencies still owes its own island a fence ACK.
+            // Its signal is optional: the spare can drain the entire wave.
+            if (stoppable && (region != null || domain != null || exclusive != null || function != null
+                    || worker.unitRuntime != null || worker.islandDispatchInFlight || worker.mobTurn != null)) {
+                task.cancelBeforeStart(null);
+                return;
+            }
             worker.currentRegion = null;
             worker.currentDomain = null;
             worker.exclusiveEntityPhase = null;

@@ -28,6 +28,8 @@ import com.axalotl.fabrolia.common.regions.IslandCommands;
 import com.axalotl.fabrolia.common.regions.IslandFunctionHead;
 import com.axalotl.fabrolia.common.regions.IslandMainCall;
 import com.axalotl.fabrolia.common.regions.IslandScheduledTicks;
+import com.axalotl.fabrolia.common.regions.CrowdRandom;
+import com.axalotl.fabrolia.common.regions.MobTurn;
 import com.axalotl.fabrolia.common.regions.NavRecompute;
 import com.axalotl.fabrolia.common.regions.NetherPortalTransfers;
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
@@ -260,7 +262,7 @@ public abstract class ServerLevelMixin extends Level implements WorldGenLevel,
         if (!guard.fabrolia$tryBeginTick()) return;
         Throwable failure = null;
         try {
-            original.call(entity);
+            if (!CrowdRandom.ENABLED || MobTurn.admitBody(entity)) original.call(entity);
         } catch (Throwable thrown) {
             failure = thrown;
         } finally {
@@ -401,7 +403,7 @@ public abstract class ServerLevelMixin extends Level implements WorldGenLevel,
         if (!guard.fabrolia$tryBeginTick()) return;
         Throwable failure = null;
         try {
-            original.call(vehicle, entity);
+            if (!CrowdRandom.ENABLED || MobTurn.admitBody(entity)) original.call(vehicle, entity);
         } catch (Throwable thrown) {
             // The root's guardEntityTick decides, as in fabrolia$guardTickNonPassenger.
             failure = thrown;

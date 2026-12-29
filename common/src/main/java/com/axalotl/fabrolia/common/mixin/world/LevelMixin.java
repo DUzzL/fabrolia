@@ -8,6 +8,8 @@ import com.axalotl.fabrolia.common.regions.ForeignMainWork;
 import com.axalotl.fabrolia.common.regions.FreshBlockEntities;
 import com.axalotl.fabrolia.common.regions.IslandBlockEntityTicks;
 import com.axalotl.fabrolia.common.regions.IslandMainCall;
+import com.axalotl.fabrolia.common.regions.CrowdRandom;
+import com.axalotl.fabrolia.common.regions.MobTurn;
 import com.axalotl.fabrolia.common.regions.RegionAccessDetector;
 import com.axalotl.fabrolia.common.regions.RegionWorkerThread;
 import com.axalotl.fabrolia.common.regions.RegionizedServer;
@@ -86,6 +88,7 @@ public abstract class LevelMixin implements LevelAccessor, AutoCloseable,
             at = @At("HEAD"), cancellable = true)
     private void fabrolia$regionAccessProbe(BlockPos pos, BlockState state, int flags, int recursionLeft,
                                             CallbackInfoReturnable<Boolean> cir) {
+        if (CrowdRandom.ENABLED) MobTurn.gate("block");
         if (RegionAccessDetector.onBlockWrite((Level) (Object) this, pos)) {
             BlockPos target = pos.immutable();
             boolean[] later = new boolean[1];
@@ -126,6 +129,7 @@ public abstract class LevelMixin implements LevelAccessor, AutoCloseable,
     /** Serializes subTickCount increments so parallel schedulers never emit duplicate subTickOrder ties. */
     @WrapMethod(method = "nextSubTickCount")
     private long fabrolia$atomicSubTick(Operation<Long> original) {
+        if (CrowdRandom.ENABLED) MobTurn.gate("schedule");
         synchronized (fabrolia$subTickLock) {
             return original.call();
         }

@@ -1721,6 +1721,13 @@ public final class RegionScheduler {
                                         Runnable completion, boolean vanillaGuarded, boolean allIslandsFenced,
                                         ServerLevel joinLevel) {
         if (admission == null) throw new NullPointerException("admission");
+        // Main consumes a FIFO. A faster later turn must not publish its fenced blast first.
+        if (MobTurn.active()) {
+            MobTurn.ordered(allIslandsFenced ? "main-fence" : "main-sync");
+            MobTurn.record(() -> publishMainSync(e, vehicle, admission, completion, vanillaGuarded,
+                    allIslandsFenced, joinLevel));
+            return;
+        }
         RegionWorkerPool owner = pool;
         if (owner == null) {
             throw new IllegalStateException("MAIN_SYNC publication without a live region pool");

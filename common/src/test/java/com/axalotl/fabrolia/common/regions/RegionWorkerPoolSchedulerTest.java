@@ -489,6 +489,58 @@ class RegionWorkerPoolSchedulerTest {
     }
 
     @Test
+    void aCoordinatorPumpingItsBarrierCannotJoinAStoppableMobTurn() {
+        var pool = new RegionWorkerPool(2);
+        var pumping = new CountDownLatch(1);
+        var first = new CountDownLatch(1);
+        var pumped = new CountDownLatch(1);
+        var done = new CountDownLatch(1);
+        var trespassed = new AtomicBoolean();
+        var calls = new AtomicInteger();
+        var domain = new EpochDomain();
+        var retained = new AtomicReference<Thread>();
+        pool.start();
+        try {
+            assertTrue(pool.enqueueUnit(() -> {
+                var worker = (RegionWorkerThread) Thread.currentThread();
+                retained.set(worker);
+                worker.currentDomain = domain;
+                worker.islandDispatchInFlight = true;
+                pumping.countDown();
+                try {
+                    await(first);
+                    pool.workBarrierDependenciesOnce(worker);
+                    assertSame(domain, worker.currentDomain);
+                } finally {
+                    worker.currentDomain = null;
+                    worker.islandDispatchInFlight = false;
+                    pumped.countDown();
+                }
+            }));
+            await(pumping);
+            assertTrue(pool.enqueueUnit(() -> {
+                try {
+                    pool.runMobTurns(16, new MobBatch.Turns() {
+                        @Override public void run(int index, java.util.function.Consumer<String> gate) {
+                            if (Thread.currentThread() == retained.get()) trespassed.set(true);
+                            calls.incrementAndGet();
+                            if (index == 0) { first.countDown(); await(pumped); }
+                        }
+                        @Override public void apply(int index, String reason) {}
+                    });
+                } finally { done.countDown(); }
+            }));
+            await(done);
+        } finally {
+            first.countDown();
+            pumped.countDown();
+            pool.stop();
+        }
+        assertEquals(16, calls.get());
+        assertFalse(trespassed.get(), "a parked coordinator cannot answer its own island's Main fence");
+    }
+
+    @Test
     void pureCalculationJoinsTheEnteredRemoteBodyEvenWhenItsSiblingFails() throws InterruptedException {
         var pool = new RegionWorkerPool(2);
         var remoteEntered = new CountDownLatch(1);

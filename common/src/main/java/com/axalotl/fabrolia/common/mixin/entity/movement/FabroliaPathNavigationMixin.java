@@ -1,6 +1,8 @@
 package com.axalotl.fabrolia.common.mixin.entity.movement;
 
 import com.axalotl.fabrolia.common.parallelised.utils.FabroliaSafeNavigation;
+import com.axalotl.fabrolia.common.regions.CrowdRandom;
+import com.axalotl.fabrolia.common.regions.MobTurn;
 import com.axalotl.fabrolia.common.regions.NavRecompute;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
@@ -45,6 +47,11 @@ public abstract class FabroliaPathNavigationMixin implements FabroliaSafeNavigat
      */
     @Inject(method = "stop", at = @At("HEAD"), cancellable = true)
     private void fabrolia$routedStop(CallbackInfo ci) {
+        if (CrowdRandom.ENABLED && MobTurn.active() && !MobTurn.owns(mob)) {
+            MobTurn.record(((PathNavigation) (Object) this)::stop);
+            ci.cancel();
+            return;
+        }
         if (this.level instanceof ServerLevel serverLevel
                 && NavRecompute.stopCrossContextDeferred(
                         serverLevel, this.mob, (PathNavigation) (Object) this)) {

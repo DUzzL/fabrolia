@@ -1,5 +1,7 @@
 package com.axalotl.fabrolia.common.mixin.utils;
 
+import com.axalotl.fabrolia.common.regions.CrowdRandom;
+import com.axalotl.fabrolia.common.regions.MobTurn;
 import com.axalotl.fabrolia.common.regions.NetherPortalTransfers;
 import com.axalotl.fabrolia.common.parallelised.utils.PlayerDimensionTransition;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
@@ -48,6 +50,7 @@ public abstract class EntityHandlePortalMixin {
         if (process == null) return;
 
         if (process.processPortalTeleportation(serverLevel, self, this.canUsePortal(false))) {
+            if (CrowdRandom.ENABLED) MobTurn.gate("dimension");
             Portal portal = process.portal;
 
             if (portal instanceof NetherPortalBlock netherPortal) {
