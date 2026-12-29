@@ -2,6 +2,7 @@ package com.axalotl.fabrolia.common.mixin.server;
 
 import com.axalotl.fabrolia.common.parallelised.utils.TickingChunksAccess;
 import com.axalotl.fabrolia.common.regions.DiskSectionAttachments;
+import com.axalotl.fabrolia.common.regions.EntityVisibilityTransitions;
 import com.axalotl.fabrolia.common.regions.FailStops;
 import com.axalotl.fabrolia.common.regions.IslandCommands;
 import com.axalotl.fabrolia.common.regions.IslandRegistry;
@@ -47,7 +48,7 @@ import java.util.function.LongFunction;
  * Priority 900 wraps C2ME's default-priority rewrite and is idempotent without C2ME.
  */
 @Mixin(value = PersistentEntitySectionManager.class, priority = 900)
-public abstract class PersistentEntityUnloadRetryMixin implements TickingChunksAccess {
+public abstract class PersistentEntityUnloadRetryMixin implements TickingChunksAccess, EntityVisibilityTransitions {
 
     @Shadow @Final @Mutable private LongSet chunksToUnload;
     @Shadow @Final private Long2ObjectMap<Visibility> chunkVisibility;
@@ -127,14 +128,15 @@ public abstract class PersistentEntityUnloadRetryMixin implements TickingChunksA
      */
     @WrapMethod(method = "updateChunkStatus(Lnet/minecraft/world/level/ChunkPos;Lnet/minecraft/world/level/entity/Visibility;)V")
     private void fabrolia$serializeUnloadStatusMutation(ChunkPos pos, Visibility visibility, Operation<Void> original) {
+        var runtime = RegionScheduler.forEntityManager(this);
         RegionScheduler.runSuccessBodyIfHealthy(() ->
-                fabrolia$statusTransitions.offer(pos.pack(), () -> {
+                fabrolia$statusTransitions.offer(runtime, pos.pack(), () -> {
                     synchronized (this.chunksToUnload) {
                         original.call(pos, visibility);
                         if (visibility != Visibility.HIDDEN) fabrolia$unloadFairness.forget(pos.pack());
                     }
                 }));
-        fabrolia$drainStatusTransitions(false);
+        fabrolia$drainStatusTransitions(runtime, false);
     }
 
     @Inject(method = "tick", at = @At("HEAD"), require = 1)
@@ -224,6 +226,13 @@ public abstract class PersistentEntityUnloadRetryMixin implements TickingChunksA
     }
 
     @Override
+    public void fabrolia$publishPendingVisibility(RegionizedServer runtime) {
+        if (fabrolia$statusTransitions.isEmpty()) return;
+        fabrolia$statusTransitions.drain(fabrolia$statusRunner(runtime, false),
+                FabroliaStatusTransitions.Pass.CALLBACK);
+    }
+
+    @Override
     public void fabrolia$finishStatusTransitions(boolean healthy) {
         if (healthy) fabrolia$drainStatusTransitions(true);
         else fabrolia$statusTransitions.cancel();
@@ -241,7 +250,11 @@ public abstract class PersistentEntityUnloadRetryMixin implements TickingChunksA
     @Unique
     private void fabrolia$drainStatusTransitions(boolean flush) {
         if (fabrolia$statusTransitions.isEmpty()) return;
-        var runtime = RegionScheduler.forEntityManager(this);
+        fabrolia$drainStatusTransitions(RegionScheduler.forEntityManager(this), flush);
+    }
+
+    @Unique
+    private void fabrolia$drainStatusTransitions(RegionizedServer runtime, boolean flush) {
         if (!fabrolia$onPhysicalMain(runtime, flush)) return;
         fabrolia$statusTransitions.drain(fabrolia$statusRunner(runtime, flush),
                 flush ? FabroliaStatusTransitions.Pass.FLUSH : FabroliaStatusTransitions.Pass.CALLBACK);
@@ -301,6 +314,7 @@ public abstract class PersistentEntityUnloadRetryMixin implements TickingChunksA
             if (draining) throw new IllegalStateException("status cancellation preceded owner quiescence");
             pending.clear();
             pendingByChunk.clear();
+            clearPendingRuntime();
             releaseAllEscalations();
         }
         private final ArrayDeque<Entry> pending = new ArrayDeque<>();
@@ -311,10 +325,26 @@ public abstract class PersistentEntityUnloadRetryMixin implements TickingChunksA
         private final Long2ObjectOpenHashMap<IslandRegistry.PIsland> deferredOwner = new Long2ObjectOpenHashMap<>();
         private final Long2ObjectOpenHashMap<IslandRegistry.PIsland> escalated = new Long2ObjectOpenHashMap<>();
         private boolean draining;
+        private RegionizedServer pendingRuntime;
 
-        synchronized void offer(long chunkPos, Runnable body) {
+        void offer(long chunkPos, Runnable body) {
+            offer(null, chunkPos, body);
+        }
+
+        synchronized void offer(RegionizedServer runtime, long chunkPos, Runnable body) {
             pending.addLast(new Entry(chunkPos, body));
             pendingByChunk.addTo(chunkPos, 1);
+            if (runtime != null && pendingRuntime != runtime) {
+                clearPendingRuntime();
+                pendingRuntime = runtime;
+                RegionScheduler.notePendingEntityVisibility(runtime);
+            }
+        }
+
+        private void clearPendingRuntime() {
+            if (pendingRuntime == null) return;
+            RegionScheduler.clearPendingEntityVisibility(pendingRuntime);
+            pendingRuntime = null;
         }
 
         synchronized boolean isEmpty() {
@@ -332,6 +362,7 @@ public abstract class PersistentEntityUnloadRetryMixin implements TickingChunksA
         private synchronized void applied(Entry entry) {
             if (pendingByChunk.addTo(entry.chunkPos(), -1) == 1) {
                 pendingByChunk.remove(entry.chunkPos());
+                if (pendingByChunk.isEmpty()) clearPendingRuntime();
             }
             deferredPasses.remove(entry.chunkPos());
             deferredOwner.remove(entry.chunkPos());
@@ -457,6 +488,7 @@ public abstract class PersistentEntityUnloadRetryMixin implements TickingChunksA
                     pending.clear();
                     retained.clear();
                     pendingByChunk.clear();
+                    clearPendingRuntime();
                     releaseAllEscalations();
                 }
                 IslandCommands.publishAndPropagate(winner);

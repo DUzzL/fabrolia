@@ -2503,6 +2503,8 @@ public final class IslandCommands {
         if (!fenceWindowHeld()) return;
         RegionScheduler.runSuccessBodyIfHealthy(RegionScheduler::drainMainSafeNow);
         AdvancementBuffer.applyDeferred();
+        // A routed command can borrow a claim from a unit that precedes Main's chunk phase.
+        if (!inRoutedBatch()) RegionScheduler.settleDeferredVisibility();
     }
 
     /** True while a published global frame is only intent (not HELD). */
