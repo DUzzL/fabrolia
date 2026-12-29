@@ -117,7 +117,7 @@ final class PlayerRemoteStateWiringTest {
     void modPayloadsClaimTheIslandWhileAMenuIsOpen() throws Exception {
         String payload = section(
                 TestSources.fabroliaSourceOrThrow("common/mixin/server/PlayerInteractionOwnerMixin.java"),
-                "private void fabrolia$ownMenuPayload(", "\n    }\n");
+                "public void fabrolia$ownMenuPayload(", "\n    }\n");
         assertTrue(payload.contains(
                 "if (fabrolia$rawEntry() || this.player.containerMenu == this.player.inventoryMenu) body.run();"));
         assertTrue(payload.contains("else withMenuOwner(body);"));

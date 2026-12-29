@@ -1,5 +1,6 @@
 package com.axalotl.fabrolia.common.regions;
 
+import net.minecraft.network.protocol.common.custom.CustomPacketPayload;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.CompoundContainer;
@@ -36,6 +37,11 @@ public final class PlayerRemoteState {
     public static final String FENCE_REMOTE_MENU = "menu of a block in another island";
 
     private PlayerRemoteState() {}
+
+    /** Play handlers may run later than their packet, after a loader hands them to Main. */
+    public interface PayloadOwner {
+        void fabrolia$ownMenuPayload(CustomPacketPayload payload, Runnable handler);
+    }
 
     /** Duck interface of {@code ServerPlayerMixin}. */
     public interface Access {
