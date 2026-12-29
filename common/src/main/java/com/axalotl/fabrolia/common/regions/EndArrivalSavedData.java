@@ -113,7 +113,8 @@ public final class EndArrivalSavedData extends SavedData {
         for (var landing : state.tracker.snapshot()) {
             rs.platformHandoff.track(landing.chunkKey(), landing.handle());
         }
-        CrossDimArrivals.appendGlobalLane(rs.globalArrivals, rs.globalArrivalsLock, state.pending);
+        // A level created during play can already have new arrivals when its first tick restores the save.
+        CrossDimArrivals.prependGlobalLane(rs.globalArrivals, rs.globalArrivalsLock, state.pending);
         if (!state.pending.isEmpty()) LoggerFactory.getLogger("Fabrolia-XDim").info(
                 "Restored {} gate-held End arrival operations for {}", state.pending.size(),
                 rs.level.dimension().identifier());

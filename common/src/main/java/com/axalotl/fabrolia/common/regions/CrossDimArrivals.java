@@ -609,7 +609,7 @@ public final class CrossDimArrivals {
         }
     }
 
-    private static void prependGlobalLane(ConcurrentLinkedQueue<StagedOp> lane, Object lock, List<StagedOp> ops) {
+    static void prependGlobalLane(ConcurrentLinkedQueue<StagedOp> lane, Object lock, List<StagedOp> ops) {
         if (ops.isEmpty()) return;
         synchronized (lock) {
             ArrayList<StagedOp> tail = new ArrayList<>(lane);
