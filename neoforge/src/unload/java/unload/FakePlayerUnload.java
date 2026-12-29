@@ -33,8 +33,18 @@ public final class FakePlayerUnload {
         var local = FakePlayerFactory.getMinecraft(home);
         var remote = FakePlayerFactory.getMinecraft(end);
         boolean unloaded = IslandMainCall.runHere("unload fake players", () -> FakePlayerFactory.unloadLevel(end));
-        result = unloaded && remote != FakePlayerFactory.getMinecraft(end) && local == FakePlayerFactory.getMinecraft(home)
-                ? "PASS" : "FAIL unload ran=" + unloaded + " remote reused=" + (remote == FakePlayerFactory.getMinecraft(end));
+        boolean mainCleanup = unloaded && remote != FakePlayerFactory.getMinecraft(end)
+                && local == FakePlayerFactory.getMinecraft(home);
+        local.setServerLevel(end);
+        FakePlayerFactory.unloadLevel(end);
+        var replacement = FakePlayerFactory.getMinecraft(home);
+        boolean movedRemoved = replacement != local;
+        replacement.setServerLevel(end);
+        FakePlayerFactory.unloadLevel(home);
+        boolean movedRetained = FakePlayerFactory.getMinecraft(home) == replacement;
+        result = mainCleanup && movedRemoved && movedRetained ? "PASS"
+                : "FAIL Main cleanup=" + mainCleanup + " moved player removed=" + movedRemoved
+                        + " moved player retained=" + movedRetained;
     }
 
     @SubscribeEvent
