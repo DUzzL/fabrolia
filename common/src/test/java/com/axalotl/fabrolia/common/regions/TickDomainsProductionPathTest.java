@@ -60,7 +60,7 @@ import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.setStatic;
  * interfaces. {@code ServerLevel}/{@code ChunkAccess} instances are allocated
  * without constructors (Unsafe) and override exactly the accessors the tested
  * seams read; clock resolution runs through the genuine
- * {@code TickDomains.resolveNow} order (live registry → islandLastL →
+ * {@code TickDomains.resolveNow} order (live owner → retired clock →
  * FINAL_CLOCKS retained snapshot).
  */
 class TickDomainsProductionPathTest {
@@ -355,7 +355,7 @@ class TickDomainsProductionPathTest {
 
     /** Full production wiring for rebaseScheduledTick: an active scheduler,
      *  a RegionizedServer whose block lane IS the test scheduler, and island
-     *  clocks resolvable through islandLastL. */
+     *  clocks resolvable through the retired-clock history. */
     private TestLevelTicks<String> scheduler;
     private TestLevel bLevel;
     private TaggedChunkTicks<String> bContainer;
@@ -370,10 +370,8 @@ class TickDomainsProductionPathTest {
         RegionizedServer rs = new RegionizedServer(bLevel, new RegionGrid(2));
         rs.asyncActive = true;
         rs.blockTicksAccess = scheduler;
-        synchronized (rs.islandLastL) {
-            rs.islandLastL.put(101L, 50_000L);           // island A's clock
-            rs.islandLastL.put(202L, 70_000L);           // island B's clock
-        }
+        rs.islandRegistry.retiredClocks.put(101L, 50_000L);
+        rs.islandRegistry.retiredClocks.put(202L, 70_000L);
         setSchedulerActive(true);
         perLevel().put(bLevel, rs);
         BlockPos pos = new BlockPos(16, 64, 16);

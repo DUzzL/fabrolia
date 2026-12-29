@@ -1,7 +1,6 @@
 package com.axalotl.fabrolia.common.regions;
 
 import com.axalotl.fabrolia.common.config.FabroliaConfig;
-import it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import net.minecraft.SharedConstants;
 import net.minecraft.server.Bootstrap;
@@ -211,7 +210,6 @@ final class ColdCrossIslandTaskDomainTest {
             set(RegionizedServer.class, runtime, "level", level);
             set(RegionizedServer.class, runtime, "globalDomain", global);
             set(RegionizedServer.class, runtime, "regionizer", regionizer);
-            set(RegionizedServer.class, runtime, "islandLastL", new Long2LongOpenHashMap());
             runtime.asyncActive = true;
             source = island(1L, 101L);
             target = island(2L, 202L);

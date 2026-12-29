@@ -524,6 +524,12 @@ public final class IslandRegistry {
 
         /** Owning level (set by RegionizedServer at domain assignment). */
         volatile ServerLevel level;
+        private boolean publishedTickDomain;
+
+        void bindTickDomain(ServerLevel level) {
+            this.level = level;
+            publishedTickDomain = true;
+        }
 
         public ServerLevel domainLevel() {
             return level;
@@ -602,7 +608,12 @@ public final class IslandRegistry {
     final OwedLight lightOfEndedIslands = new OwedLight();
     /** Light updates queued for a server-thread-only light engine. */
     final OwedLight lightForMain = new OwedLight();
-    { cellToIsland.defaultReturnValue(-1L); }
+    /** Final clocks for tags that outlive their owner; guarded by this map's monitor. */
+    final Long2LongOpenHashMap retiredClocks = new Long2LongOpenHashMap();
+    {
+        cellToIsland.defaultReturnValue(-1L);
+        retiredClocks.defaultReturnValue(Long.MIN_VALUE);
+    }
     private final Long2ObjectOpenHashMap<PIsland> islands = new Long2ObjectOpenHashMap<>();
     private final ArrayDeque<IslandEvent> events = new ArrayDeque<>(128);
     private long lastAdvanceGameTime = Long.MIN_VALUE;
@@ -796,14 +807,20 @@ public final class IslandRegistry {
         while (it.hasNext()) {
             var e = it.next();
             if (!live.contains(e.getLongKey())) {
-                logEvent(gameTime, "RETIRE", e.getLongKey(), new long[0],
-                        e.getValue().cells.size(), "no populated cells left");
-                synchronized (e.getValue().pendingIslandTasks) {
-                    e.getValue().retiredWallTime = gameTime;
-                    e.getValue().retired = true;
+                PIsland retired = e.getValue();
+                if (retired.publishedTickDomain) {
+                    synchronized (retiredClocks) {
+                        retiredClocks.put(retired.id, retired.logicalTick);
+                    }
                 }
-                FreshBlockEntities.retire(e.getValue(), orphanFreshBlockEntities);
-                e.getValue().light.leaveTo(lightOfEndedIslands);
+                logEvent(gameTime, "RETIRE", retired.id, new long[0],
+                        retired.cells.size(), "no populated cells left");
+                synchronized (retired.pendingIslandTasks) {
+                    retired.retiredWallTime = gameTime;
+                    retired.retired = true;
+                }
+                FreshBlockEntities.retire(retired, orphanFreshBlockEntities);
+                retired.light.leaveTo(lightOfEndedIslands);
                 it.remove();
             }
         }

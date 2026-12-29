@@ -1,7 +1,7 @@
 package com.axalotl.fabrolia.common.regions;
 
 import com.axalotl.fabrolia.common.config.FabroliaConfig;
-import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+import it.unimi.dsi.fastutil.longs.LongArrayList;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.ChunkPos;
@@ -194,7 +194,7 @@ final class AsyncOffLevelHeadQuiesceTest {
         final TickDomainsProductionPathTest.TaggedChunkTicks<Block> container =
                 new TickDomainsProductionPathTest.TaggedChunkTicks<>();
         final RegionizedServer runtime;
-        final IslandRegistry.PIsland island = new IslandRegistry.PIsland(1L, L_AT_UNIT_START);
+        final IslandRegistry.PIsland island;
         final Map<ServerLevel, RegionizedServer> levels;
         final Object previousPool = getStatic(RegionScheduler.class, "pool");
         final Object previousActive = getStatic(RegionScheduler.class, "active");
@@ -213,16 +213,15 @@ final class AsyncOffLevelHeadQuiesceTest {
             level.fabricatedLevelData = new TickDomainsProductionPathTest.TestLevelData(WALL);
             level.fabricatedBlockTicks = blockTicks;
             level.fabricatedFluidTicks = fluidTicks;
-            container.fabrolia$setDomain(island.id, 1L);
+            runtime = new RegionizedServer(level, new RegionGrid(3));
+            runtime.asyncActive = true;
+            runtime.islandRegistry.applyRebuildCells(List.of(LongArrayList.of(0L)), L_AT_UNIT_START);
+            island = runtime.islandRegistry.byCell(0L);
+            island.level = level;
+            container.fabrolia$setDomain(island.id, island.gen);
             container.schedule(new ScheduledTick<>(net.minecraft.world.level.block.Blocks.REPEATER,
                     new BlockPos(3, 64, 3), TRIGGER_IN_ISLAND_TIME, TickPriority.NORMAL, 0L));
             blockTicks.containers.put(ChunkPos.pack(0, 0), container);
-
-            runtime = new RegionizedServer(level, new RegionGrid(3));
-            runtime.asyncActive = true;
-            island.level = level;
-            ((Long2ObjectOpenHashMap<IslandRegistry.PIsland>) get(
-                    IslandRegistry.class, runtime.islandRegistry, "islands")).put(island.id, island);
             levels = (Map<ServerLevel, RegionizedServer>) getStatic(RegionScheduler.class, "PER_LEVEL");
             levels.put(level, runtime);
             setStatic(RegionScheduler.class, "active", true);

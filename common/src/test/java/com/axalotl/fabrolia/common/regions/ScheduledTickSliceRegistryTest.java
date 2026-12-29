@@ -473,9 +473,9 @@ class ScheduledTickSliceRegistryTest {
         rs.asyncActive = true;
         rs.blockTicksAccess = source;
         rs.fluidTicksAccess = target;
-        rs.islandLastL.put(42L, 100L);
-        rs.islandLastL.put(43L, 400L);
-        rs.islandLastL.put(44L, 600L);
+        rs.islandRegistry.retiredClocks.put(42L, 100L);
+        rs.islandRegistry.retiredClocks.put(43L, 400L);
+        rs.islandRegistry.retiredClocks.put(44L, 600L);
         java.lang.reflect.Field active = schedulerField("active");
         java.lang.reflect.Field levels = schedulerField("PER_LEVEL");
         java.util.Map perLevel = (java.util.Map) levels.get(null);
