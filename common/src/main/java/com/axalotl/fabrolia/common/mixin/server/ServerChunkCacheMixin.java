@@ -2,6 +2,7 @@ package com.axalotl.fabrolia.common.mixin.server;
 
 import com.axalotl.fabrolia.common.ParallelProcessor;
 import com.axalotl.fabrolia.common.config.FabroliaConfig;
+import com.axalotl.fabrolia.common.config.OptimizationStatuses;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
@@ -412,7 +413,7 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
                         // ServerCore not present.
                     } catch (NoSuchMethodException | SecurityException | LinkageError unavailable) {
                         fabrolia$servercoreWarned = true;
-                        LOGGER.warn("[region-ticking] could not inspect ServerCore random-tick-distance setting; disabling incremental chunk list", unavailable);
+                        LOGGER.debug("Could not inspect ServerCore random-tick distance", unavailable);
                     } finally {
                         fabrolia$servercoreLookupDone = true;
                     }
@@ -420,12 +421,15 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
             }
         }
         if (fabrolia$servercoreConfigGet == null || fabrolia$servercoreFeatures == null || fabrolia$servercoreRandomTickDistance == null) {
+            if (fabrolia$servercoreWarned) OptimizationStatuses.serverCoreRandomTickList(true, true);
             return fabrolia$servercoreWarned;
         }
         try {
             Object config = fabrolia$servercoreConfigGet.invoke(null);
             Object features = fabrolia$servercoreFeatures.invoke(config);
-            return Boolean.TRUE.equals(fabrolia$servercoreRandomTickDistance.invoke(features));
+            boolean affectsDistance = Boolean.TRUE.equals(fabrolia$servercoreRandomTickDistance.invoke(features));
+            OptimizationStatuses.serverCoreRandomTickList(affectsDistance, false);
+            return affectsDistance;
         } catch (InvocationTargetException targetFailure) {
             Throwable cause = targetFailure.getCause();
             FailStops.<RuntimeException>rethrow(cause != null ? cause : targetFailure);
@@ -433,8 +437,9 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
         } catch (IllegalAccessException | IllegalArgumentException unavailable) {
             if (!fabrolia$servercoreWarned) {
                 fabrolia$servercoreWarned = true;
-                LOGGER.warn("[region-ticking] failed to query ServerCore random-tick-distance setting; disabling incremental chunk list", unavailable);
+                LOGGER.debug("Could not query ServerCore random-tick distance", unavailable);
             }
+            OptimizationStatuses.serverCoreRandomTickList(true, true);
             return true;
         }
     }

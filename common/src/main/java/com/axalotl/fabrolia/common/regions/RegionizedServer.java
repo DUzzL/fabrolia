@@ -185,6 +185,9 @@ public final class RegionizedServer {
                     level.dimension().identifier());
         }
         if (wantAsync != asyncActive) {
+            if (FabroliaConfig.asyncFailClosedTripped) {
+                com.axalotl.fabrolia.common.config.OptimizationStatuses.refresh();
+            }
             if (wantAsync) {
                 if (level.getChunkSource() instanceof IslandChunkPassAccess chunkPass) {
                     chunkPass.fabrolia$publishWorldBorder();

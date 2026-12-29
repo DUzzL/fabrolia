@@ -489,12 +489,15 @@ public final class CrossDimLinks {
         LOGGER.info("[crossdim] all links dropped: {}", reason);
     }
 
+    public static int linkCount() {
+        return LINKS.size();
+    }
+
     /** {@code /fabrolia regions crossdim} listing. Main thread. */
     public static String status() {
         StringBuilder sb = new StringBuilder(256);
-        sb.append("crossdim coupling: ")
-          .append(FabroliaConfig.fabroliaCrossDimCoupling ? "ON" : "off")
-          .append(" pair=").append(SUPPORTED_PAIR)
+        sb.append("Cross-dimension links")
+          .append(": pair=").append(SUPPORTED_PAIR)
           .append(" grace=").append(UNLINK_GRACE_TICKS).append('t')
           .append(" | links=").append(LINKS.size())
           .append(" formed=").append(linksFormed)

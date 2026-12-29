@@ -9,9 +9,6 @@ import net.minecraft.world.entity.SpawnPlacements;
 import net.minecraft.world.level.NaturalSpawner;
 import net.minecraft.world.level.chunk.LevelChunk;
 import org.jetbrains.annotations.Nullable;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
-import org.spongepowered.asm.mixin.transformer.ClassInfo;
 
 import java.util.List;
 import java.util.Set;
@@ -23,7 +20,6 @@ import java.util.TreeSet;
  * real and with the same random numbers. The others need no second look: a mob spawned meanwhile never helps them.
  */
 public final class SpawnProbe {
-    private static final Logger LOGGER = LoggerFactory.getLogger("Fabrolia-Spawning");
     private static final int PART = 32;
 
     private final ServerLevel level;
@@ -59,7 +55,7 @@ public final class SpawnProbe {
         if (gate == null || gate.size() < 4 * PART || categories.size() > Integer.SIZE
                 || !(Thread.currentThread() instanceof RegionWorkerThread worker) || !worker.allowsParallelCalculations()
                 || !(level.getRandom() instanceof FabroliaRandomStriping.SharedWorldSource random) || !random.fabrolia$striped()
-                || !Hooks.KNOWN || PlatformUtils.hooksSpawnAttempts()) return null;
+                || Hooks.BLOCKER != null || PlatformUtils.hooksSpawnAttempts()) return null;
         SpawnProbe probe = new SpawnProbe(level, random, state, chunks, gate, categories);
         return worker.tryReadInParts(chunks.size(), PART, probe::probe) ? probe : null;
     }
@@ -103,22 +99,28 @@ public final class SpawnProbe {
         return FabroliaRandomStriping.mix64(seed + i * (long) Integer.SIZE + c);
     }
 
+    public static @Nullable String mixinBlocker() {
+        return Hooks.BLOCKER;
+    }
+
     /** Mixins of other mods in the attempt may write, count, or draw random numbers of their own. */
     private static final class Hooks {
-        static final boolean KNOWN;
+        static final String BLOCKER = scan();
 
-        static {
-            Set<String> others = new TreeSet<>();
+        private static @Nullable String scan() {
+            Set<String> owners = new TreeSet<>();
             for (Class<?> target : List.of(NaturalSpawner.class, NaturalSpawner.SpawnState.class, SpawnPlacements.class)) {
-                for (var mixin : ClassInfo.forName(target.getName()).getAppliedMixins()) others.add(mixin.getClassName());
+                for (var method : target.getDeclaredMethods()) {
+                    String name = AppliedMixinHooks.mixin(method);
+                    // These change category selection and counts, not the attempt.
+                    if (name == null || name.startsWith("com.axalotl.fabrolia.")
+                            || name.startsWith("me.wesley1808.servercore.mixin.features.mob_spawning.")
+                            || name.startsWith("com.ishland.c2me.notickvd.")
+                            || name.startsWith("net.caffeinemc.mods.lithium.")) continue;
+                    owners.add(AppliedMixinHooks.owner(name));
+                }
             }
-            others.removeIf(name -> name.startsWith("com.axalotl.fabrolia.")
-                    // These change which categories a pass gets and how the mobs are counted, not the attempt.
-                    || name.startsWith("me.wesley1808.servercore.mixin.features.mob_spawning.")
-                    || name.startsWith("com.ishland.c2me.notickvd.")
-                    || name.startsWith("net.caffeinemc.mods.lithium."));
-            KNOWN = others.isEmpty();
-            if (!KNOWN) LOGGER.info("Natural spawning runs code of {}; idle workers cannot help with it", String.join(", ", others));
+            return owners.isEmpty() ? null : "natural spawning has hooks from " + String.join(", ", owners);
         }
     }
 }

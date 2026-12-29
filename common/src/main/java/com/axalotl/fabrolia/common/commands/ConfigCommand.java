@@ -1,6 +1,8 @@
 package com.axalotl.fabrolia.common.commands;
 
 import com.axalotl.fabrolia.common.config.FabroliaConfig;
+import com.axalotl.fabrolia.common.config.OptimizationStatuses;
+import com.axalotl.fabrolia.common.config.OptimizationStatuses.Feature;
 import com.axalotl.fabrolia.common.platform.PlatformPermission;
 import com.axalotl.fabrolia.common.platform.PlatformUtils;
 import net.minecraft.commands.arguments.BooleanArgument;
@@ -64,6 +66,7 @@ public class ConfigCommand {
                     boolean playerPreferenceApplied = com.axalotl.fabrolia.common.regions
                             .RegionalPlayerEntityTicksV2.applyConfiguredPreference(
                                     ctx.getSource().getServer());
+                    OptimizationStatuses.refresh();
                     if (kept != null) {
                         MutableComponent keptMsg = prefix.copy()
                                 .append(Component.literal("Kept the running " + kept
@@ -104,6 +107,7 @@ public class ConfigCommand {
             }
             FabroliaConfig.disabled = !FabroliaConfig.disabled;
             FabroliaCommand.saveConfig(ctx.getSource());
+            OptimizationStatuses.changedBy(Feature.FABROLIA, !FabroliaConfig.disabled, ctx.getSource().getTextName());
 
             sendMessage(ctx, "Fabrolia is now ",
                     FabroliaConfig.disabled ? "disabled" : "enabled",
@@ -167,7 +171,10 @@ public class ConfigCommand {
                 .then(Commands.argument("value", BooleanArgument.bool())
                         .executes(ctx -> {
                             boolean value = BooleanArgument.getBool(ctx, "value");
-                            FabroliaConfig.enableFabroliaSpawn = value;
+                            if (FabroliaConfig.enableFabroliaSpawn != value) {
+                                FabroliaConfig.enableFabroliaSpawn = value;
+                                OptimizationStatuses.changedBy(Feature.SPAWN, value, ctx.getSource().getTextName());
+                            }
 
                             sendMessage(ctx, "Fabrolia Entity Spawn set to ",
                                     value + " (runtime only, not saved)",
@@ -188,7 +195,10 @@ public class ConfigCommand {
                 .then(Commands.argument("value", BooleanArgument.bool())
                         .executes(ctx -> {
                             boolean value = BooleanArgument.getBool(ctx, "value");
-                            FabroliaConfig.enableFabroliaRandomTicks = value;
+                            if (FabroliaConfig.enableFabroliaRandomTicks != value) {
+                                FabroliaConfig.enableFabroliaRandomTicks = value;
+                                OptimizationStatuses.changedBy(Feature.RANDOM_TICKS, value, ctx.getSource().getTextName());
+                            }
 
                             sendMessage(ctx, "Fabrolia Random Ticks set to ",
                                     value + " (runtime only, not saved)",
@@ -209,7 +219,10 @@ public class ConfigCommand {
                 .then(Commands.argument("value", BooleanArgument.bool())
                         .executes(ctx -> {
                             boolean value = BooleanArgument.getBool(ctx, "value");
-                            FabroliaConfig.enableFabroliaDespawn = value;
+                            if (FabroliaConfig.enableFabroliaDespawn != value) {
+                                FabroliaConfig.enableFabroliaDespawn = value;
+                                OptimizationStatuses.changedBy(Feature.FLAT_DESPAWN, value, ctx.getSource().getTextName());
+                            }
 
                             sendMessage(ctx, "Fabrolia Despawn set to ",
                                     value + " (runtime only, not saved)",
@@ -230,8 +243,11 @@ public class ConfigCommand {
                 .then(Commands.argument("value", BooleanArgument.bool())
                         .executes(ctx -> {
                             boolean value = BooleanArgument.getBool(ctx, "value");
-                            FabroliaConfig.enableFabroliaVmpTracking = value;
-                            FabroliaCommand.saveConfig(ctx.getSource());
+                            if (FabroliaConfig.enableFabroliaVmpTracking != value) {
+                                FabroliaConfig.enableFabroliaVmpTracking = value;
+                                FabroliaCommand.saveConfig(ctx.getSource());
+                                OptimizationStatuses.changedBy(Feature.TRACKING, value, ctx.getSource().getTextName());
+                            }
 
                             sendMessage(ctx, "Fabrolia VMP Tracking set to ",
                                     String.valueOf(value),

@@ -4,6 +4,8 @@ import com.axalotl.fabrolia.common.compat.CrowdStartup;
 import com.axalotl.fabrolia.common.compat.ForeignTickHandlers;
 import com.axalotl.fabrolia.common.compat.ModSharedState;
 import com.axalotl.fabrolia.common.compat.OtherModOptions;
+import com.axalotl.fabrolia.common.config.OptimizationStatuses;
+import com.axalotl.fabrolia.common.config.OptimizationStatuses.Feature;
 import com.axalotl.fabrolia.common.utils.C2meRegionalHolderCompatibility;
 import com.axalotl.fabrolia.common.utils.ProximityRosterTransform;
 import com.axalotl.fabrolia.common.utils.RandomTickSequence;
@@ -130,8 +132,7 @@ public class SynchronisePlugin implements IMixinConfigPlugin {
             }
         }
         if (mixinClassName.equals(FASTUTIL_MIXIN) && isLoaded(targetClassName)) {
-            LOGGER.warn("Another mod used {} before mixins were applied; Fabrolia leaves that class unchanged",
-                    targetClassName);
+            OptimizationStatuses.mixinUnavailable(Feature.FASTUTIL, targetClassName + " loaded before mixins");
             return false;
         }
         if (mixinClassName.startsWith(TOMS_MIXIN_PREFIX)) {
@@ -155,8 +156,11 @@ public class SynchronisePlugin implements IMixinConfigPlugin {
         }
         if (mixinClassName.endsWith(".c2me.FabroliaC2meRegionalHolderProbeMixin")
                 || mixinClassName.endsWith(".c2me.FabroliaC2meRegionalHolderProviderMixin")) {
-            return MixinCanceller.modLoaded("c2me-rewrites-chunk-system")
-                    && C2meRegionalHolderCompatibility.supportedLayout();
+            if (!MixinCanceller.modLoaded("c2me-rewrites-chunk-system")) return false;
+            if (C2meRegionalHolderCompatibility.supportedLayout()) return true;
+            OptimizationStatuses.mixinUnavailable(Feature.C2ME_PROBES,
+                    "C2ME (c2me-rewrites-chunk-system) uses an unsupported holder layout");
+            return false;
         }
         return !mixinClassName.startsWith("com.axalotl.fabrolia.common.mixin.orderid.")
                 || Boolean.parseBoolean(System.getProperty("fabrolia.orderIds", "true"));

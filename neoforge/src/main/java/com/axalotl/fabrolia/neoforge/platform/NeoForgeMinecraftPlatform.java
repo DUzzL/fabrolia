@@ -61,7 +61,9 @@ public class NeoForgeMinecraftPlatform implements MinecraftPlatform {
 
     @Override
     public boolean hooksSpawnAttempts() {
-        return listened(MobSpawnEvent.SpawnPlacementCheck.class) || listened(LevelEvent.PotentialSpawns.class);
+        boolean listened = listened(MobSpawnEvent.SpawnPlacementCheck.class) || listened(LevelEvent.PotentialSpawns.class);
+        com.axalotl.fabrolia.common.config.OptimizationStatuses.spawnListeners(listened);
+        return listened;
     }
 
     /** ChunkWatchEvent.Sent (attachment first sync, mods), fired by NeoForge's sendChunk. */

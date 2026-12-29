@@ -4,6 +4,7 @@ import com.axalotl.fabrolia.common.FabroliaCommon;
 import com.axalotl.fabrolia.common.ParallelProcessor;
 import com.axalotl.fabrolia.common.commands.FabroliaCommand;
 import com.axalotl.fabrolia.common.config.FabroliaConfig;
+import com.axalotl.fabrolia.common.config.OptimizationStatuses;
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
 import com.axalotl.fabrolia.fabric.compat.BalmFreshBlockEntities;
 import com.axalotl.fabrolia.fabric.spawn.PerPlayerPlugin;
@@ -32,6 +33,8 @@ public class FabroliaFabric extends FabroliaCommon implements ModInitializer {
             ParallelProcessor.setupThreadPool(FabroliaConfig.getParallelism());
             RegionScheduler.start(server);
         });
+
+        ServerLifecycleEvents.SERVER_STARTED.register(server -> OptimizationStatuses.start());
 
         // Event-driven FULL chunk tracking (works with C2ME, which bypasses updateChunkScheduling).
         ServerChunkEvents.CHUNK_LOAD.register((world, chunk, newChunk) ->

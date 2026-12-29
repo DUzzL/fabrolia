@@ -1,6 +1,8 @@
 package com.axalotl.fabrolia.common.mixin.utils;
 
 import com.axalotl.fabrolia.common.compat.OtherModOptions;
+import com.axalotl.fabrolia.common.config.OptimizationStatuses;
+import com.axalotl.fabrolia.common.config.OptimizationStatuses.Feature;
 import com.axalotl.fabrolia.common.utils.ProximityRosterTransform;
 
 import java.util.List;
@@ -122,7 +124,11 @@ public class MixinCanceller implements com.bawnorton.mixinsquared.api.MixinCance
         }
         if (mixinClassName.startsWith(FABROLIA_LITHIUM)) {
             String provider = LITHIUM_COMPANIONS.get(mixinClassName.substring(FABROLIA_LITHIUM.length()));
-            return !LITHIUM || provider != null && !OtherModOptions.lithiumApplies(provider);
+            if (!LITHIUM) return true;
+            if (provider == null || OtherModOptions.lithiumApplies(provider)) return false;
+            OptimizationStatuses.mixinUnavailable(Feature.LITHIUM,
+                    "Lithium (lithium) does not apply " + provider);
+            return true;
         }
         // C2ME-paired mixins (chunk system, POI unload/residency, actor-thread check, worker cache unit).
         if (mixinClassName.endsWith("com.axalotl.fabrolia.common.mixin.c2me.TheChunkSystemMixin") ||
@@ -148,8 +154,12 @@ public class MixinCanceller implements com.bawnorton.mixinsquared.api.MixinCance
         // Hooks vmp$tickAlways, which VMP adds only with use_optimized_entity_tracking.
         if (mixinClassName.endsWith("com.axalotl.fabrolia.common.mixin.vmp."
                 + "FabroliaVmpPairingRefreshMixin")) {
-            return !VMP || !OtherModOptions.vmpApplies(
-                    "playerwatching.optimize_nearby_entity_tracking_lookups.MixinEntityTrackerEntry");
+            if (!VMP) return true;
+            if (OtherModOptions.vmpApplies(
+                    "playerwatching.optimize_nearby_entity_tracking_lookups.MixinEntityTrackerEntry")) return false;
+            OptimizationStatuses.mixinUnavailable(Feature.VMP_PAIRING,
+                    "Very Many Players (vmp) disabled optimized nearby tracking");
+            return true;
         }
         return mixinClassName.endsWith("com.cupboard.mixin.ServerAddEntityMixin");
     }

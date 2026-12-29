@@ -27,6 +27,7 @@ public class FabroliaCommand {
         main = main.then(literal("help").executes(ctx -> HelpCommand.show(ctx.getSource())));
         main = ConfigCommand.registerConfig(main);
         main = StatsCommand.registerStatus(main);
+        main = StatusCommand.register(main);
         main = RegionCommand.register(main);
         main = FunctionsCommand.register(main);
         dispatcher.register(main);

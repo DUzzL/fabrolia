@@ -186,6 +186,12 @@ public final class MobTurn {
         REASONS.computeIfAbsent(reason, key -> new LongAdder()).increment();
     }
 
+    public static double sharedPercent() {
+        long shared = PARALLEL.sum();
+        long count = shared + ORDERED.sum();
+        return count == 0 ? 0.0 : shared * 100.0 / count;
+    }
+
     public static String statistics() {
         var text = new StringBuilder(" shared=").append(PARALLEL.sum()).append(" helpers=").append(HELPERS.sum())
                 .append(" stopped=").append(STOPPED.sum()).append(" ordered=").append(ORDERED.sum())
