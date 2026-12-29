@@ -521,8 +521,9 @@ public final class IslandRegistry {
         /** Another unit reserved this idle island for a container window; callers must still verify the claim. */
         volatile PIsland containerClaimSource;
 
-        /** {@link RemoteLinks}: partner islands blocked from starting while this unit runs. */
+        /** Last admission predicts the next player venue; only a live unit can use the grant. */
         volatile PIsland[] linkedPartners = RemoteLinks.NO_ISLANDS;
+        volatile boolean linkedUnit;
         /** {@link RemoteLinks}: {@code nanoTime} of first refusal since last unit (0: none) and latest refusal. */
         volatile long linkWaitSince;
         volatile long linkWaitSeen;
