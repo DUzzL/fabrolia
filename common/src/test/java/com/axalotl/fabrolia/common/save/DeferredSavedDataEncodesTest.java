@@ -7,6 +7,8 @@ import java.util.List;
 import java.util.Optional;
 import net.minecraft.SharedConstants;
 import net.minecraft.core.RegistryAccess;
+import net.minecraft.core.component.DataComponentPatch;
+import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.NbtIo;
@@ -14,9 +16,23 @@ import net.minecraft.nbt.NbtOps;
 import net.minecraft.nbt.NbtUtils;
 import net.minecraft.nbt.Tag;
 import net.minecraft.network.chat.Component;
+import net.minecraft.network.chat.HoverEvent;
+import net.minecraft.network.chat.MutableComponent;
 import net.minecraft.network.chat.numbers.FixedFormat;
+import net.minecraft.network.chat.numbers.NumberFormat;
+import net.minecraft.network.chat.numbers.NumberFormatType;
+import net.minecraft.resources.Identifier;
 import net.minecraft.resources.RegistryOps;
 import net.minecraft.server.Bootstrap;
+import net.minecraft.world.entity.EquipmentSlotGroup;
+import net.minecraft.world.entity.ai.attributes.AttributeModifier;
+import net.minecraft.world.entity.ai.attributes.Attributes;
+import net.minecraft.world.item.DyeColor;
+import net.minecraft.world.item.ItemStackTemplate;
+import net.minecraft.world.item.Items;
+import net.minecraft.world.item.component.ItemAttributeModifiers;
+import net.minecraft.world.item.component.UseRemainder;
+import net.minecraft.world.level.block.entity.SignText;
 import net.minecraft.world.level.saveddata.SavedData;
 import net.minecraft.world.scores.DisplaySlot;
 import net.minecraft.world.scores.Objective;
@@ -128,7 +144,8 @@ class DeferredSavedDataEncodesTest {
         });
         assertTrue(encoded.isEmpty(), "scoreboard encode must not run at collect time");
 
-        // The next store() swaps a new snapshot into the live SavedData before the write runs.
+        // Mutating the old component before replacing it must not change the pending write.
+        ((MutableComponent) board.getPlayerTeam("red").getDisplayName()).append(" changed");
         mutate(board);
         saveData.setData(board.store());
 
@@ -137,6 +154,72 @@ class DeferredSavedDataEncodesTest {
         assertFalse(java.util.Arrays.equals(written, fileBytes(vanillaEncode(saveData))),
                 "the mutation must change the encoding, or this test proves nothing");
         assertEquals(1, encoded.size());
+    }
+
+    @Test
+    void changesToNestedArgumentsAndHoverTextDoNotLeakIntoTheOwedWrite() {
+        PackingScoreboard board = populated();
+        var argument = Component.literal("red");
+        var sibling = Component.literal(" team");
+        var hover = Component.literal("hover");
+        board.getPlayerTeam("red").setDisplayName(Component.translatableWithFallback("team.red", "%s", argument)
+                .append(sibling).withStyle(style -> style.withHoverEvent(new HoverEvent.ShowText(hover))));
+        var live = new ScoreboardSaveData(board.store());
+        var expected = vanillaEncode(live);
+        var encodes = new DeferredSavedDataEncodes(failure -> { throw new AssertionError(failure); });
+        var tag = encodes.encodeOrDefer(live, DeferredSavedDataEncodesTest::vanillaEncode);
+
+        argument.append(" changed");
+        sibling.append(" changed");
+        hover.append(" changed");
+
+        assertEquals(expected, encodes.resolve(tag));
+    }
+
+    @Test
+    void formatCodecFailuresBelongToTheWriterNotTheIslandPause() {
+        var board = new PackingScoreboard();
+        var failure = new IllegalStateException("missing number format");
+        board.addObjective("points", ObjectiveCriteria.DUMMY, Component.literal("Points"),
+                ObjectiveCriteria.RenderType.INTEGER, false, new NumberFormat() {
+                    @Override public MutableComponent format(int number) { return Component.literal("score"); }
+                    @Override public NumberFormatType<?> type() { throw failure; }
+                });
+        var published = new ArrayList<Throwable>();
+        var encodes = new DeferredSavedDataEncodes(published::add);
+        var live = new ScoreboardSaveData(board.store());
+        var tag = encodes.encodeOrDefer(live, DeferredSavedDataEncodesTest::vanillaEncode);
+        assertTrue(published.isEmpty());
+        live.setDirty(false);
+        assertNull(encodes.resolve(tag));
+        assertEquals(List.of(failure), published);
+        assertTrue(live.isDirty());
+    }
+
+    @Test
+    void itemHoverNamesAreCopiedBeforeTheWriterUsesTheirCodec() throws IOException {
+        var board = populated();
+        var name = Component.literal("prize");
+        var filtered = Component.literal("shown");
+        var nested = DataComponentPatch.builder().set(DataComponents.CUSTOM_NAME, name).build();
+        var sign = new SignText(List.of(name, name, name, name), List.of(filtered, filtered, filtered, filtered),
+                DyeColor.BLACK, false);
+        var attribute = new ItemAttributeModifiers.Entry(Attributes.ATTACK_DAMAGE,
+                new AttributeModifier(Identifier.withDefaultNamespace("prize"), 1, AttributeModifier.Operation.ADD_VALUE),
+                EquipmentSlotGroup.ANY, new ItemAttributeModifiers.Display.OverrideText(name));
+        var patch = DataComponentPatch.builder().set(DataComponents.CUSTOM_NAME, name)
+                .set(DataComponents.USE_REMAINDER, new UseRemainder(new ItemStackTemplate(Items.DIAMOND, nested)))
+                .set(DataComponents.SIGN_TEXT_FRONT, sign).set(DataComponents.SIGN_TEXT_BACK, sign)
+                .set(DataComponents.ATTRIBUTE_MODIFIERS, new ItemAttributeModifiers(List.of(attribute))).build();
+        var hover = new HoverEvent.ShowItem(new ItemStackTemplate(Items.DIAMOND, patch));
+        board.getPlayerTeam("red").setPlayerPrefix(Component.literal("winner").withStyle(s -> s.withHoverEvent(hover)));
+        var live = new ScoreboardSaveData(board.store());
+        var expected = fileBytes(vanillaEncode(live));
+        var encodes = new DeferredSavedDataEncodes(failure -> { throw new AssertionError(failure); });
+        var tag = encodes.encodeOrDefer(live, DeferredSavedDataEncodesTest::vanillaEncode);
+        name.append(" changed");
+        filtered.append(" changed");
+        assertArrayEquals(expected, fileBytes(encodes.resolve(tag)));
     }
 
     @Test

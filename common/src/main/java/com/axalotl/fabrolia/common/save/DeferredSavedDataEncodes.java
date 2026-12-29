@@ -14,7 +14,7 @@ import org.slf4j.LoggerFactory;
 
 /**
  * Per-{@code SavedDataStorage} table of encodes deferred from the collecting thread to the write task.
- * Only {@link ScoreboardSaveData} qualifies because it wraps an immutable {@code Packed} snapshot.
+ * Scoreboard packing copies the table but can still reference mutable text; detach that text before the handoff.
  * Empty placeholder tags act as weak identity keys (since {@link CompoundTag#equals} compares content
  * and dropped write tasks must free their snapshots).
  */
@@ -39,7 +39,7 @@ public final class DeferredSavedDataEncodes {
         }
         ScoreboardSaveData live = (ScoreboardSaveData) data;
         CompoundTag placeholder = new CompoundTag();
-        pending.put(placeholder, new Encode(live, live.getData(), encoder));
+        pending.put(placeholder, new Encode(live, ScoreboardSnapshot.detach(live.getData()), encoder));
         return placeholder;
     }
 
