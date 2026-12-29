@@ -258,6 +258,7 @@
     "server.PlayerMapMixin",
     "server.ReentrantBlockableEventLoopAccessor",
     "server.ServerChunkCacheMixin",
+    "server.ModernFixHolderMixin",
     "server.ServerCommandSuggestionsProviderMixin",
     "server.ServerEntityIslandTrackingMixin",
     "server.WorkerTicketRouteMixin",
