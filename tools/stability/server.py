@@ -43,8 +43,8 @@ def canonical(value):
 
 
 class Rcon:
-    def __init__(self, port, password):
-        self.sock = socket.create_connection((HOST, port), timeout=35)
+    def __init__(self, port, password, timeout=35):
+        self.sock = socket.create_connection((HOST, port), timeout=timeout)
         self.reader = self.sock.makefile('rb')
         try:
             self.send(1, 3, password)
@@ -112,6 +112,7 @@ class Server:
         self.profile = settings['profile']
         self.rounds = settings['rounds']
         self.settings = settings
+        self.load = settings.get('seed') is not None
         self.output = output
         self.home = Path.cwd()
         self.names = [f'Wire{i+1:03d}' for i in range(getattr(case, 'CLIENTS', 0))]
@@ -191,6 +192,8 @@ class Server:
     def cmd(self, text):
         self._alive()
         check(not text.startswith('/') and '\n' not in text, f'Not one server command: {text!r}')
+        if self.load:
+            self.note('rcon-request', command=text)
         try:
             reply = self.rcon.command(text)
         except (OSError, EOFError):
@@ -201,6 +204,14 @@ class Server:
         if text in ('tick freeze', 'tick unfreeze'):
             self.frozen = text == 'tick freeze'
         return reply
+
+    def console(self, *commands):
+        self._alive()
+        for text in commands:
+            check(not text.startswith('/') and '\n' not in text, f'Not one server command: {text!r}')
+            self.note('console', command=text)
+        self.proc.stdin.write(('\n'.join(commands) + '\n').encode())
+        self.proc.stdin.flush()
 
     def rule(self, name, value):
         reply = self.cmd(f'gamerule minecraft:{name} {value}')
@@ -256,8 +267,9 @@ class Server:
                     raise AssertionError(f'{description}: no match after {tick - start} game ticks')
             elif tick >= target:
                 return tick
-            if time.monotonic() - progress >= 25:
-                raise TimeoutError(f'World clock stopped at {tick} for 25s; waiting for {description or target}')
+            limit = self.settings['stall_seconds'] + 8 if self.load else 25
+            if time.monotonic() - progress >= limit:
+                raise TimeoutError(f'World clock stopped at {tick} for {limit}s; waiting for {description or target}')
             time.sleep(0.04)
 
     def until_ticks(self, predicate, description, max_ticks):
@@ -336,6 +348,10 @@ class Server:
                  'difficulty': 'normal', 'view-distance': 6, 'simulation-distance': 6, 'max-players': max(len(self.names), 20)}
         if self.terrain == 'flat':
             props.update({'level-type': 'minecraft:flat', 'generator-settings': json.dumps(FLAT), 'generate-structures': 'false'})
+        if self.load:
+            # These disposable worlds test orderly saves, not loss of power. Flush on save,
+            # not on every sector of thousands of newly generated chunks.
+            props['sync-chunk-writes'] = 'false'
         Path('server.properties').write_text(''.join(f'{k}={v}\n' for k, v in props.items()))
         java = ['java', '-Xms256M', '-Xmx2G', f'-XX:ActiveProcessorCount={self.settings["processors"]}', f'-Duser.home={self.home}',
                 f'-Djava.io.tmpdir={self.home / "tmp"}', '-Duser.language=en', '-Duser.country=US']
@@ -363,7 +379,8 @@ class Server:
         else:
             for mod, version in self.mods.items():
                 check(re.search(rf'(?m)^\s*- {re.escape(mod)} {re.escape(version)}\s*$', text), f'Did not load {mod} {version}')
-        self.rcon = Rcon(rcon_port, password)
+        rcon_timeout = max(35, self.settings['stall_seconds'] + 8) if self.load else 35
+        self.rcon = Rcon(rcon_port, password, rcon_timeout)
         if self.settings['tick_rate'] != 20:
             self.cmd(f'tick rate {self.settings["tick_rate"]}')
         self.wait_ticks(2)
@@ -371,6 +388,8 @@ class Server:
             status = self.cmd('fabrolia regions')
             check(re.search(r'Async islands\s*:?\s*on\b', status, re.I), f'Islands inactive: {status}')
         if self.starts == 1:
+            if self.load:
+                self.cmd('scoreboard objectives add load_heartbeat dummy')
             for key, value in [('spawn_mobs','false'), ('advance_time','false'), ('mob_drops','false'),
                                ('random_tick_speed','0'), ('command_blocks_work','true'), ('command_block_output','false')]:
                 self.rule(key, value)
@@ -394,14 +413,36 @@ class Server:
         self.cmd('effect give @a minecraft:resistance infinite 4 true')
 
     def packet(self, name, action, **fields):
+        self.packets([{'name': name, 'action': action, **fields}])
+
+    def packets(self, requests):
         self._alive()
-        self.sent += 1
-        msg = {'id': self.sent, 'name': name, 'action': action, **fields}
-        self.note('packet', **msg)
-        self.quitting = action == 'quit_after_use'
-        self.wire.stdin.write((canonical(msg) + '\n').encode())
-        self.wire.stdin.flush()
-        self._until_io(lambda: f'SENT {self.sent}\n' in self.wire_log.read_text(errors='replace'), f'Client did not send {action}', 15)
+        waiting = set()
+        lines = []
+        for msg in requests:
+            self.sent += 1
+            waiting.add(self.sent)
+            msg = dict(msg, id=self.sent)
+            self.note('packet', **msg)
+            self.quitting |= msg['action'] == 'quit_after_use'
+            lines.append(canonical(msg))
+        with self.wire_log.open('rb') as receipts:
+            receipts.seek(0, 2)
+            self.wire.stdin.write(('\n'.join(lines) + '\n').encode())
+            self.wire.stdin.flush()
+
+            def sent():
+                while waiting:
+                    offset = receipts.tell()
+                    line = receipts.readline()
+                    if not line.endswith(b'\n'):
+                        receipts.seek(offset)
+                        return False
+                    if line.startswith(b'SENT '):
+                        waiting.discard(int(line[5:]))
+                return True
+
+            self._until_io(sent, f'Clients did not send all {len(lines)} actions', 15)
 
     def _finish_clients(self, stopping=False):
         wire, self.wire = self.wire, None

@@ -3,6 +3,7 @@
 import importlib
 from contextlib import ExitStack
 
+from load import heartbeat
 from server import check
 
 
@@ -119,7 +120,7 @@ def _live(s, cases):
 
 
 class World:
-    def __init__(self, names):
+    def __init__(self, names, *, load=False):
         self.cases = {name: importlib.import_module('cases.' + name) for name in names}
         self.CLIENTS = sum(getattr(m, 'CLIENTS', 0) for m in self.cases.values())
         self.TERRAIN, = {getattr(m, 'TERRAIN', 'flat') for m in self.cases.values()}
@@ -128,6 +129,8 @@ class World:
             for path, text in getattr(module, 'PACK', {}).items():
                 check(path not in self.PACK, f'Conflicting world functions: {path}')
                 self.PACK[path] = text
+        if load:
+            heartbeat(self.PACK)
 
     def run(self, s):
         names = self.cases.keys()

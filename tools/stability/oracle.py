@@ -84,12 +84,14 @@ def _checksum(key, encoded):
 
 class Oracle:
     def __init__(self, directory: Path, root: Path, vanilla_sha: str, java: str,
-                 rounds: int, tick_rate: int, processors: int):
+                 rounds: int, tick_rate: int, processors: int, *, workload=None):
         self.directory = directory
         self.root = root
         harness = {path.name: _file_digest(path) for path in root.iterdir()
                    if path.suffix in {'.py', '.java'} and path.is_file()}
         self.inputs = (vanilla_sha, java, rounds, tick_rate, processors, harness)
+        if workload is not None:
+            self.inputs += (workload,)
 
     def key(self, cases: tuple[str, ...]) -> str:
         if any(not name.isidentifier() for name in cases):

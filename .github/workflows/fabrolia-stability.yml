@@ -2,6 +2,8 @@ name: Fabrolia stability (26.4)
 
 on:
   pull_request:
+  schedule:
+    - cron: '23 2 * * *'
   workflow_dispatch:
     inputs:
       suite:
@@ -69,6 +71,7 @@ jobs:
 
   worlds:
     needs: candidate
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     strategy:
@@ -136,6 +139,50 @@ jobs:
             results/*/*/crash-*.txt
             results/*/*/timeline.jsonl
             results/*/*/observations.json
+          if-no-files-found: warn
+          retention-days: 7
+          compression-level: 6
+
+  load:
+    needs: candidate
+    if: github.event_name != 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - seed: 1
+            cases: player_portals
+    name: load (${{ matrix.cases }})
+    env:
+      MC_EULA: ${{ vars.MC_EULA }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+      - uses: actions/download-artifact@v4
+        with:
+          name: stability-candidate
+      - name: Compare the load with vanilla
+        env:
+          CASES: ${{ matrix.cases }}
+          SEED: ${{ github.event_name == 'pull_request' && matrix.seed || github.run_id }}
+          MINUTES: ${{ github.event_name == 'pull_request' && '0.25' || '5' }}
+        run: |
+          read -ra cases <<< "$CASES"
+          python3 -B tools/stability/run.py --jar candidate.jar --profiles fabric stack \
+            --case "${cases[@]}" --seed "$SEED" --minutes "$MINUTES" --output results
+      - name: Preserve results, seeds, actions and thread dumps
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: load-${{ strategy.job-index }}
+          path: results/
           if-no-files-found: warn
           retention-days: 7
           compression-level: 6
