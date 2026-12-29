@@ -22,6 +22,8 @@ public class MixinCanceller implements com.bawnorton.mixinsquared.api.MixinCance
             Map.entry("FabroliaLithiumPoiSectionSnapshotMixin", "ai.poi.PoiSectionMixin"),
             Map.entry("FabroliaLithiumPoiTakeAtMixin", "ai.poi.PoiManagerMixin"),
             Map.entry("FabroliaLithiumHopperSleepMixin", "block.hopper.HopperBlockEntityMixin"),
+            Map.entry("FabroliaLithiumBlockTickingMixin",
+                    "world.block_entity_ticking.world_border.DirectBlockEntityTickInvokerMixin"),
             Map.entry("FabroliaLithiumInBlockStateMixin",
                     "entity.collisions.unpushable_cramming.EntityMixin"),
             Map.entry("FabroliaLithiumLevelActorThreadMixin", "util.block_entity_retrieval.LevelMixin"),

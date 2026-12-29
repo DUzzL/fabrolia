@@ -31,7 +31,7 @@ PARITY = {'entities', 'redstone', 'transfers', 'riders', 'portal_hol', 'portal_h
 MACHINES = {
     'redstone', 'redstone_inputs', 'piston_edges', 'sticky_blocks', 'torch_burnout', 'bulbs',
     'vibrations', 'rail_signal', 'crafter', 'circuit_restart', 'island_factories', 'boss_duel',
-    'tnt_chain', 'tnt_dispenser', 'tnt_reload', 'tnt_flight',
+    'tnt_chain', 'tnt_dispenser', 'tnt_reload', 'tnt_flight', 'piston_restart',
 }
 
 
