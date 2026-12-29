@@ -30,10 +30,14 @@ public abstract class FabroliaC2meChunkTeardownMixin {
 
     @WrapOperation(
             method = "syncWithLightEngine",
-            at = @At(value = "INVOKE",
-                    target = "Lnet/minecraft/server/level/ThreadedLevelLightEngine;"
+            at = {
+                    @At(value = "INVOKE", target = "Lnet/minecraft/server/level/ThreadedLevelLightEngine;"
                             + "waitForPendingTasks(II)Ljava/util/concurrent/CompletableFuture;"),
-            require = 1)
+                    @At(value = "INVOKE", target = "Lcom/ishland/c2me/rewrites/chunksystem/common/LightWork;"
+                            + "barrier(Lnet/minecraft/server/level/ThreadedLevelLightEngine;II)"
+                            + "Ljava/util/concurrent/CompletableFuture;")
+            },
+            require = 1, allow = 1)
     private CompletableFuture<?> fabrolia$afterTheIslandTick(ThreadedLevelLightEngine lightEngine, int chunkX,
                                                              int chunkZ, Operation<CompletableFuture<?>> original) {
         ServerLevel level = ((LevelAccess) lightEngine.chunkMap).fabrolia$level();

@@ -141,6 +141,15 @@ public class SynchronisePlugin implements IMixinConfigPlugin {
                 || mixinClassName.endsWith(".lithium.FabroliaLithiumBlockTickingMixin")) {
             return MixinCanceller.modLoaded("c2me-rewrites-chunk-system");
         }
+        if (mixinClassName.endsWith(".c2me.TheChunkSystemMixin")) {
+            if (!MixinCanceller.modLoaded("c2me-rewrites-chunk-system")) return false;
+            try {
+                return replaceManagedTickets(MixinService.getService().getBytecodeProvider()
+                        .getClassNode(targetClassName, true));
+            } catch (ClassNotFoundException | IOException failure) {
+                throw new IllegalStateException("Cannot inspect C2ME managedTickets in " + targetClassName, failure);
+            }
+        }
         if (mixinClassName.endsWith(".c2me.FabroliaC2meRegionalHolderProbeMixin")
                 || mixinClassName.endsWith(".c2me.FabroliaC2meRegionalHolderProviderMixin")) {
             return MixinCanceller.modLoaded("c2me-rewrites-chunk-system")
@@ -148,6 +157,20 @@ public class SynchronisePlugin implements IMixinConfigPlugin {
         }
         return !mixinClassName.startsWith("com.axalotl.fabrolia.common.mixin.orderid.")
                 || Boolean.parseBoolean(System.getProperty("fabrolia.orderIds", "true"));
+    }
+
+    static boolean replaceManagedTickets(ClassNode chunkSystem) {
+        for (var field : chunkSystem.fields) {
+            if (!field.name.equals("managedTickets")) continue;
+            return switch (field.desc) {
+                case "Lit/unimi/dsi/fastutil/longs/Long2IntMap;" -> true;
+                // These builds also take the map monitor on reads, including the ManagedTicket fields.
+                case "Lit/unimi/dsi/fastutil/longs/Long2ObjectOpenHashMap;" -> false;
+                default -> throw new IllegalStateException(
+                        "Unsupported C2ME managedTickets descriptor: " + field.desc);
+            };
+        }
+        throw new IllegalStateException("Missing C2ME managedTickets field in " + chunkSystem.name);
     }
 
     private static boolean isLoaded(String className) {
