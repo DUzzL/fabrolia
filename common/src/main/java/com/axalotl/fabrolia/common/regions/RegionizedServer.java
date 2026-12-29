@@ -1039,7 +1039,11 @@ public final class RegionizedServer {
     /** False: rebuild the index from vanilla's ticker list, which stays authoritative. */
     public volatile boolean beCellsValid = false;
 
-    private record PendingBeAdd(TickingBlockEntity ticker, long cellKey) {}
+    record PendingBeAdd(TickingBlockEntity ticker, long cellKey, long admission) {}
+
+    private long nextBeAdmission;
+    /** Main only: live registrations not yet folded whose cell temporarily has no island. */
+    private ArrayList<PendingBeAdd> ownerlessFreshBes;
 
     public long beCellKeyFor(BlockPos pos) {
         return regionizer.grid.keyFor(ChunkPos.pack(pos));
@@ -1053,24 +1057,19 @@ public final class RegionizedServer {
     /** Any thread under the registration lock: capture position before removal/sleep can rebind the wrapper. */
     public void stashPendingBeAdd(TickingBlockEntity ticker) {
         BlockPos pos = RegionScheduler.resolveBlockEntityTickerPosition(ticker);
-        boolean pendingOverflow = pendingBeAdds.offer(new PendingBeAdd(ticker,
-                pos == null || fabroliaIsMainOnlyTicker(ticker) ? Long.MIN_VALUE : beCellKeyFor(pos)));
+        long cell = pos == null || fabroliaIsMainOnlyTicker(ticker) ? Long.MIN_VALUE : beCellKeyFor(pos);
+        var receipt = new PendingBeAdd(ticker, cell, nextBeAdmission++);
+        boolean pendingOverflow = pendingBeAdds.offer(receipt);
         // Route same-tick BE additions by position (not creating context) so a same-island BE ticks this unit
         // like vanilla, while cross-island/frontier/posless BEs wait for the fold and tick with their owner.
-        if (asyncActive && !fabroliaIsMainOnlyTicker(ticker)
+        if (asyncActive && cell != Long.MIN_VALUE
                 && Thread.currentThread() instanceof RegionWorkerThread w) {
             Region cur = w.currentRegion;
             EpochDomain d = cur != null ? cur.domain : w.currentDomain;
             IslandRegistry.PIsland p = d != null ? d.owner : null;
-            if (p != null && pos != null) {
-                IslandRegistry.PIsland posOwner = islandOwnerOfChunk(ChunkPos.pack(pos));
-                if (posOwner != p) {
-                    p = null;
-                }
-            }
-            if (p != null && pos != null) {
+            if (p != null && islandOwnerOfCell(cell) == p) {
                 synchronized (p.pendingUnitBes) {
-                    p.pendingUnitBes.add(ticker);
+                    p.pendingUnitBes.add(receipt);
                 }
             }
         }
@@ -1089,12 +1088,14 @@ public final class RegionizedServer {
         for (PendingBeAdd p : pendingBeAdds.drain()) {
             beIndexAdd(p.ticker, p.cellKey);
         }
+        pruneIndexedOwnerlessBes();
     }
 
     /** Main, after vanilla BE fallback: drop derived index so removed wrappers are not retained. */
     void releaseBeIndexForVanillaFallback() {
         beCellsValid = false;
         pendingBeAdds.clear();
+        ownerlessFreshBes = null;
         BlockEntityIndexRetention.clear(beCells, beSeqOf, beCellOf, pendingBeSweep, unitRemovedBes);
         beSeqCounter = 0;
     }
@@ -1147,6 +1148,44 @@ public final class RegionizedServer {
         beSeqOf.keySet().removeIf(t -> !beCellOf.containsKey(t));
         beCells = nextCells;
         beCellsValid = true;
+        pruneIndexedOwnerlessBes();
+    }
+
+    private void pruneIndexedOwnerlessBes() {
+        if (ownerlessFreshBes == null) return;
+        ownerlessFreshBes.removeIf(p -> beCellOf.containsKey(p.ticker));
+        if (ownerlessFreshBes.isEmpty()) ownerlessFreshBes = null;
+    }
+
+    private void routeFreshBesAfterRebuild(List<PendingBeAdd> moved) {
+        var orphaned = ownerlessFreshBes;
+        ownerlessFreshBes = null;
+        if (!asyncActive) return;
+        for (var receipt : moved) routeFreshBe(receipt);
+        if (orphaned == null) return;
+        Set<IslandRegistry.PIsland> rejoined = null;
+        for (var receipt : orphaned) {
+            IslandRegistry.PIsland owner = routeFreshBe(receipt);
+            if (owner == null) continue;
+            if (rejoined == null) rejoined = Collections.newSetFromMap(new IdentityHashMap<>());
+            rejoined.add(owner);
+        }
+        // Only successors receiving a lost registration have two previously ordered lanes to join.
+        if (rejoined != null) for (var owner : rejoined) owner.orderRestoredUnitBes();
+    }
+
+    private IslandRegistry.PIsland routeFreshBe(PendingBeAdd receipt) {
+        if (receipt.ticker.isRemoved()) return null;
+        IslandRegistry.PIsland owner = islandOwnerOfCell(receipt.cellKey);
+        if (owner == null) {
+            if (ownerlessFreshBes == null) ownerlessFreshBes = new ArrayList<>();
+            ownerlessFreshBes.add(receipt);
+        } else {
+            synchronized (owner.pendingUnitBes) {
+                owner.pendingUnitBes.add(receipt);
+            }
+        }
+        return owner;
     }
 
     /** Rebuild-time grid cell -> islandId lookup (Main thread only). */
@@ -1323,7 +1362,7 @@ public final class RegionizedServer {
         // Collect per-island carry-state before ownership changes; re-deliver to new owners below.
         // Deferred cross-region ops replay here under the rebuild quiesce rather than the claimless global queue.
         ArrayList<IslandRegistry.PIsland.StampedEvent> unstashedEvs = null;
-        ArrayList<TickingBlockEntity> unstashedBes = new ArrayList<>();
+        ArrayList<PendingBeAdd> unstashedBes = new ArrayList<>();
         ArrayList<Runnable> unstashedOps = null;
         ArrayList<Long> unstashedSnapshotKeys = null;
         ArrayList<ChunkHolder> unstashedBlockUpdates = null;
@@ -1470,22 +1509,8 @@ public final class RegionizedServer {
         if (asyncActive) {
             TemporalControl.remap(this);
         }
-        // To the new owner, so that a moving piston keeps vanilla's same-tick first tick.
-        if (asyncActive) {
-            for (int i = 0, n = unstashedBes.size(); i < n; i++) {
-                TickingBlockEntity tbe = unstashedBes.get(i);
-                if (tbe.isRemoved()) continue;
-                BlockPos pos = RegionScheduler.resolveBlockEntityTickerPosition(tbe);
-                // Registration also wrote the index's pending lane, so an unresolved wrapper just stays there.
-                if (pos == null || fabroliaIsMainOnlyTicker(tbe)) continue;
-                IslandRegistry.PIsland owner = islandOwnerOfChunk(ChunkPos.pack(pos));
-                if (owner != null) {
-                    synchronized (owner.pendingUnitBes) {
-                        owner.pendingUnitBes.add(tbe);
-                    }
-                }
-            }
-        }
+        // Keep a moving piston's same-tick registration, even through a gap between two island owners.
+        routeFreshBesAfterRebuild(unstashedBes);
         // To the new owner, whose unit of this tick then runs their onLoad.
         if (asyncActive) {
             FreshBlockEntities.carryAtRebuild(this);

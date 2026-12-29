@@ -12,7 +12,6 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.raid.Raid;
 import net.minecraft.world.level.BlockEventData;
 import net.minecraft.world.level.block.entity.BlockEntity;
-import net.minecraft.world.level.block.entity.TickingBlockEntity;
 
 import java.time.Instant;
 import java.util.ArrayDeque;
@@ -91,7 +90,7 @@ public final class IslandRegistry {
         /** Scheduling timeline following this identity through merges/splits. */
         final EpochDomain domain = new EpochDomain();
         /** BEs registered mid-unit (under LevelMixin's registration lock), ticked same tick. Guarded by itself. */
-        final ArrayList<TickingBlockEntity> pendingUnitBes = new ArrayList<>(4);
+        final ArrayList<RegionizedServer.PendingBeAdd> pendingUnitBes = new ArrayList<>(4);
 
         public record StampedEvent(BlockEventData ev, long gen) {}
 
@@ -240,7 +239,7 @@ public final class IslandRegistry {
         }
 
         /** Coordinator-only: fresh BEs waiting for Main's {@code beCells} fold so fast islands still tick them. */
-        final ArrayList<TickingBlockEntity> carryBes = new ArrayList<>(4);
+        final ArrayList<RegionizedServer.PendingBeAdd> carryBes = new ArrayList<>(4);
 
         /** NeoForge fresh block entities loaded ({@code onLoad}) at the head of this island's BE phase. */
         final ConcurrentLinkedQueue<BlockEntity> freshBlockEntities = FreshBlockEntities.newQueue();
@@ -248,12 +247,17 @@ public final class IslandRegistry {
         /** Light updates queued for the end of this island's tick. */
         final OwedLight light = new OwedLight();
 
-        ArrayList<TickingBlockEntity> drainPendingUnitBes() {
+        void foldPendingUnitBes() {
             synchronized (pendingUnitBes) {
-                if (pendingUnitBes.isEmpty()) return null;
-                ArrayList<TickingBlockEntity> out = new ArrayList<>(pendingUnitBes);
+                if (pendingUnitBes.isEmpty()) return;
+                carryBes.addAll(pendingUnitBes);
                 pendingUnitBes.clear();
-                return out;
+            }
+        }
+
+        void orderRestoredUnitBes() {
+            synchronized (pendingUnitBes) {
+                pendingUnitBes.sort((a, b) -> Long.compare(a.admission(), b.admission()));
             }
         }
 
@@ -261,11 +265,13 @@ public final class IslandRegistry {
          * At a rebuild, with this island quiescent: every fresh BE that no cell pass has seen yet, in registration order.
          * Left behind, a moving piston in a retired or split island would miss a tick until Main folds it.
          */
-        void takeFreshBes(List<TickingBlockEntity> out) {
+        void takeFreshBes(List<RegionizedServer.PendingBeAdd> out) {
             out.addAll(carryBes);
             carryBes.clear();
-            ArrayList<TickingBlockEntity> pending = drainPendingUnitBes();
-            if (pending != null) out.addAll(pending);
+            synchronized (pendingUnitBes) {
+                out.addAll(pendingUnitBes);
+                pendingUnitBes.clear();
+            }
         }
 
         /** Chunk keys whose packet snapshot the unit builds at its end, under its claim: Main waits for no packet. */
