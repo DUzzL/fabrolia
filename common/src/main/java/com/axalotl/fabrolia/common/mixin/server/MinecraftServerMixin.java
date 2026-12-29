@@ -38,6 +38,7 @@ import net.minecraft.server.players.PlayerList;
 import net.minecraft.util.debug.ServerDebugSubscribers;
 import net.minecraft.world.clock.ServerClockManager;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.Redirect;
@@ -322,14 +323,43 @@ public class MinecraftServerMixin {
         RegionScheduler.runSuccessBodyIfHealthy(() -> original.call(instance));
     }
 
-    /** A save that another mod starts in an island's tick (a backup item, a border command). */
+    @Unique private boolean fabrolia$ownsSaveFence;
+    @Unique private boolean fabrolia$passSaveFence;
+
+    /** A unit moving items between the player pass and the chunk pass would save both copies or neither. */
     @WrapMethod(method = "saveEverything(ZZZ)Z")
     private boolean fabrolia$saveFromIslandTick(
             boolean silent, boolean flush, boolean force, Operation<Boolean> original) {
-        if (IslandMainCall.inIslandTick()) {
-            return IslandMainCall.call("a save", () -> original.call(silent, flush, force), () -> true);
+        if (IslandMainCall.besideMain()) {
+            return IslandMainCall.call("a save",
+                    () -> fabrolia$saveFromIslandTick(silent, flush, force, original), IslandMainCall::inIslandTick);
         }
-        return original.call(silent, flush, force);
+        boolean borrowed = IslandCommands.fenceWindowHeld();
+        if (!borrowed && IslandCommands.requiresMainFence()) AsyncSaveWriter.INSTANCE.awaitQueuedWrites();
+        boolean outer = fabrolia$ownsSaveFence;
+        fabrolia$ownsSaveFence = IslandCommands.quiesceAllExcept(null);
+        try {
+            return borrowed || fabrolia$ownsSaveFence
+                    ? AsyncSaveWriter.duringSnapshotCut(() -> original.call(silent, flush, force))
+                    : original.call(silent, flush, force);
+        } finally {
+            // Player serialization can fail before the chunk pass takes over.
+            boolean release = fabrolia$ownsSaveFence;
+            fabrolia$ownsSaveFence = outer;
+            if (release) IslandCommands.releaseAllExceptAndPropagate(null);
+        }
+    }
+
+    @WrapOperation(method = "saveEverything(ZZZ)Z", at = @At(value = "INVOKE",
+            target = "Lnet/minecraft/server/MinecraftServer;saveAllChunks(ZZZ)Z"), require = 1, allow = 1)
+    private boolean fabrolia$passFenceToChunkSave(MinecraftServer server, boolean silent, boolean flush,
+                                                   boolean force, Operation<Boolean> original) {
+        fabrolia$passSaveFence = fabrolia$ownsSaveFence;
+        try {
+            return original.call(server, silent, flush, force);
+        } finally {
+            fabrolia$passSaveFence = false;
+        }
     }
 
     /**
@@ -348,7 +378,11 @@ public class MinecraftServerMixin {
             return ForeignThreadHandoff.callOnMain(self, "saveAllChunks",
                     () -> self.saveAllChunks(silent, flush, force), false);
         }
-        boolean took = IslandCommands.quiesceAllExcept(null);
+        boolean took = fabrolia$passSaveFence || IslandCommands.quiesceAllExcept(null);
+        if (fabrolia$passSaveFence) {
+            fabrolia$passSaveFence = false;
+            fabrolia$ownsSaveFence = false;
+        }
         // A mod's save listener may throw: /save-all then fails as a command and the autosave crashes, as in vanilla.
         var outcome = new VanillaOutcome<Boolean>();
         Throwable failure = null;
