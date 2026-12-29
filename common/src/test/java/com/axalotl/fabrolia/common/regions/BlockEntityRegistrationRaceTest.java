@@ -105,6 +105,31 @@ class BlockEntityRegistrationRaceTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void claimedMainRegistrationFollowsEarlierWorkerEvenBeforeFold(boolean fold) throws Exception {
+        try (Fixture f = new Fixture()) {
+            IslandBlockEntityTicks.preUnitMaintenance(f.level, f.runtime);
+            Region adjacent = f.runtime.regionizer().regionForChunk(ChunkPos.pack(4, 0));
+            adjacent.domain = f.island.domain;
+            f.island.cells.add(adjacent.gridKey);
+            var order = new ArrayList<String>();
+            var first = new CounterTicker(new BlockPos(63, 64, 1), f.level.lock);
+            var second = new CounterTicker(new BlockPos(65, 64, 1), f.level.lock);
+            first.body = () -> order.add("worker");
+            second.body = () -> order.add("Main");
+            f.registerOnWorker(f.island, first);
+            f.registerClaimed(second);
+            if (fold) IslandBlockEntityTicks.preUnitMaintenance(f.level, f.runtime);
+            IslandBlockEntityTicks.tickIslandCells(f.level, f.runtime, f.island);
+            assertEquals(List.of("worker", "Main"), order);
+            order.clear();
+            IslandBlockEntityTicks.preUnitMaintenance(f.level, f.runtime);
+            IslandBlockEntityTicks.tickIslandCells(f.level, f.runtime, f.island);
+            assertEquals(List.of("worker", "Main"), order);
+        }
+    }
+
     @Test
     void coldRebuildNeverPublishesAnEmptyOrPartialIndexToAnEnteredUnit() throws Exception {
         try (Fixture f = new Fixture()) {
@@ -267,6 +292,41 @@ class BlockEntityRegistrationRaceTest {
             IslandBlockEntityTicks.preUnitMaintenance(f.level, f.runtime);
             IslandBlockEntityTicks.tickIslandCells(f.level, f.runtime, rejoined);
             assertEquals(expected, ran, "the regular fold keeps the same order and runs each wrapper once");
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void aRebuildKeepsTheEarlierWorkerAheadOfClaimedMain(boolean replay) throws Exception {
+        try (Fixture f = new Fixture(); var active = enableTopology(f)) {
+            enterCell(f, 0);
+            if (!replay) enterCell(f, 4);
+            f.runtime.rebuildIslandsIfDirty();
+            IslandBlockEntityTicks.preUnitMaintenance(f.level, f.runtime);
+            var owners = f.runtime.islandRegistry.islands().iterator();
+            var mainOwner = owners.next();
+            var workerOwner = replay ? mainOwner : owners.next();
+            var order = new ArrayList<String>();
+            int workerX = (int) workerOwner.cells.iterator().nextLong() * 64;
+            int mainX = (int) mainOwner.cells.iterator().nextLong() * 64;
+            var first = new CounterTicker(new BlockPos(workerX + 1, 64, 0), f.level.lock);
+            var second = new CounterTicker(new BlockPos(mainX + 2, 64, 0), f.level.lock);
+            first.body = () -> order.add("worker");
+            second.body = () -> order.add("Main");
+            f.registerOnWorker(workerOwner, first);
+            if (replay) f.runtime.deferCrossRegion(() -> f.register(second), second.pos);
+            else f.registerClaimed(second);
+
+            enterCell(f, 2);
+            f.runtime.rebuildIslandsIfDirty();
+            var owner = f.runtime.islandOwnerOfChunk(ChunkPos.pack(first.pos));
+            assertSame(owner, f.runtime.islandOwnerOfChunk(ChunkPos.pack(second.pos)));
+            IslandBlockEntityTicks.tickIslandCells(f.level, f.runtime, owner);
+            assertEquals(List.of("worker", "Main"), order, "before the fold");
+            order.clear();
+            IslandBlockEntityTicks.preUnitMaintenance(f.level, f.runtime);
+            IslandBlockEntityTicks.tickIslandCells(f.level, f.runtime, owner);
+            assertEquals(List.of("worker", "Main"), order, "after the fold");
         }
     }
 
@@ -553,6 +613,24 @@ class BlockEntityRegistrationRaceTest {
         }
         void register(TickingBlockEntity ticker) {
             IslandBlockEntityTicks.registerTicker(level, ticker, () -> level.addBlockEntityTicker(ticker));
+        }
+        void registerOnWorker(IslandRegistry.PIsland owner, TickingBlockEntity ticker) throws Exception {
+            var registration = new FutureTask<Void>(() -> register(ticker), null);
+            var worker = new RegionWorkerThread(registration, "register-first");
+            worker.currentDomain = owner.domain;
+            worker.start();
+            registration.get(5, TimeUnit.SECONDS);
+        }
+        void registerClaimed(TickingBlockEntity ticker) {
+            Object fence = new Object();
+            runtime.installGlobalFenceIntent(fence);
+            runtime.publishGlobalAllClaimsOwnership(fence);
+            try {
+                register(ticker);
+            } finally {
+                runtime.clearGlobalAllClaimsOwnership(fence);
+                runtime.clearGlobalFenceIntent(fence);
+            }
         }
         @Override public void close() { runtimes.remove(level); }
     }
