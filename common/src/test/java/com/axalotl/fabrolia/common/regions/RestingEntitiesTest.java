@@ -156,12 +156,30 @@ class RestingEntitiesTest {
         assertEquals(FunctionPassMark.Claim.TAKEN, mob.fabrolia$claimFunctionPass(5));
     }
 
+    @Test
+    void aJoiningPlayerCanRecoverItsFirstPassButANewbornMobCannot() throws Exception {
+        Player player = allocate(Player.class);
+        set(Entity.class, player, "level", f.level);
+        set(Entity.class, player, "passengers", com.google.common.collect.ImmutableList.of());
+        player.lease = new EntityTickLease();
+        player.mark = FunctionPassMark.newMark(player);
+        FunctionPartition recovery = FunctionPartition.mainSyncTree(player, null);
+        assertEquals(List.of(player), recovery.open(1, false).players);
+        assertTrue(recovery.open(2, false).isEmpty(), "no second pass before the first turn");
+        Mob mob = new Mob(f.level);
+        FunctionPartition newborn = FunctionPartition.mainSyncTree(mob, null);
+        assertTrue(newborn.open(3, false).isEmpty());
+        mob.fabrolia$functionPassTick();
+        assertEquals(List.of(mob), newborn.open(4, false).entities);
+    }
+
     /** Vanilla's {@code @a} walks the player list; with a place it walks the players of the level. */
     @Test
     void aRemovedPlayerIsFoundByAllPlayersWithoutAPlace() throws Exception {
         Player player = allocate(Player.class);
         set(Entity.class, player, "level", f.level);
         set(Entity.class, player, "removalReason", Entity.RemovalReason.KILLED);
+        player.mark = FunctionPassMark.newMark(player);
         set(Entity.class, player, "chunkPosition", new ChunkPos(500, 500));
 
         FunctionPartition.Pass pass = FunctionPartition.removedPlayer(player, null).open(1, false);
@@ -201,7 +219,7 @@ class RestingEntitiesTest {
 
     private static final class Mob extends Marker
             implements RestingEntities.Rests, FunctionPassMark, RegionKeyed, ParallelProcessor.TickGuard {
-        private final AtomicLong mark = new AtomicLong();
+        private final AtomicLong mark = FunctionPassMark.newMark(this);
         private final EntityTickLease lease = new EntityTickLease();
         private RestingEntities.Spot spot;
         private long restingHead = Long.MIN_VALUE;
@@ -229,14 +247,20 @@ class RestingEntitiesTest {
         @Override public void fabrolia$setSyncCache(byte v) {}
     }
 
-    private static final class Player extends ServerPlayer implements FunctionPassMark {
+    private static final class Player extends ServerPlayer implements FunctionPassMark, ParallelProcessor.TickGuard {
+        private AtomicLong mark;
+        private EntityTickLease lease;
+
         private Player() { super(null, null, null, null); }
 
-        @Override public Claim fabrolia$claimFunctionPass(long id) { return Claim.NEW; }
+        @Override public EntityTickLease fabrolia$tickLease() { return lease; }
+        @Override public byte fabrolia$getSyncCache() { return 0; }
+        @Override public void fabrolia$setSyncCache(byte v) {}
+        @Override public Claim fabrolia$claimFunctionPass(long id) { return FunctionPassMark.claim(mark, id); }
         @Override public Claim fabrolia$claimRestingPass(long id) { return Claim.NEW; }
         @Override public void fabrolia$restingEnds() {}
         @Override public void fabrolia$functionPassTick() {}
-        @Override public boolean fabrolia$functionPassOwed() { return true; }
+        @Override public boolean fabrolia$functionPassOwed() { return mark.get() == OWED; }
         @Override public long fabrolia$visibleOrder() { return 0L; }
         @Override public void fabrolia$visibleOrder(long number) {}
     }
