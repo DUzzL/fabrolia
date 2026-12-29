@@ -1,5 +1,7 @@
 package com.axalotl.fabrolia.common.regions;
 
+import net.minecraft.server.level.ServerPlayer;
+
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -27,7 +29,7 @@ public interface FunctionPassMark {
     /** Tick boundary: the next interval owes a pass again. */
     void fabrolia$functionPassTick();
 
-    /** Whether the entity has ticked and no pass has taken it since (plain read). */
+    /** Whether Main can recover an unclaimed pass at the next entity turn. */
     boolean fabrolia$functionPassOwed();
 
     /**
@@ -39,7 +41,8 @@ public interface FunctionPassMark {
     void fabrolia$visibleOrder(long number);
 
     static AtomicLong newMark(FunctionPassMark entity) {
-        return new AtomicLong(FRESH);
+        // A login may miss both heads before its first Main turn. A mob summoned after them owes neither.
+        return new AtomicLong(entity instanceof ServerPlayer ? OWED : FRESH);
     }
 
     static Claim claim(AtomicLong mark, long passId) {

@@ -10,7 +10,7 @@ import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * {@link FunctionPassMark} state and the entity's place in {@link RestingEntities}.
- * Only a head or an open function pass can take a newly visible entity. An
+ * Only a head or an open function pass can take a newborn mob. An
  * AtomicLong rather than a VarHandle on a mixin field: {@code @Unique} field
  * names may be remapped when merged.
  */
