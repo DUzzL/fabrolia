@@ -50,19 +50,21 @@ public final class FunctionPlan {
 
     private final Map<CommandFunction<?>, CommandStateFunctions.Verdict> commandStateFunctions;
     private final Map<Identifier, CommandStateFunctions.Verdict> commandStateIds;
-    private final Set<String> looseTimers;
+    private final Map<String, Set<Identifier>> timerLoops;
+    private final boolean partitionedTick;
+    public final boolean partitionedLoops;
 
     FunctionPlan(List<RootPlan> tickRoots, Map<Identifier, RootPlan> loops,
                  Set<CommandFunction<?>> ownerLocalFunctions, Set<Identifier> ownerLocalIds,
                  List<String> notes) {
-        this(tickRoots, loops, ownerLocalFunctions, ownerLocalIds, notes, new IdentityHashMap<>(), Map.of(), Set.of());
+        this(tickRoots, loops, ownerLocalFunctions, ownerLocalIds, notes, new IdentityHashMap<>(), Map.of(), Map.of());
     }
 
     FunctionPlan(List<RootPlan> tickRoots, Map<Identifier, RootPlan> loops,
                  Set<CommandFunction<?>> ownerLocalFunctions, Set<Identifier> ownerLocalIds,
                  List<String> notes,
                  Map<CommandFunction<?>, CommandStateFunctions.Verdict> commandStateFunctions,
-                 Map<Identifier, CommandStateFunctions.Verdict> commandStateIds, Set<String> looseTimers) {
+                 Map<Identifier, CommandStateFunctions.Verdict> commandStateIds, Map<String, Set<Identifier>> timerLoops) {
         this.tickRoots = tickRoots;
         this.loops = loops;
         this.ownerLocalFunctions = ownerLocalFunctions;
@@ -70,7 +72,9 @@ public final class FunctionPlan {
         this.notes = notes;
         this.commandStateFunctions = commandStateFunctions;
         this.commandStateIds = commandStateIds;
-        this.looseTimers = looseTimers;
+        this.timerLoops = timerLoops;
+        partitionedTick = tickRoots.stream().anyMatch(RootPlan::partitioned);
+        partitionedLoops = loops.values().stream().anyMatch(RootPlan::partitioned);
     }
 
     public CommandStateFunctions.Verdict commandState(CommandFunction<?> function) {
@@ -98,13 +102,20 @@ public final class FunctionPlan {
     }
 
     public boolean anyPartitionedTickRoot() {
-        for (RootPlan r : tickRoots) if (r.partitioned()) return true;
-        return false;
+        return partitionedTick;
     }
 
     /** True if a scheduled function/tag may run before islands' tick functions of the same tick. */
     public boolean looseTimer(Identifier id, boolean tag) {
-        return looseTimers.contains(tag ? "#" + id : id.toString()) || !tag && partitionedLoop(id) != null;
+        if (!tag && partitionedLoop(id) != null) return true;
+        Set<Identifier> needed = timerLoops.get(tag ? "#" + id : id.toString());
+        return needed != null && needed.isEmpty();
+    }
+
+    /** Unknown callbacks, like tick-tag conflicts, need ordering against any active island work. */
+    public boolean orderedWith(Identifier id, boolean tag, Set<Identifier> dueLoops) {
+        Set<Identifier> needed = timerLoops.get(tag ? "#" + id : id.toString());
+        return needed == null ? partitionedTick || !dueLoops.isEmpty() : !Collections.disjoint(needed, dueLoops);
     }
 
     public RootPlan partitionedLoop(Identifier id) {

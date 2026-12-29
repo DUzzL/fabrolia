@@ -107,7 +107,7 @@ public final class FunctionPlanner {
         for (Identifier id : loopIds) drafts.putIfAbsent(id, draftRoot(id, FunctionPlan.Role.LOOP));
 
         ArrayList<String> notes = new ArrayList<>();
-        Set<String> looseTimers = keepVanillaOrder(drafts.values(), notes);
+        Map<String, Set<Identifier>> timerLoops = keepVanillaOrder(drafts.values(), notes);
 
         // Main-resident code: #load, non-partitioned roots, schedule targets, non-owner-local rewards.
         LinkedHashMap<String, String> mainWrites = new LinkedHashMap<>();
@@ -165,18 +165,18 @@ public final class FunctionPlanner {
         }
         return new FunctionPlan(List.copyOf(tickRoots), Collections.unmodifiableMap(loops),
                 ownerLocal, Set.copyOf(ownerLocalIds), List.copyOf(notes),
-                stateFunctions, Collections.unmodifiableMap(stateIds), looseTimers);
+                stateFunctions, Collections.unmodifiableMap(stateIds), timerLoops);
     }
 
     /**
      * Keeps any root on Main whose lines depend on self or cross-island side effects of another function
-     * (vanilla executes one line across all entities before the next). Returns {@code schedule} targets
-     * independent of island tick functions that may run before them.
+     * (vanilla executes one line across all entities before the next). For each timer independent of
+     * the tick tag, returns the loops that must precede it when due together.
      */
-    private Set<String> keepVanillaOrder(Iterable<Draft> drafts, List<String> notes) {
+    private Map<String, Set<Identifier>> keepVanillaOrder(Iterable<Draft> drafts, List<String> notes) {
         List<Draft> islands = new ArrayList<>();
         for (Draft d : drafts) if (d.partitioned) islands.add(d);
-        if (islands.isEmpty()) return Set.of();
+        if (islands.isEmpty()) return Map.of();
 
         FunctionFootprints footprints = new FunctionFootprints(sources);
         Set<FunctionFootprint.Key> scratch = footprints.scratch();
@@ -216,25 +216,37 @@ public final class FunctionPlanner {
             }
         }
 
-        // Vanilla runs the timers of a tick after its tick functions (IslandFunctionHead.beginTickFunctions).
-        Set<String> loose = new HashSet<>();
+        // A timer on Main can overtake both tick roots and earlier loop callbacks.
+        Map<String, Set<Identifier>> timerLoops = new HashMap<>();
         List<String> bound = new ArrayList<>();
         for (Draft d : islands) if (d.partitioned && d.role == FunctionPlan.Role.LOOP) timers.remove(d.id.toString());
         for (String timer : timers) {
             FunctionFootprint touched = new FunctionFootprint();
             for (Identifier id : members(sources, timer)) touched.addAll(footprints.of(id));
-            boolean apart = true;
+            Set<Identifier> loops = Set.of();
+            boolean afterTick = false;
             for (Draft d : islands) {
-                if (!d.partitioned || d.role != FunctionPlan.Role.TICK) continue;
-                for (DraftLine dl : d.lines) apart &= dl.touched.dependsOn(touched, scratch) == null;
+                if (!d.partitioned) continue;
+                for (DraftLine dl : d.lines) {
+                    if (dl.touched == null || dl.touched.dependsOn(touched, scratch) == null) continue;
+                    if (d.role == FunctionPlan.Role.TICK) {
+                        afterTick = true;
+                    } else {
+                        if (loops.isEmpty()) loops = new HashSet<>();
+                        loops.add(d.id);
+                    }
+                    break;
+                }
+                if (afterTick) break;
             }
-            (apart ? loose : bound).add(timer);
+            if (!afterTick) timerLoops.put(timer, Set.copyOf(loops));
+            if (afterTick || !loops.isEmpty()) bound.add(timer);
         }
         if (!bound.isEmpty()) {
             notes.add("Scheduled functions that must follow the tick functions (all of these run on Main in their ticks): "
                     + String.join(", ", bound));
         }
-        return Set.copyOf(loose);
+        return Map.copyOf(timerLoops);
     }
 
     /** The first line of {@code d} whose order matters elsewhere, and why; null: none. */
