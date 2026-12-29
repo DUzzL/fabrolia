@@ -75,8 +75,8 @@ public class FabroliaConfig {
         regionWorkerCount = BUILDER.comment("Region worker threads. -1 = cores minus 2.")
                 .defineInRange("regionWorkerCount", com.axalotl.fabrolia.common.config.FabroliaConfig.regionWorkerCount, -1, Integer.MAX_VALUE);
         regionWorkerCores = BUILDER.comment("Region worker placement: cache (default, Linux L3 groups) or off. Requires a restart.")
-                .defineInList("regionWorkerCores", com.axalotl.fabrolia.common.config.FabroliaConfig.regionWorkerCores,
-                        List.of("off", "cache"));
+                .define("regionWorkerCores", com.axalotl.fabrolia.common.config.FabroliaConfig.regionWorkerCores,
+                        value -> "cache".equals(value) || "off".equals(value));
         BUILDER.pop();
 
         BUILDER.push("islands");
