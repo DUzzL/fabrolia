@@ -8,9 +8,9 @@ on:
     inputs:
       suite:
         type: choice
-        options: [stability, machines, parity, canary, all]
+        options: [stability, machines, parity, canary, all, load]
         default: all
-        description: 'Canary includes known open issues and fails on a real regression'
+        description: 'All fixed cases, a fixed suite, or only the seeded load jobs'
       rounds:
         type: choice
         options: ['1', '2', '4']
@@ -20,6 +20,15 @@ on:
         type: boolean
         default: true
         description: 'Include C2ME, C2ME + Lithium and the full mod stack (always on for PRs)'
+      minutes:
+        type: choice
+        options: ['0.25', '1', '3', '5']
+        default: '5'
+        description: 'Load only: nominal minutes of complete cycles per scenario'
+      seed:
+        type: string
+        default: ''
+        description: 'Load only: integer schedule seed (empty: the run id)'
 
 permissions:
   contents: read
@@ -31,6 +40,7 @@ jobs:
     timeout-minutes: 20
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
+      load_shards: ${{ steps.plan.outputs.load_shards }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -62,6 +72,13 @@ jobs:
           shards=$((count < 4 ? count : 4))
           test "$shards" -gt 0
           echo "matrix=$(jq -cn --argjson n "$shards" '[range(1; $n+1) | "\(.)/\($n)"]')" >> "$GITHUB_OUTPUT"
+          # Two short PR shards. Give each longer scenario its own deadline at night.
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            load_shards=2
+          else
+            load_shards=$(python3 -B tools/stability/run.py --list-worlds --suite load | wc -l)
+          fi
+          echo "load_shards=$(jq -cn --argjson n "$load_shards" '[range(1; $n+1) | "\(.)/\($n)"]')" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
         with:
           name: stability-candidate
@@ -71,7 +88,7 @@ jobs:
 
   worlds:
     needs: candidate
-    if: github.event_name != 'schedule'
+    if: github.event_name != 'schedule' && inputs.suite != 'load'
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     strategy:
@@ -145,20 +162,18 @@ jobs:
 
   load:
     needs: candidate
-    if: github.event_name != 'workflow_dispatch'
+    if: github.event_name != 'workflow_dispatch' || inputs.suite == 'load'
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     strategy:
       fail-fast: false
+      max-parallel: 2
       matrix:
-        include:
-          - seed: 1
-            cases: player_portals island_churn restart_busy
-          - seed: 2
-            cases: player_teleports command_mix
-    name: load (${{ matrix.cases }})
+        shard: ${{ fromJSON(needs.candidate.outputs.load_shards) }}
+    name: load (${{ matrix.shard }})
     env:
       MC_EULA: ${{ vars.MC_EULA }}
+      COMPATIBILITY: ${{ github.event_name != 'workflow_dispatch' || inputs.compatibility }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -172,13 +187,19 @@ jobs:
           name: stability-candidate
       - name: Compare the load with vanilla
         env:
-          CASES: ${{ matrix.cases }}
-          SEED: ${{ github.event_name == 'pull_request' && matrix.seed || github.run_id }}
-          MINUTES: ${{ github.event_name == 'pull_request' && '0.25' || '5' }}
+          SHARD: ${{ matrix.shard }}
+          SEED: ${{ inputs.seed || github.run_id }}
+          MINUTES: ${{ github.event_name == 'pull_request' && '0.25' || inputs.minutes || '5' }}
         run: |
-          read -ra cases <<< "$CASES"
-          python3 -B tools/stability/run.py --jar candidate.jar --profiles fabric stack \
-            --case "${cases[@]}" --seed "$SEED" --minutes "$MINUTES" --output results
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            SEED=${SHARD%/*}
+          fi
+          profiles=(fabric)
+          if [[ "$COMPATIBILITY" == true ]]; then
+            profiles+=(stack)
+          fi
+          python3 -B tools/stability/run.py --jar candidate.jar --profiles "${profiles[@]}" \
+            --suite load --shard "$SHARD" --seed "$SEED" --minutes "$MINUTES" --output results
       - name: Preserve results, seeds, actions and thread dumps
         if: always()
         uses: actions/upload-artifact@v4

@@ -204,6 +204,24 @@ def mismatch(reference, actual):
     return '\n'.join(differences)
 
 
+def summarize(args, rows):
+    """The table of a load run for the job summary of GitHub Actions."""
+    if not (path := os.environ.get('GITHUB_STEP_SUMMARY')):
+        return
+    lines = [f'### Load run: seed {args.seed}, {args.minutes:g} min per scenario', '',
+             f'Repeat one with `tools/stability/run.py --jar <jar> --profiles <profile> --case <scenario> '
+             f'--seed {args.seed} --minutes {args.minutes:g}`.', '',
+             '| scenario | profile | result | seconds | what the run did |', '|---|---|---|---|---|']
+    for row in rows:
+        activity = args.output / row['world'] / row['profile'] / f'activity-{row["scenario"]}.json'
+        did = activity.read_text().strip() if activity.is_file() else ''
+        error = row['error'] and ' '.join(row['error'].split())[:300].replace('|', '\\|')
+        result = f'**failed**: {error}' if error else 'passed'
+        lines.append(f'| {row["scenario"]} | {row["profile"]} | {result} | {row["seconds"]:.0f} | {did} |')
+    with open(path, 'a', encoding='utf-8') as summary:
+        summary.write('\n'.join(lines) + '\n')
+
+
 def report(args, results):
     suite = ET.Element('testsuite', name='Fabrolia stability', tests=str(len(results)))
     failures = skipped = warnings = 0
@@ -249,6 +267,8 @@ def report(args, results):
     suite.set('skipped', str(skipped))
     ET.ElementTree(suite).write(args.output / 'junit.xml', encoding='utf-8', xml_declaration=True)
     (args.output / 'results.json').write_text(json.dumps(rows, indent=2) + '\n')
+    if args.seed is not None:
+        summarize(args, rows)
     hits = sum(row['cached'] for row in rows)
     print(f'{len(rows) - failures - skipped - warnings}/{len(rows)} checks passed; {warnings} warnings; {skipped} blocked; '
           f'{hits} cached vanilla; {args.output}', flush=True)
