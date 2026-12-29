@@ -155,7 +155,7 @@ jobs:
           - seed: 1
             cases: player_portals island_churn
           - seed: 2
-            cases: player_teleports
+            cases: player_teleports command_mix
     name: load (${{ matrix.cases }})
     env:
       MC_EULA: ${{ vars.MC_EULA }}
