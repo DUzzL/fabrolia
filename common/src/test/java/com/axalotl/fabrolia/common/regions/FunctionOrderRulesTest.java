@@ -176,8 +176,7 @@ class FunctionOrderRulesTest {
                 oneLine("execute as @a if score #game state matches 1 run function p:f", "scoreboard players add @s time 1"),
                 oneLine("execute as @e[type=cow] at @s if block ~ ~-1 ~ stone run setblock 0 70 0 dirt"),
                 oneLine("execute as @e[type=cow] at @s if block 0 70 0 stone run setblock ~ ~-1 ~ dirt"),
-                oneLine("execute as @e[type=cow] at @s unless entity @e[type=marker,distance=..20] run summon marker"),
-                oneLine("execute as @a[scores={use=1..}] run function p:f {n:1}", "$scoreboard players set @a use $(n)")}) {
+                oneLine("execute as @e[type=cow] at @s unless entity @e[type=marker,distance=..20] run summon marker")}) {
             islands(plan, "p:t");
         }
     }
@@ -294,6 +293,17 @@ class FunctionOrderRulesTest {
 
         f.function("p:start", "execute as @a[scores={go=1..}] run advancement grant @s everything");
         main(f.plan(), "p:start", "fake player #winners n");
+    }
+
+    @Test
+    void aMacroMayChangeWhoMatchesOnOtherIslands() {
+        FunctionPlan plan = pack("p:run")
+                .function("p:run", "execute as @e[tag=ready] run function p:consume {t:\"done\"}")
+                .function("p:consume", "$tag @s add $(t)", "tag @e[tag=ready] remove ready").plan();
+        assertFalse(root(plan, "p:run").partitioned(), "select all subjects before the macro removes ready");
+        FunctionPlan adds = oneLine("execute as @a[scores={use=1..}] run function p:f {n:1}",
+                "$scoreboard players set @a use $(n)");
+        assertFalse(root(adds, "p:t").partitioned(), "a player becoming eligible must not join the fork");
     }
 
     @Test
