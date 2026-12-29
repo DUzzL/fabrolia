@@ -106,29 +106,22 @@ public final class EndArrivalSavedData extends SavedData {
     public static void restoreInto(RegionizedServer rs) {
         if (rs.endArrivalsRestored) return;
         EndArrivalSavedData data = rs.level.getDataStorage().get(TYPE);
+        if (data != null) {
+            data.ensureFallback(rs.level);
+            Fallback state = data.fallback;
+            if (state != null) {
+                for (var landing : state.tracker.snapshot()) {
+                    rs.platformHandoff.track(landing.chunkKey(), landing.handle());
+                }
+                // A level created during play may already have new arrivals on its first tick.
+                CrossDimArrivals.prependGlobalLane(rs.globalArrivals, rs.globalArrivalsLock, state.pending);
+                data.fallback = null;
+                if (!state.pending.isEmpty()) LoggerFactory.getLogger("Fabrolia-XDim").info(
+                        "Restored {} gate-held End arrival operations for {}", state.pending.size(),
+                        rs.level.dimension().identifier());
+            }
+        }
         rs.endArrivalsRestored = true;
-        if (data == null) return;
-        Fallback state = data.takeState(rs.level);
-        if (state == null) return;
-        for (var landing : state.tracker.snapshot()) {
-            rs.platformHandoff.track(landing.chunkKey(), landing.handle());
-        }
-        // A level created during play can already have new arrivals when its first tick restores the save.
-        CrossDimArrivals.prependGlobalLane(rs.globalArrivals, rs.globalArrivalsLock, state.pending);
-        if (!state.pending.isEmpty()) LoggerFactory.getLogger("Fabrolia-XDim").info(
-                "Restored {} gate-held End arrival operations for {}", state.pending.size(),
-                rs.level.dimension().identifier());
-    }
-
-    private Fallback takeState(ServerLevel level) {
-        if (fallback != null) {
-            Fallback result = fallback;
-            fallback = null;
-            return result;
-        }
-        if (consumed) return null;
-        consumed = true;
-        return decode(level, snapshot);
     }
 
     /** Called while this level is quiescent, before its SavedData save body. */
@@ -144,8 +137,8 @@ public final class EndArrivalSavedData extends SavedData {
             capture(rs);
         } else {
             EndArrivalSavedData data = level.getDataStorage().get(TYPE);
-            if (data == null) return;
-            data.ensureFallback(level);
+            // A failed restore leaves the original snapshot authoritative, including at crash save.
+            if (data == null || !data.consumed) return;
             if (data.fallback != null) {
                 store(level, data.fallback.pending, data.fallback.tracker);
             } else {
@@ -183,7 +176,9 @@ public final class EndArrivalSavedData extends SavedData {
     }
 
     private void ensureFallback(ServerLevel level) {
-        if (fallback == null && !consumed) fallback = takeState(level);
+        if (consumed) return;
+        fallback = decode(level, snapshot);
+        consumed = true;
     }
 
     public static boolean hasFallback(ServerLevel level) {

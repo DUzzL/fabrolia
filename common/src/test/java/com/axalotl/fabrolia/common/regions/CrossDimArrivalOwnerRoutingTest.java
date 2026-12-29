@@ -487,7 +487,6 @@ class CrossDimArrivalOwnerRoutingTest {
                     null, null, platform, false);
             var snapshot = EndArrivalSavedData.encode(List.of(saved), List.of());
             f.level.data = new SavedDataStorage(Path.of("."), null, null);
-            f.level.data.set(EndArrivalSavedData.TYPE, new EndArrivalSavedData(snapshot));
             f.level.blockWrite = pos -> {
                 if (pos.equals(platform.below())) f.delivered.add("saved");
             };
@@ -496,6 +495,11 @@ class CrossDimArrivalOwnerRoutingTest {
                 f.stage(A, "fresh", null);
                 CrossDimArrivals.seal(f.source);
             });
+            var unreadable = snapshot.copy();
+            unreadable.putInt("schema", -1);
+            f.level.data.set(EndArrivalSavedData.TYPE, new EndArrivalSavedData(unreadable));
+            assertThrows(IllegalStateException.class, () -> EndArrivalSavedData.restoreInto(f.runtime));
+            f.level.data.set(EndArrivalSavedData.TYPE, new EndArrivalSavedData(snapshot));
             EndArrivalSavedData.restoreInto(f.runtime);
             CrossDimArrivals.publishGlobal(f.runtime);
             assertEquals(List.of("saved", "fresh"), f.delivered);

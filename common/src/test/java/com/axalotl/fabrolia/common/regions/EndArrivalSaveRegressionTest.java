@@ -1,9 +1,15 @@
 package com.axalotl.fabrolia.common.regions;
 
+import com.axalotl.fabrolia.common.testsupport.TestUnsafe;
+import net.minecraft.core.RegistryAccess;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.ListTag;
+import net.minecraft.nbt.NbtAccounter;
+import net.minecraft.nbt.NbtIo;
 import net.minecraft.nbt.NbtOps;
+import net.minecraft.world.level.storage.SavedDataStorage;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -12,6 +18,46 @@ import java.util.List;
 import static org.junit.jupiter.api.Assertions.*;
 
 class EndArrivalSaveRegressionTest {
+    private static class SavedLevel extends TickDomainsProductionPathTest.TestLevel {
+        SavedDataStorage storage;
+        @Override public SavedDataStorage getDataStorage() { return storage; }
+        @Override public RegistryAccess registryAccess() { return RegistryAccess.EMPTY; }
+    }
+
+    @Test void failedRestoreLeavesBothOperationsOnDiskThroughTheCrashSave(@TempDir Path dir) throws Exception {
+        TickDomainsProductionPathTest.bootstrapMinecraft();
+        var snapshot = EndArrivalSavedData.emptySnapshot();
+        var pending = snapshot.getListOrEmpty("pending");
+        var regen = new CompoundTag();
+        regen.putString("kind", "regen");
+        regen.putLong("pos", 123L);
+        pending.add(regen);
+        var arrival = new CompoundTag();
+        arrival.putString("kind", "entity");
+        var entity = new CompoundTag();
+        entity.putString("id", "missing_mod:traveller");
+        arrival.put("entity", entity);
+        pending.add(arrival);
+
+        var type = EndArrivalSavedData.TYPE;
+        var level = TestUnsafe.allocate(SavedLevel.class);
+        try (var storage = new SavedDataStorage(dir, null, RegistryAccess.EMPTY)) {
+            storage.set(type, type.codec().parse(NbtOps.INSTANCE, snapshot).getOrThrow());
+            storage.saveAndJoin();
+            level.storage = storage;
+            var runtime = new RegionizedServer(level, new RegionGrid(RegionGrid.DEFAULT_SHIFT));
+            var failure = assertThrows(IllegalStateException.class, () -> EndArrivalSavedData.restoreInto(runtime));
+            assertEquals("Invalid/duplicate saved End arrival entity", failure.getMessage());
+            assertTrue(runtime.globalArrivals.isEmpty());
+            EndArrivalSavedData.detachToFallback(runtime);
+            EndArrivalSavedData.beforeLevelSave(level);
+            storage.saveAndJoin();
+        }
+        // No loader mixins in JUnit: read the NBT directly rather than invoking a null data fixer.
+        var file = dir.resolve("fabrolia/end_arrivals.dat");
+        assertEquals(snapshot, NbtIo.readCompressed(file, NbtAccounter.unlimitedHeap()).getCompoundOrEmpty("data"));
+    }
+
     @Test void savedPayloadKeepsOrderAndAirborneIdentityAcrossCodecRoundTrip() {
         CompoundTag snapshot = EndArrivalSavedData.emptySnapshot();
         ListTag pending = new ListTag();
