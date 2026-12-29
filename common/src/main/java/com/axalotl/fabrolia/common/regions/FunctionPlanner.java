@@ -991,6 +991,9 @@ public final class FunctionPlanner {
             if (selfSelector(holder, ctx, fx, where, "score holder")) fx.read("score:" + obj);
         } else if ("*".equals(text)) {
             fx.global(where, "score read of every holder");
+        } else if (CommandState.looksLikeUuid(text)) {
+            fx.read("score:" + obj);
+            fx.global(where, "score holder UUID can name a foreign entity");
         } else {
             fx.fakeRead(text, obj);
         }

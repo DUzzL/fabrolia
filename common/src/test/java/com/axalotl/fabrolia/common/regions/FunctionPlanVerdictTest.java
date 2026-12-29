@@ -229,6 +229,15 @@ class FunctionPlanVerdictTest {
     }
 
     @Test
+    void aLiteralUuidCanResolveToAnEntityOnAnotherIsland() {
+        FunctionPlan plan = new FunctionPlanFixture()
+                .function("pack:copy", "execute as @e[type=marker,tag=copy] run scoreboard players operation "
+                        + "@s dst = 00000000-0000-0000-0000-000000000001 src")
+                .tag("minecraft:tick", "pack:copy").plan();
+        assertEquals(Map.of(1, ESCALATE), FunctionPlanFixture.kinds(plan.tickRoots.getFirst()));
+    }
+
+    @Test
     void rootGlobalLinesKeepTheRootMainResident() {
         FunctionPlanFixture f = new FunctionPlanFixture()
                 .function("pack:tick",
