@@ -7,6 +7,8 @@ import java.util.List;
 import java.util.Optional;
 import net.minecraft.SharedConstants;
 import net.minecraft.core.RegistryAccess;
+import net.minecraft.core.component.DataComponentPatch;
+import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.NbtIo;
@@ -17,8 +19,12 @@ import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.HoverEvent;
 import net.minecraft.network.chat.MutableComponent;
 import net.minecraft.network.chat.numbers.FixedFormat;
+import net.minecraft.network.chat.numbers.NumberFormat;
+import net.minecraft.network.chat.numbers.NumberFormatType;
 import net.minecraft.resources.RegistryOps;
 import net.minecraft.server.Bootstrap;
+import net.minecraft.world.item.ItemStackTemplate;
+import net.minecraft.world.item.Items;
 import net.minecraft.world.level.saveddata.SavedData;
 import net.minecraft.world.scores.DisplaySlot;
 import net.minecraft.world.scores.Objective;
@@ -159,6 +165,41 @@ class DeferredSavedDataEncodesTest {
         sibling.append(" changed");
         hover.append(" changed");
 
+        assertEquals(expected, encodes.resolve(tag));
+    }
+
+    @Test
+    void formatCodecFailuresBelongToTheWriterNotTheIslandPause() {
+        var board = new PackingScoreboard();
+        var failure = new IllegalStateException("missing number format");
+        board.addObjective("points", ObjectiveCriteria.DUMMY, Component.literal("Points"),
+                ObjectiveCriteria.RenderType.INTEGER, false, new NumberFormat() {
+                    @Override public MutableComponent format(int number) { return Component.literal("score"); }
+                    @Override public NumberFormatType<?> type() { throw failure; }
+                });
+        var published = new ArrayList<Throwable>();
+        var encodes = new DeferredSavedDataEncodes(published::add);
+        var live = new ScoreboardSaveData(board.store());
+        var tag = encodes.encodeOrDefer(live, ops, DeferredSavedDataEncodesTest::vanillaEncode);
+        assertTrue(published.isEmpty());
+        live.setDirty(false);
+        assertNull(encodes.resolve(tag));
+        assertEquals(List.of(failure), published);
+        assertTrue(live.isDirty());
+    }
+
+    @Test
+    void itemHoverNamesAreCopiedBeforeTheWriterUsesTheirCodec() {
+        var board = populated();
+        var name = Component.literal("prize");
+        var patch = DataComponentPatch.builder().set(DataComponents.CUSTOM_NAME, name).build();
+        var hover = new HoverEvent.ShowItem(new ItemStackTemplate(Items.DIAMOND, patch));
+        board.getPlayerTeam("red").setPlayerPrefix(Component.literal("winner").withStyle(s -> s.withHoverEvent(hover)));
+        var live = new ScoreboardSaveData(board.store());
+        var expected = vanillaEncode(live);
+        var encodes = new DeferredSavedDataEncodes(failure -> { throw new AssertionError(failure); });
+        var tag = encodes.encodeOrDefer(live, ops, DeferredSavedDataEncodesTest::vanillaEncode);
+        name.append(" changed");
         assertEquals(expected, encodes.resolve(tag));
     }
 
