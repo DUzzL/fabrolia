@@ -11,6 +11,7 @@
     "modwork.EquipmentTransactionMixin",
     "network.MainThreadPayloadHandlerMixin",
     "network.NetworkFiltersMixin",
+    "network.ServerCommonPacketListenerMixin",
     "server.ServerLevelSleepClockMixin",
     "server.ServerStopRuntimeMixin",
     "server.ServerWatchdogMixin",
