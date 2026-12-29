@@ -238,12 +238,6 @@ public final class IslandRegistry {
             }
         }
 
-        void orderRestoredUnitBes() {
-            synchronized (pendingUnitBes) {
-                pendingUnitBes.sort((a, b) -> Long.compare(a.admission(), b.admission()));
-            }
-        }
-
         /**
          * At a rebuild, with this island quiescent: every fresh BE that no cell pass has seen yet, in registration order.
          * Left behind, a moving piston in a retired or split island would miss a tick until Main folds it.

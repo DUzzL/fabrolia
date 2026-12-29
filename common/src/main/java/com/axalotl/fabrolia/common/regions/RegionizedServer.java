@@ -1031,6 +1031,8 @@ public final class RegionizedServer {
     private long nextBeAdmission;
     /** Main only: live registrations not yet folded whose cell temporarily has no island. */
     private ArrayList<PendingBeAdd> ownerlessFreshBes;
+    /** Rebuild callbacks register against the successor map, not a retiring owner. */
+    private ArrayList<PendingBeAdd> topologyFreshBes;
 
     public long beCellKeyFor(BlockPos pos) {
         return regionizer.grid.keyFor(ChunkPos.pack(pos));
@@ -1049,6 +1051,11 @@ public final class RegionizedServer {
         boolean pendingOverflow = pendingBeAdds.offer(receipt);
         if (pendingOverflow) beCellsValid = false;
         if (!asyncActive || cell == Long.MIN_VALUE) return;
+        boolean claimed = currentThreadHoldsAllClaims();
+        if (claimed && topologyFreshBes != null) {
+            topologyFreshBes.add(receipt);
+            return;
+        }
         IslandRegistry.PIsland owner = islandOwnerOfCell(cell);
         if (owner == null) return;
         // A command on Main can still be part of the parked owner's current unit.
@@ -1056,7 +1063,7 @@ public final class RegionizedServer {
             Region cur = worker.currentRegion;
             EpochDomain domain = cur != null ? cur.domain : worker.currentDomain;
             if (domain != owner.domain) return;
-        } else if (!currentThreadHoldsAllClaims() && !IslandCommands.mainHolds(owner)
+        } else if (!claimed && !IslandCommands.mainHolds(owner)
                 && !IslandCommands.mainFenceOwns(owner)) {
             return;
         }
@@ -1143,35 +1150,27 @@ public final class RegionizedServer {
         if (ownerlessFreshBes.isEmpty()) ownerlessFreshBes = null;
     }
 
-    private void routeFreshBesAfterRebuild(List<PendingBeAdd> moved) {
+    private void routeFreshBesAfterRebuild() {
+        var moved = topologyFreshBes;
+        topologyFreshBes = null;
         var orphaned = ownerlessFreshBes;
         ownerlessFreshBes = null;
         if (!asyncActive) return;
-        for (var receipt : moved) routeFreshBe(receipt);
-        if (orphaned == null) return;
-        Set<IslandRegistry.PIsland> rejoined = null;
-        for (var receipt : orphaned) {
-            IslandRegistry.PIsland owner = routeFreshBe(receipt);
-            if (owner == null) continue;
-            if (rejoined == null) rejoined = Collections.newSetFromMap(new IdentityHashMap<>());
-            rejoined.add(owner);
-        }
-        // Only successors receiving a lost registration have two previously ordered lanes to join.
-        if (rejoined != null) for (var owner : rejoined) owner.orderRestoredUnitBes();
-    }
-
-    private IslandRegistry.PIsland routeFreshBe(PendingBeAdd receipt) {
-        if (receipt.ticker.isRemoved()) return null;
-        IslandRegistry.PIsland owner = islandOwnerOfCell(receipt.cellKey);
-        if (owner == null) {
-            if (ownerlessFreshBes == null) ownerlessFreshBes = new ArrayList<>();
-            ownerlessFreshBes.add(receipt);
-        } else {
-            synchronized (owner.pendingUnitBes) {
-                owner.pendingUnitBes.add(receipt);
+        if (orphaned != null) moved.addAll(orphaned);
+        // Owner iteration, deferred placements and returning cells can interleave in registration order.
+        if (moved.size() > 1) moved.sort((a, b) -> Long.compare(a.admission, b.admission));
+        for (var receipt : moved) {
+            if (receipt.ticker.isRemoved()) continue;
+            IslandRegistry.PIsland owner = islandOwnerOfCell(receipt.cellKey);
+            if (owner == null) {
+                if (ownerlessFreshBes == null) ownerlessFreshBes = new ArrayList<>();
+                ownerlessFreshBes.add(receipt);
+            } else {
+                synchronized (owner.pendingUnitBes) {
+                    owner.pendingUnitBes.add(receipt);
+                }
             }
         }
-        return owner;
     }
 
     /** Rebuild-time grid cell -> islandId lookup (Main thread only). */
@@ -1225,11 +1224,13 @@ public final class RegionizedServer {
                 if (asyncActive && currentThreadHoldsAllClaims()) {
                     evictIdleGlobalRegionsAtQuiesce();
                 }
+                topologyFreshBes = new ArrayList<>();
                 topologyRebuildInFlight = true;
                 try {
                     rebuildIslandsBody();
                 } finally {
                     topologyRebuildInFlight = false;
+                    topologyFreshBes = null;
                 }
                 lastTopologyRebuildGameTime = level.getGameTime();
                 regionCountAtLastRebuild = regionizer.regionCount();
@@ -1346,7 +1347,6 @@ public final class RegionizedServer {
         // Collect per-island carry-state before ownership changes; re-deliver to new owners below.
         // Deferred cross-region ops replay here under the rebuild quiesce rather than the claimless global queue.
         ArrayList<IslandRegistry.PIsland.StampedEvent> unstashedEvs = null;
-        ArrayList<PendingBeAdd> unstashedBes = new ArrayList<>();
         ArrayList<Runnable> unstashedOps = null;
         ArrayList<Long> unstashedSnapshotKeys = null;
         ArrayList<ChunkHolder> unstashedBlockUpdates = null;
@@ -1368,7 +1368,7 @@ public final class RegionizedServer {
                     if (unstashedOps == null) unstashedOps = new ArrayList<>();
                     unstashedOps.add(op);
                 }
-                p.takeFreshBes(unstashedBes);
+                p.takeFreshBes(topologyFreshBes);
                 Long snapKey;
                 while ((snapKey = p.pendingChunkSnapshots.poll()) != null) {
                     p.pendingSnapshotKeys.remove(snapKey);
@@ -1504,8 +1504,6 @@ public final class RegionizedServer {
         if (asyncActive) {
             TemporalControl.remap(this);
         }
-        // Keep a moving piston's same-tick registration, even through a gap between two island owners.
-        routeFreshBesAfterRebuild(unstashedBes);
         // To the new owner, whose unit of this tick then runs their onLoad.
         if (asyncActive) {
             FreshBlockEntities.carryAtRebuild(this);
@@ -1514,6 +1512,7 @@ public final class RegionizedServer {
         // Inside the rebuild quiesce so link/anchor writes on this level cannot race completing units; the partner
         // level's islands are touched only under a try-claim. Runs on the OFF collapse too, to drop the links.
         CrossDimLinks.onRebuild(this);
+        routeFreshBesAfterRebuild();
     }
 
     /** Commit target domains for a drained slice without creation WRITE (migration FIFO may create Regions). */
