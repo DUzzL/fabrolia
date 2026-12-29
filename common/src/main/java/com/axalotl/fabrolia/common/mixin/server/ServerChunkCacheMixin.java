@@ -90,6 +90,7 @@ import com.axalotl.fabrolia.common.regions.PlayerTrackerChange;
 import com.axalotl.fabrolia.common.regions.Region;
 import com.axalotl.fabrolia.common.regions.RegionGrid;
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
+import com.axalotl.fabrolia.common.regions.WorkerChunkRegistration;
 import com.axalotl.fabrolia.common.regions.RegionTickingAccess;
 import com.axalotl.fabrolia.common.regions.RegionalHolderLookup;
 import com.axalotl.fabrolia.common.regions.RegionalTickingCells;
@@ -779,35 +780,17 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
             return;
         }
 
-        LevelChunk ticking = holder.getTickingChunk();
-        if (ticking != null) {
-            cir.setReturnValue(ticking);
-            return;
-        }
-
-        ChunkAccess chunk = holder.getChunkIfPresent(ChunkStatus.FULL);
-        if (chunk instanceof LevelChunk lc) {
-            cir.setReturnValue(lc);
-            return;
-        }
-
-        cir.setReturnValue(null);
+        ChunkAccess chunk = holder.getTickingChunk();
+        if (chunk == null) chunk = holder.getChunkIfPresent(ChunkStatus.FULL);
+        cir.setReturnValue(WorkerChunkRegistration.fromHolder(chunk, ChunkStatus.FULL) instanceof LevelChunk lc ? lc : null);
     }
 
     @Unique
     private static @Nullable ChunkAccess fabrolia$extractReady(ChunkHolder holder, ChunkStatus status) {
-        if (status == ChunkStatus.FULL) {
-            LevelChunk ticking = holder.getTickingChunk();
-            if (ticking != null) return ticking;
-        }
-
-        ChunkAccess chunk = holder.getChunkIfPresent(status);
-        if (chunk != null) return fabrolia$unwrap(chunk);
-
-        chunk = holder.getChunkIfPresentUnchecked(status);
-        if (chunk != null) return fabrolia$unwrap(chunk);
-
-        return null;
+        ChunkAccess chunk = status == ChunkStatus.FULL ? holder.getTickingChunk() : null;
+        if (chunk == null) chunk = holder.getChunkIfPresent(status);
+        if (chunk == null) chunk = holder.getChunkIfPresentUnchecked(status);
+        return chunk == null ? null : WorkerChunkRegistration.fromHolder(fabrolia$unwrap(chunk), status);
     }
 
     /** Awaits {@link ChunkBridgeWait} and enforces vanilla's load=true non-null / load=false soft-null contract. */
@@ -863,25 +846,13 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
     private static @Nullable ChunkAccess fabrolia$extractCompleted(ChunkHolder holder, ChunkStatus status) {
         AtomicReferenceArray<?> futures = holder.futures;
         CompletableFuture<?> future = (CompletableFuture<?>) futures.get(status.getIndex());
-        if (future != null && future.isDone()) {
-            return fabrolia$extractFromFuture(future);
+        if (future == null || !future.isDone()) {
+            if (status != ChunkStatus.FULL) return null;
+            future = holder.getFullChunkFuture();
+            if (!future.isDone()) return null;
         }
-        if (status == ChunkStatus.FULL) {
-            CompletableFuture<?> fullFuture = holder.getFullChunkFuture();
-            if (fullFuture.isDone()) {
-                return fabrolia$extractFromFuture(fullFuture);
-            }
-        }
-        return null;
-    }
-
-    @Unique
-    private static @Nullable ChunkAccess fabrolia$extractFromFuture(CompletableFuture<?> future) {
-        Object raw = future.join();
-        if (raw instanceof ChunkResult<?> result) {
-            return fabrolia$extractFromResult(result);
-        }
-        return null;
+        return future.join() instanceof ChunkResult<?> result
+                ? WorkerChunkRegistration.fromHolder(fabrolia$extractFromResult(result), status) : null;
     }
 
     @Unique
