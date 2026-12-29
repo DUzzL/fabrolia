@@ -1209,6 +1209,7 @@ public final class RegionScheduler {
         CommandLevelOrder.forget(level);
         PlayerTickOrder.forget(level);
         ForeignMainWork.forget(level);
+        IslandModState.forget(level);
         ParallelSpawnHelper.onLevelUnload(level);
     }
 

@@ -18,6 +18,7 @@
     "world.CapabilityListenerHolderMixin",
     "world.CommonHooksBlockSnapshotCaptureMixin",
     "world.CommonHooksPoiUnloadMixin",
+    "world.FakePlayerFactoryMixin",
     "world.ForcedChunkManagerMixin",
     "world.LevelFreshBlockEntitiesMixin",
     "world.LevelBlockSnapshotCaptureMixin",

@@ -11,6 +11,7 @@ import org.objectweb.asm.tree.LdcInsnNode;
 import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
 import org.objectweb.asm.tree.TypeInsnNode;
+import org.objectweb.asm.tree.VarInsnNode;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -554,21 +555,24 @@ public final class ModSharedState {
         };
     }
 
-    /** In an island's tick, the maps in the named static fields are the island's own. */
+    /** The factories take the destination level first. It need not be the running island's level. */
     static Change perIslandMap(String... fields) {
         return (owner, missing) -> {
             for (String name : fields) {
                 int reads = 0;
                 for (MethodNode method : owner.methods) {
+                    if ((method.access & Opcodes.ACC_STATIC) == 0
+                            || !method.desc.startsWith("(Lnet/minecraft/server/level/ServerLevel;")) continue;
                     for (AbstractInsnNode node : method.instructions.toArray()) {
                         if (node instanceof FieldInsnNode access && access.getOpcode() == Opcodes.GETSTATIC
                                 && isAccess(access, owner.name, name, "Ljava/util/Map;")) {
                             InsnList own = new InsnList();
+                            own.add(new VarInsnNode(Opcodes.ALOAD, 0));
                             own.add(new LdcInsnNode(owner.name + "." + name));
                             own.add(new MethodInsnNode(Opcodes.INVOKESTATIC, ISLAND_STATE, "map",
-                                    "(Ljava/util/Map;Ljava/lang/String;)Ljava/util/Map;", false));
+                                    "(Ljava/util/Map;Lnet/minecraft/server/level/ServerLevel;Ljava/lang/String;)Ljava/util/Map;", false));
                             method.instructions.insert(access, own);
-                            method.maxStack++;
+                            method.maxStack += 2;
                             reads++;
                         }
                     }

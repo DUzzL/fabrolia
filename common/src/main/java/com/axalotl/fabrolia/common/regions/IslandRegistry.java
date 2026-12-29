@@ -298,8 +298,8 @@ public final class IslandRegistry {
             return claimInterestAnnounced() || statusClaimWanted || mainSyncWanted || mainTrackingWanted;
         }
 
-        /** Per-island mod state maps ({@link IslandModState}), keyed by field name. */
-        final Map<String, Map<Object, Object>> modState = new ConcurrentHashMap<>(4);
+        /** Fabric factory maps by destination level, plus the NeoForge factory's single map. */
+        final Map<Object, Map<Object, Object>> modState = new ConcurrentHashMap<>(4);
         public volatile long chainedUnits;
 
         /** Monotonic creation generation (ids can be reused, gen never is). */
