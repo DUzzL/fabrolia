@@ -168,4 +168,39 @@ class DetectorOrderClockTest {
         // The tick that opens an epoch runs once per detector, also when units share it.
         assertFalse(DetectorOrderClock.due(DetectorOrderClock.memo(8), DetectorOrderClock.memo(8), true));
     }
+
+    @Test
+    void residentDetectorWaitsForANewBoundaryAfterItsChunkResumes() {
+        var clock = new DetectorOrderClock();
+        clock.publishGameTick(1000, new DetectorOrderClock.Sample(6000, 0f, 0));
+        long prior = DetectorOrderClock.memo(clock.epochAt(1034));
+        // The island served tick 1080 while this detector's chunk was suspended.
+        assertFalse(clock.dueInUnit(prior, clock.epochAt(1081), 1081, 1080));
+        assertTrue(clock.dueInUnit(prior, clock.epochAt(1100), 1100, 1099));
+        assertFalse(clock.dueInUnit(DetectorOrderClock.memo(55), 55, 1100, 1100));
+    }
+
+    @Test
+    void islandSkippingABoundaryStillGetsItsFirstSample() {
+        var clock = new DetectorOrderClock();
+        clock.publishGameTick(1000, new DetectorOrderClock.Sample(6000, 0f, 0));
+        long prior = DetectorOrderClock.memo(clock.epochAt(1079));
+        assertTrue(clock.dueInUnit(prior, clock.epochAt(1081), 1081, 1079));
+        assertTrue(clock.dueInUnit(prior, clock.epochAt(1081), 1081, Long.MIN_VALUE));
+        assertFalse(clock.dueInUnit(Long.MIN_VALUE, clock.epochAt(1081), 1081, 1079));
+    }
+
+    @Test
+    void chunkOnlySuspensionsKeepVanillaPhaseEvenWithAnOffsetClock() {
+        for (long shift = 0; shift < 20; shift++) {
+            var clock = new DetectorOrderClock();
+            clock.publish(1000, 1000, 1000 + shift, new DetectorOrderClock.Sample(6000, 0f, 0));
+            for (long from = 1000; from < 1020; from++) {
+                long prior = DetectorOrderClock.memo(clock.epochAt(from));
+                for (long now = from + 1; now <= from + 160; now++) {
+                    assertEquals((now + shift) % 20 == 0, clock.dueInUnit(prior, clock.epochAt(now), now, now - 1));
+                }
+            }
+        }
+    }
 }
