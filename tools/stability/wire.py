@@ -5,7 +5,12 @@ Run with PORT COUNT. After READY COUNT, send newline-delimited JSON objects
 with id (positive integer), name (Wire001, Wire002, ...), action, and its fields:
 command(command), respawn(command=None), use(yaw=None, pitch=None),
 use_on(x, y, z, face=1), break(x, y, z, stage, face=1), input(shift),
-move(), or quit_after_use(yaw=None, pitch=None, delay_ms=220).
+move(), walk(x, z, yaw, steps, speed=0.2), quit_after_use(yaw=None, pitch=None, delay_ms=220),
+leave(), expect_kick() or join().
+walk takes one move() step per client tick once the server has placed the player
+near x, z, and stops at the next server teleport or respawn. After leave or
+expect_kick the connection may close; join logs the same player in again.
+The End credits are answered with a respawn request, like a player closing them.
 Angles default to the last synchronized view; block faces are
 down/up/north/south/west/east (0 through 5). Both uses are main-hand.
 Commands are unsigned and have no leading slash.
@@ -151,6 +156,9 @@ class WireClient(asyncio.Protocol):
         self.loaded = False
         self.pose = (0.0, 0.0, 0.0, -180.0, 0.0)
         self.sequence = 0
+        self.route = None
+        self.walking = False
+        self.leaving = False
 
     def set_state(self, state):
         self.state = state
@@ -182,6 +190,7 @@ class WireClient(asyncio.Protocol):
 
     def connection_lost(self, exc):
         self.transport = None
+        self.loaded = False
         self.closed.set()
         self.fail(str(exc) if exc is not None else 'server closed the connection')
 
@@ -193,7 +202,8 @@ class WireClient(asyncio.Protocol):
         self.pending_sent.clear()
 
     def fail(self, reason):
-        self.session.finish(f'{self.name} [{self.state}]: {reason}')
+        if not self.leaving:
+            self.session.finish(f'{self.name} [{self.state}]: {reason}')
 
     def write(self, data):
         transport = self.transport
@@ -207,7 +217,7 @@ class WireClient(asyncio.Protocol):
         self.write(frame(SB[self.state][name], body))
 
     def data_received(self, data):
-        if self.session.done.done():
+        if self.session.done.done() or self.leaving and (self.transport is None or self.transport.is_closing()):
             return
         try:
             self.receive(data)
@@ -273,7 +283,16 @@ class WireClient(asyncio.Protocol):
         if pos < size:
             self.tail = data[pos:]
 
+    def leave(self):
+        self.leaving = True
+        self.loaded = False
+        if self.transport is not None:
+            self.transport.close()
+
     def disconnect(self, data, pos, end):
+        if self.leaving:
+            self.leave()
+            return
         if self.state == 'login':  # Login uses UTF-8 JSON, later phases use network NBT.
             pos = varint_end(data, pos, end)
         reason = data[pos:min(end, pos + 240)].decode('utf-8', 'replace')
@@ -338,6 +357,9 @@ class WireClient(asyncio.Protocol):
     def respawned(self, data, pos, end):
         # Both death and inter-dimension travel start a fresh client load cycle.
         self.loaded = False
+        if self.walking:
+            self.route = None
+            self.walking = False
         if not data[end - 1] & 2:  # KEEP_ENTITY_DATA keeps the old rotation.
             self.pose = (*self.pose[:3], -180.0, 0.0)
 
@@ -353,6 +375,9 @@ class WireClient(asyncio.Protocol):
         yaw = f32(yaw + (oyaw if relatives & 8 else 0.0))
         pitch = max(-90.0, min(90.0, f32(pitch + (opitch if relatives & 16 else 0.0))))
         self.pose = (x, y, z, yaw, pitch)
+        if self.walking:
+            self.route = None
+            self.walking = False
         # 26.4 ACK contains the teleport ID and absolute pose, not a second move packet.
         ack = frame(PLAY['TELEPORT_ACK'], data[pos:body] + POSE.pack(*self.pose))
         if self.loaded:
@@ -373,6 +398,26 @@ class WireClient(asyncio.Protocol):
 
     def chunk_batch_finished(self, data, pos, end):
         self.write(CHUNK_ACK)
+
+    def game_event(self, data, pos, end):
+        if data[pos] == 4:  # WIN_GAME: the player is out of the world until the client asks to respawn.
+            self.write(RESPAWN_REQUEST)
+
+    def client_tick(self):
+        if self.route is None:
+            return TICK_END
+        x, z, yaw, steps, speed = self.route
+        if not self.walking:
+            if abs(self.pose[0] - x) > 0.7 or abs(self.pose[2] - z) > 0.7:
+                return TICK_END
+            self.walking = True
+            self.pose = (*self.pose[:3], f32(yaw), 0.0)
+        if steps > 1:
+            self.route = (x, z, yaw, steps - 1, speed)
+        else:
+            self.route = None
+            self.walking = False
+        return self.move(speed)
 
     def next_sequence(self):
         self.sequence += 1
@@ -398,13 +443,13 @@ class WireClient(asyncio.Protocol):
         sequence = b'\x00' if stage == 'abort' else self.next_sequence()
         return frame(PLAY['ACTION'], bytes((step,)) + target + sequence)
 
-    def move(self):
+    def move(self, speed=0.2):
         if not self.loaded:
             raise ValueError('move requires a loaded player position')
         x, y, z, yaw, pitch = self.pose
         heading = math.radians(yaw)
-        x -= 0.2 * math.sin(heading)
-        z += 0.2 * math.cos(heading)
+        x -= speed * math.sin(heading)
+        z += speed * math.cos(heading)
         self.pose = (x, y, z, yaw, pitch)
         # One position per client tick; close the tick without a periodic position reminder.
         return frame(PLAY['POS'], struct.pack('>dddB', x, y, z, 1)) + TICK_END
@@ -435,6 +480,10 @@ class WireClient(asyncio.Protocol):
                 data = input_frame(**fields)
             case 'move':
                 data = self.move(**fields)
+            case 'walk':
+                self.route = (fields['x'], fields['z'], fields['yaw'], fields['steps'], fields.get('speed', 0.2))
+                self.walking = False
+                data = b''
             case _:
                 raise ValueError(f'unknown action {action!r}')
         self.write(data)
@@ -452,7 +501,7 @@ CB = {
                       5: WireClient.ping, 9: WireClient.resource_pack, 12: WireClient.transfer,
                       15: WireClient.known_packs, 20: WireClient.code_of_conduct},
     'play': {12: WireClient.chunk_batch_finished, 22: WireClient.cookie, 33: WireClient.disconnect,
-             46: WireClient.keep_alive, 51: WireClient.join_play, 63: WireClient.ping,
+             40: WireClient.game_event, 46: WireClient.keep_alive, 51: WireClient.join_play, 63: WireClient.ping,
              74: WireClient.teleport, 75: WireClient.rotation, 83: WireClient.resource_pack,
              85: WireClient.respawned, 121: WireClient.start_configuration, 133: WireClient.transfer},
 }
@@ -465,6 +514,7 @@ class Session:
         self.done = self.loop.create_future()
         self.stdin = b''
         self.clients = {}
+        self.joining = set()
         for number in range(1, count + 1):
             client = WireClient(self, number)
             self.clients[client.name] = client
@@ -516,10 +566,27 @@ class Session:
                 if type(request_id) is not int or request_id < 1:
                     raise ValueError('id must be a positive integer')
                 client = self.clients[request.pop('name')]
-                client.act(request_id, request.pop('action'), request)
+                action = request.pop('action')
+                if action == 'join':
+                    task = self.loop.create_task(self.rejoin(client, request_id))
+                    self.joining.add(task)
+                    task.add_done_callback(self.joining.discard)
+                elif action in ('leave', 'expect_kick'):
+                    client.leaving = True
+                    if action == 'leave':
+                        client.leave()
+                    print(f'SENT {request_id}', flush=True)
+                else:
+                    client.act(request_id, action, request)
             except (KeyError, TypeError, ValueError, OverflowError, OSError, struct.error) as exc:
                 self.finish(f'stdin request {line!r}: {exc}')
                 return
+
+    async def rejoin(self, old, request_id):
+        old.leave()
+        client = self.clients[old.name] = WireClient(self, int(old.name[4:]))
+        await client.connect()
+        print(f'SENT {request_id}', flush=True)
 
     async def join(self):
         # Preserve admission order so the first player has later live roster entries.
@@ -533,9 +600,9 @@ class Session:
         while not self.done.done():
             await asyncio.sleep(CLIENT_TICK)
             for client in self.clients.values():
-                if client.loaded:
+                if client.loaded and not client.leaving:
                     try:
-                        client.write(TICK_END)
+                        client.write(client.client_tick())
                     except OSError as exc:
                         client.fail(str(exc))
                         return

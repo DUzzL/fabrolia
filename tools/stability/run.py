@@ -6,8 +6,10 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
 import importlib
 import json
+import math
 import os
 from pathlib import Path
+import secrets
 import signal
 import subprocess
 import sys
@@ -17,6 +19,7 @@ import time
 import xml.etree.ElementTree as ET
 from zipfile import ZipFile
 
+from load import TickWatch
 from oracle import Oracle
 from server import Server, canonical, check
 from worlds import World, group_cases, world_name
@@ -27,6 +30,8 @@ PROFILES = ('vanilla', 'fabric', 'c2me', 'lithium', 'ppps', 'stack')
 CANARIES = {'pearl_save', 'self_warp', 'tnt_admission', 'portal_ow'}
 PARITY = {'entities', 'redstone', 'transfers', 'riders', 'portal_hol', 'portal_hol_far', 'portal_hol_player',
           'portal_hol_skip', 'portal_burst'}
+# Seeded workloads under load; they take --seed and --minutes and run apart from the fixed cases.
+LOAD = {'player_portals', 'player_teleports', 'island_churn', 'command_mix', 'restart_busy'}
 # A focused selection, not a partition: the new regressions also run in stability.
 MACHINES = {
     'redstone', 'redstone_inputs', 'piston_edges', 'sticky_blocks', 'torch_burnout', 'bulbs',
@@ -36,15 +41,15 @@ MACHINES = {
 
 
 def scenarios(suite):
-    names = sorted(p.stem for p in (ROOT / 'cases').glob('*.py') if not p.name.startswith('_'))
-    groups = {'stability': set(names) - CANARIES - PARITY, 'parity': PARITY,
-              'machines': MACHINES, 'canary': CANARIES, 'all': set(names)}
-    return [name for name in names if name in groups[suite]]
+    names = {p.stem for p in (ROOT / 'cases').glob('*.py') if not p.name.startswith('_')}
+    groups = {'stability': names - CANARIES - PARITY - LOAD, 'parity': PARITY,
+              'machines': MACHINES, 'canary': CANARIES, 'all': names - LOAD, 'load': LOAD}
+    return sorted(names & groups[suite])
 
 
 def worker():
     cfg = json.loads(Path('job.json').read_text())
-    world = World(cfg['cases'])
+    world = World(cfg['cases'], load=cfg['seed'] is not None)
     report = Path(cfg['output'])
     server = Server(world, cfg, report)
     try:
@@ -105,11 +110,13 @@ def run_one(args, names, profile, plan, cancel):
     out.mkdir(parents=True)
     start = time.monotonic()
     failure = None
+    watch = TickWatch(out, args.stall_seconds) if args.seed is not None else None
     with tempfile.TemporaryDirectory(prefix='fab-stability-') as work, (out / 'driver.log').open('wb') as log:
         directory = Path(work)
         (directory / 'job.json').write_text(canonical(dict(
             cases=names, profile=profile, output=str(out), rounds=args.rounds,
-            tick_rate=args.tick_rate, processors=args.processors, **plan)))
+            tick_rate=args.tick_rate, processors=args.processors, seed=args.seed, minutes=args.minutes,
+            stall_seconds=args.stall_seconds, **plan)))
         job = subprocess.Popen([sys.executable, '-B', str(Path(__file__).resolve()), '--execute'], cwd=work,
                                stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
         timeline = out / 'timeline.jsonl'
@@ -128,10 +135,14 @@ def run_one(args, names, profile, plan, cancel):
                         failure = f'external deadline {args.timeout}s exceeded'
                     elif now - last_io >= 150:
                         failure = 'unresponsive worker: no timeline events for 150s'
-                    else:
+                    elif watch:
+                        failure = watch.stalled(now)
+                    if not failure:
                         continue
                     pid_file = directory / 'server.pid'
-                    if pid_file.is_file():
+                    if watch and not cancel.is_set():
+                        watch.capture(directory, job.pid, failure)
+                    elif pid_file.is_file():
                         pid = int(pid_file.read_text())
                         try:
                             if os.getpgid(pid) == job.pid:
@@ -193,6 +204,24 @@ def mismatch(reference, actual):
     return '\n'.join(differences)
 
 
+def summarize(args, rows):
+    """The table of a load run for the job summary of GitHub Actions."""
+    if not (path := os.environ.get('GITHUB_STEP_SUMMARY')):
+        return
+    lines = [f'### Load run: seed {args.seed}, {args.minutes:g} min per scenario', '',
+             f'Repeat one with `tools/stability/run.py --jar <jar> --profiles <profile> --case <scenario> '
+             f'--seed {args.seed} --minutes {args.minutes:g}`.', '',
+             '| scenario | profile | result | seconds | what the run did |', '|---|---|---|---|---|']
+    for row in rows:
+        activity = args.output / row['world'] / row['profile'] / f'activity-{row["scenario"]}.json'
+        did = activity.read_text().strip() if activity.is_file() else ''
+        error = row['error'] and ' '.join(row['error'].split())[:300].replace('|', '\\|')
+        result = f'**failed**: {error}' if error else 'passed'
+        lines.append(f'| {row["scenario"]} | {row["profile"]} | {result} | {row["seconds"]:.0f} | {did} |')
+    with open(path, 'a', encoding='utf-8') as summary:
+        summary.write('\n'.join(lines) + '\n')
+
+
 def report(args, results):
     suite = ET.Element('testsuite', name='Fabrolia stability', tests=str(len(results)))
     failures = skipped = warnings = 0
@@ -228,13 +257,18 @@ def report(args, results):
                 failures += 1
                 print(f'FAIL {name}/{profile}: {error[:600]}', flush=True)
                 ET.SubElement(test, 'failure', message=error[:350]).text = error
-            rows.append(dict(scenario=name, profile=profile, observations=count, world=row['world'],
-                             seconds=row['seconds'], cached=row['cached'], blocked_by=blocked,
-                             error=error or None, warning=warning))
+            result = dict(scenario=name, profile=profile, observations=count, world=row['world'],
+                          seconds=row['seconds'], cached=row['cached'], blocked_by=blocked,
+                          error=error or None, warning=warning)
+            if args.seed is not None:
+                result.update(seed=args.seed, minutes=args.minutes)
+            rows.append(result)
     suite.set('failures', str(failures))
     suite.set('skipped', str(skipped))
     ET.ElementTree(suite).write(args.output / 'junit.xml', encoding='utf-8', xml_declaration=True)
     (args.output / 'results.json').write_text(json.dumps(rows, indent=2) + '\n')
+    if args.seed is not None:
+        summarize(args, rows)
     hits = sum(row['cached'] for row in rows)
     print(f'{len(rows) - failures - skipped - warnings}/{len(rows)} checks passed; {warnings} warnings; {skipped} blocked; '
           f'{hits} cached vanilla; {args.output}', flush=True)
@@ -247,6 +281,13 @@ def positive(value):
     return int(value)
 
 
+def positive_minutes(value):
+    minutes = float(value)
+    if not math.isfinite(minutes) or not 0 < minutes <= 15:
+        raise argparse.ArgumentTypeError('must be positive and at most 15')
+    return minutes
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--profiles', nargs='+', choices=PROFILES, default=['vanilla'],
@@ -254,9 +295,13 @@ def main():
                              'fabric=Fabrolia+API; c2me=fabric+C2ME; lithium=c2me+Lithium; '
                              'ppps=fabric+Per Player Spawns; stack=lithium+Per Player Spawns')
     parser.add_argument('--jar', type=Path, help='built Fabric Fabrolia JAR (not needed for vanilla)')
-    parser.add_argument('--suite', choices=('stability', 'machines', 'parity', 'canary', 'all'), default='stability')
-    parser.add_argument('--case', dest='cases', nargs='+', choices=scenarios('all'), help='explicit cases instead of the suite')
+    parser.add_argument('--suite', choices=('stability', 'machines', 'parity', 'canary', 'load', 'all'), default='stability')
+    parser.add_argument('--case', dest='cases', nargs='+', choices=scenarios('all') + scenarios('load'),
+                        help='explicit cases instead of the suite')
     parser.add_argument('--rounds', type=positive, default=1, help='increase repetitions inside collision-sensitive scenarios')
+    parser.add_argument('--seed', type=int, help='replay a load workload (default: print a randomly generated seed)')
+    parser.add_argument('--minutes', type=positive_minutes, help='nominal minutes of complete load cycles per scenario (default: 1)')
+    parser.add_argument('--stall-seconds', type=positive, default=25, help='fail a load case after this long with no tick receipt')
     parser.add_argument('--shard', help='one-based shard, e.g. 2/3')
     parser.add_argument('--jobs', type=positive, help='concurrent worlds (default: one per four CPUs, up to two)')
     parser.add_argument('--timeout', type=positive, help='hard wall deadline per world including boot and shutdown, in seconds')
@@ -274,6 +319,14 @@ def main():
     if args.tick_rate > 20:
         parser.error('--tick-rate must be between 1 and 20')
     args.cases = list(dict.fromkeys(args.cases or scenarios(args.suite)))
+    load = bool(LOAD.intersection(args.cases))
+    if load:
+        if not LOAD.issuperset(args.cases):
+            parser.error('select load cases separately from the fixed stability cases')
+        args.seed = secrets.randbits(63) if args.seed is None else args.seed
+        args.minutes = 1.0 if args.minutes is None else args.minutes
+    elif args.seed is not None or args.minutes is not None:
+        parser.error('--seed and --minutes require load cases')
     worlds = group_cases(args.cases, args.isolated)
     if args.shard:
         try:
@@ -308,11 +361,13 @@ def main():
     args.processors = min(4, max(1, cpus // args.jobs))
     # Last-resort wall cap, not a TPS assertion. Allow even one game tick/sec
     # through the longest flight; stalled clocks and silent workers fail earlier.
-    args.timeout = args.timeout or (150 + 660 * args.rounds)
+    args.timeout = args.timeout or (360 + math.ceil(180 * args.minutes) if load else 150 + 660 * args.rounds)
     args.output = args.output.resolve() if args.output else Path(tempfile.mkdtemp(prefix='fab-results-'))
     args.output.mkdir(exist_ok=True, parents=True)
     check(not any(args.output.iterdir()), 'Refusing to overwrite results')
     print(f'Results: {args.output}', flush=True)
+    if load:
+        print(f'Load seed: {args.seed}; nominal minutes per scenario: {args.minutes:g}', flush=True)
     plans = launch_plan(args)
     artifacts = {Path(path) for plan in plans.values() for path in plan['mods']}
     artifacts.add(Path(plans['vanilla']['launch'][1]))
@@ -323,11 +378,14 @@ def main():
     java = subprocess.check_output(['java', '-version'], stderr=subprocess.STDOUT, text=True).strip()
     hashes = {f.name: digest(f) for f in sorted(artifacts)}
     oracle = Oracle(args.oracle_dir or args.cache / 'vanilla-observations', ROOT,
-                    hashes[Path(plans['vanilla']['launch'][1]).name], java, args.rounds, args.tick_rate, args.processors)
+                    hashes[Path(plans['vanilla']['launch'][1]).name], java, args.rounds, args.tick_rate,
+                    args.processors, workload=(args.seed, args.minutes) if load else None)
     keys = {names: oracle.key(names) for names in worlds}
     manifest = dict(game='26.4', cases=args.cases, profiles=args.profiles, rounds=args.rounds, jobs=args.jobs,
                     processors=args.processors, tick_rate=args.tick_rate, java=java, sha256=hashes,
                     worlds={world_name(names): dict(cases=names, reference=keys[names]) for names in worlds})
+    if load:
+        manifest.update(seed=args.seed, minutes=args.minutes, stall_seconds=args.stall_seconds)
     (args.output / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
     cancel = threading.Event()
     results = {}
