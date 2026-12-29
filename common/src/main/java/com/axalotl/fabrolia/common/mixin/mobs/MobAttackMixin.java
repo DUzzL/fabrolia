@@ -44,6 +44,17 @@ abstract class CubePushMixin {
 
 @Mixin(LivingEntity.class)
 abstract class MobCrammingMixin {
+    @WrapOperation(method = "aiStep", at = @At(value = "INVOKE",
+            target = "Lnet/minecraft/world/entity/LivingEntity;pushEntities()V"))
+    private void fabrolia$livePushes(LivingEntity mob, Operation<Void> original) {
+        MobTurn turn = MobTurn.enterPush();
+        try {
+            original.call(mob);
+        } finally {
+            if (turn != null) turn.leavePush();
+        }
+    }
+
     @WrapOperation(method = "pushEntities", at = @At(value = "INVOKE",
             target = "Lnet/minecraft/world/entity/LivingEntity;hurtServer(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/damagesource/DamageSource;F)Z"))
     private boolean fabrolia$cramming(LivingEntity mob, ServerLevel level, DamageSource source,

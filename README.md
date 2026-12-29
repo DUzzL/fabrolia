@@ -106,8 +106,10 @@ reason appears on the same line, including whether a restart is required. For ex
 an unreviewed mixin in natural spawning keeps idle workers from probing spawn attempts;
 the island still spawns mobs itself.
 
-The parallel mob pass and cache placement are on by default. Existing settings are
-kept. `/fabrolia status` shows the share of mob turns that used the parallel path and
+The parallel mob pass and cache placement are on by default. Mobs whose paths can
+touch take turns in list order, so a push can move the next mob in the same tick.
+Other mobs can still run in parallel. Existing settings are kept.
+`/fabrolia status` shows the share of mob turns that used the parallel path and
 the actual worker placement. `/fabrolia regions islandcrowd on` or `off` changes the
 saved mob setting for the next restart. The status line shows any pending change.
 The same startup setting enables island random-tick screening. The chunk and

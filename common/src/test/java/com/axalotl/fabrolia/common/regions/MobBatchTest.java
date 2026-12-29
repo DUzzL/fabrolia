@@ -1,5 +1,7 @@
 package com.axalotl.fabrolia.common.regions;
 
+import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.Vec3;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
@@ -58,6 +60,71 @@ class MobBatchTest {
         assertFalse(helper.isAlive());
         assertEquals(List.of("effects0", "effects1", "effects2", "effects3", "effects4", "effects5",
                 "effects6", "effects7", "effects8", "effects9", "effects10", "effects11"), scene.history);
+    }
+
+    private static MobTurn cow(double x) {
+        var turn = new MobTurn();
+        turn.contact.include(new AABB(x - .45, 0, -.45, x + .45, 1, .45), Vec3.ZERO, 0);
+        return turn;
+    }
+
+    @Test void twoIndependentPushersFeedOneMoveInListOrderEvenWhenTheSecondFinishesFirst() throws Exception {
+        var turns = new MobTurn[10];
+        for (int i = 1; i < 8; i++) turns[i] = cow(i * 10);
+        turns[0] = cow(.85);
+        turns[8] = cow(-.85);
+        turns[9] = cow(0);
+        var plan = new MobContacts();
+        plan.plan(turns, turns.length);
+        var second = new CountDownLatch(1);
+        var impulses = new ArrayList<Integer>();
+        var scene = new Scene() {
+            @Override public MobContacts contacts() { return plan; }
+            @Override public void run(int index, Consumer<String> gate) {
+                if (index == 0) {
+                    try {
+                        assertTrue(second.await(3, TimeUnit.SECONDS));
+                    } catch (InterruptedException interrupted) { throw new AssertionError(interrupted); }
+                }
+                if (index == 0 || index == 8) {
+                    turns[9].contact.receive(turns[index].contact, () -> impulses.add(index));
+                    if (index == 8) second.countDown();
+                } else if (index == 9) {
+                    turns[index].contact.apply();
+                    assertEquals(List.of(0, 8), impulses);
+                }
+            }
+        };
+        var batch = new MobBatch(scene, SPARES, turns.length);
+        var helper = Thread.ofPlatform().daemon().start(batch::help);
+        batch.finish(null);
+        helper.join(3000);
+        assertFalse(helper.isAlive());
+        assertEquals(List.of(0, 8), impulses);
+    }
+
+    @Test void aGateHoldsOnlyItsContactChainAndDoesNotResumeAtItsQueueIndex() {
+        var turns = new MobTurn[]{cow(-.93), cow(0), cow(1.01), cow(10)};
+        var plan = new MobContacts();
+        plan.plan(turns, turns.length);
+        // The first push extends the second cow's sweep far enough to reach the third.
+        assertTrue(turns[2].contact.follows(turns[1].contact));
+        var scene = new Scene() {
+            @Override public MobContacts contacts() { return plan; }
+            @Override public void run(int index, Consumer<String> gate) {
+                if (index == 2) fail("the third cow moved before its stopped predecessor");
+                if (index == 1 || index == 3) {
+                    gate.accept("hurt");
+                    history.add("resume" + index);
+                }
+            }
+            @Override public void apply(int index, String reason) {
+                if (turns[index].contact.blocked()) history.add("move" + index);
+                else super.apply(index, reason);
+            }
+        };
+        new MobBatch(scene, SPARES, turns.length).finish(null);
+        assertEquals(List.of("effects0", "effects1", "resume1", "move2", "effects3", "resume3"), scene.history);
     }
 
     @Test void exceptionUnwindsOtherStoppedStacksBeforeReturning() {

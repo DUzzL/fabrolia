@@ -127,15 +127,8 @@ abstract class PublishedEntityMixin implements MobTurn.Participant {
         return !MobTurn.active() || !MobTurn.record(callback::onMove);
     }
 
-    @WrapWithCondition(method = "push(Lnet/minecraft/world/entity/Entity;)V", at = @At(value = "INVOKE",
-            target = "Lnet/minecraft/world/entity/Entity;push(DDD)V"), require = 2)
-    private boolean fabrolia$mutualPush(Entity target, double x, double y, double z) {
-        return !MobTurn.active() || !MobTurn.record(() -> target.push(x, y, z));
-    }
-
     @Inject(method = "push(DDD)V", at = @At("HEAD"), cancellable = true)
     private void fabrolia$numericImpulse(double x, double y, double z, CallbackInfo ci) {
-        Entity actor = (Entity) (Object) this;
-        if (MobTurn.active() && !MobTurn.owns(actor) && MobTurn.record(() -> actor.push(x, y, z))) ci.cancel();
+        if (MobTurn.deferPush((Entity) (Object) this, x, y, z)) ci.cancel();
     }
 }

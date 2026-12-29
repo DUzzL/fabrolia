@@ -3213,12 +3213,18 @@ public final class RegionizedServer {
             return true;
         }
 
+        @Override public MobContacts contacts() { return visits.contacts; }
+
         private void wave() {
             long begin = System.nanoTime();
-            if (visits.turns == null) visits.turns = new MobTurn[MobBatch.WAVE];
+            if (visits.turns == null) {
+                visits.turns = new MobTurn[MobBatch.WAVE];
+                visits.contacts = new MobContacts();
+            }
             waveIdentity = new Object();
             try {
                 if (!visits.worker.tryReadInParts(count, 32, this::publish)) publish(0, count);
+                visits.contacts.plan(visits.turns, count);
                 visits.worker.runMobTurns(count, this);
                 long elapsed = System.nanoTime() - begin;
                 visits.phases[ranks[0]].nanos += elapsed % count;
@@ -3258,6 +3264,7 @@ public final class RegionizedServer {
             turn.enter(worker, visits.worker, gate);
             CrowdRandom random = worker.enterVisit(streams, rank);
             try {
+                turn.contact.apply();
                 tickMob(phase, visits.entities[rank], tickRate, range);
             } finally {
                 try {
@@ -3278,11 +3285,24 @@ public final class RegionizedServer {
         }
 
         @Override public void apply(int index, String reason) {
-            if (reason == null && !visits.turns[index].hasEffects()) return;
+            MobTurn turn = visits.turns[index];
+            if (reason == null && !turn.contact.blocked() && !turn.hasEffects()) return;
             int rank = ranks[index];
             RegionScheduler.throwWorkerFailureIfAny();
-            serial.selectRegion(visits.phases[rank].region);
-            visits.turns[index].apply(visits.entities[rank]);
+            var phase = visits.phases[rank];
+            serial.selectRegion(phase.region);
+            if (!turn.contact.blocked()) {
+                turn.apply(visits.entities[rank]);
+                return;
+            }
+            // A predecessor stopped at a gate. Only now has it finished moving and pushing.
+            MobTurn.ordered("contact");
+            CrowdRandom random = visits.worker.enterVisit(streams, rank);
+            try {
+                tickMob(phase, visits.entities[rank], tickRate, range);
+            } finally {
+                turn.draws = random.leave();
+            }
         }
     }
 
@@ -3305,6 +3325,7 @@ public final class RegionizedServer {
         /** EntityTickList numbers of {@link #entities} until {@link #sortByListOrder}. */
         private long[] seqs = LongArrays.EMPTY_ARRAY;
         private MobTurn[] turns;
+        private MobContacts contacts;
         // Keep the last in-budget arrays while a larger cut is active.
         private Entity[] retainedEntities;
         private IslandEntityRegionPhase[] retainedPhases;

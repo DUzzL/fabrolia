@@ -13,11 +13,13 @@ final class MobBatch {
     static final int WAVE = 512;
 
     interface Turns {
+        default MobContacts contacts() { return null; }
         void run(int index, Consumer<String> gate);
         void apply(int index, String reason);
     }
 
     private final Turns turns;
+    private final MobContacts contacts;
     private final Executor spares;
     private final int size;
     private final Drain[] stopped;
@@ -29,16 +31,21 @@ final class MobBatch {
 
     MobBatch(Turns turns, Executor spares, int size) {
         this.turns = turns;
+        this.contacts = turns.contacts();
         this.spares = spares;
         this.size = size;
         this.stopped = new Drain[size];
+    }
+
+    private int available() {
+        return contacts == null ? size : contacts.available();
     }
 
     /** A late region signal is harmless: it cannot reopen a cut which the owner has joined. */
     void help() {
         Drain drain = new Drain(0, 0);
         synchronized (this) {
-            if (sealed && running == 0 || next == size) return;
+            if (sealed && running == 0 || next == available()) return;
             running++;
         }
         drain.run();
@@ -48,7 +55,7 @@ final class MobBatch {
     void finish(Throwable dispatchFailure) {
         if (dispatchFailure != null) fail(dispatchFailure);
         synchronized (this) {
-            if (failure == null && next < size) {
+            if (failure == null && next < available()) {
                 running++;
                 try {
                     spares.execute(new Drain(0, 0));
@@ -61,7 +68,8 @@ final class MobBatch {
             if (running == 0) quiet.complete(null);
         }
         quiet.join();
-        for (int i = 0; i < next; i++) {
+        // A stopped predecessor holds its successors out of the ready queue until this ordered pass.
+        for (int i = 0; i < size; i++) {
             Drain drain = stopped[i];
             if (failure == null) {
                 try {
@@ -84,7 +92,7 @@ final class MobBatch {
     }
 
     private final class Drain implements Runnable, Consumer<String> {
-        private int index, end;
+        private int index, end, rank;
         private String reason;
         private CompletableFuture<Void> resume, exited;
 
@@ -98,13 +106,20 @@ final class MobBatch {
                 while (failure == null) {
                     if (index == end) {
                         synchronized (MobBatch.this) {
-                            if (next == size) return;
+                            int limit = available();
+                            if (next == limit) return;
                             index = next;
-                            end = next = Math.min(size, next + 8);
+                            end = next = Math.min(limit, next + 8);
                         }
                     }
-                    turns.run(index, this);
+                    rank = contacts == null ? index : contacts.rank(index);
+                    turns.run(rank, this);
                     if (resume != null) return;
+                    if (contacts != null && contacts.hasFollowers(rank)) {
+                        synchronized (MobBatch.this) {
+                            contacts.completed(rank);
+                        }
+                    }
                     index++;
                 }
             } catch (Throwable thrown) {
@@ -130,10 +145,10 @@ final class MobBatch {
             exited = new CompletableFuture<>();
             resume = new CompletableFuture<>();
             synchronized (MobBatch.this) {
-                stopped[index] = this;
+                stopped[rank] = this;
                 boolean replaced = false;
                 try {
-                    if (failure == null && (index + 1 < end || next < size)) {
+                    if (failure == null && (index + 1 < end || next < available())) {
                         spares.execute(new Drain(index + 1, end));
                         replaced = true;
                     }

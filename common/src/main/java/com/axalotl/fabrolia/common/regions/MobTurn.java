@@ -11,6 +11,7 @@ import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.Mob;
+import net.minecraft.world.entity.ai.attributes.Attributes;
 import net.minecraft.world.entity.boss.enderdragon.EnderDragon;
 import net.minecraft.world.entity.animal.Animal;
 import net.minecraft.world.entity.player.Player;
@@ -203,8 +204,9 @@ public final class MobTurn {
 
     private final ArrayList<Entity> members = new ArrayList<>(1);
     private final ArrayList<Runnable> effects = new ArrayList<>();
+    final MobContacts.Contact contact = new MobContacts.Contact();
     Object wave;
-    private boolean bodyEntered;
+    private boolean bodyEntered, pushing;
     private Consumer<String> stop;
     private Throwable abort;
     private IslandEntityPhaseScope borrowed;
@@ -233,6 +235,9 @@ public final class MobTurn {
         State state = participant.fabrolia$mobState();
         if (state == null) participant.fabrolia$mobState(state = new State());
         state.publish(member, this, tick);
+        double speed = member instanceof Mob mob
+                ? Math.max(mob.getSpeed(), mob.getAttributeValue(Attributes.MOVEMENT_SPEED) * 1.5) : 0;
+        contact.include(state.box, state.velocity, speed);
         var riders = member.getPassengers();
         for (int i = 0; i < riders.size(); i++) capture(riders.get(i), tick);
         if (member instanceof EnderDragon dragon) {
@@ -248,6 +253,7 @@ public final class MobTurn {
         }
         members.clear();
         effects.clear();
+        contact.clear();
         stop = null;
         abort = null;
         wave = null;
@@ -347,7 +353,51 @@ public final class MobTurn {
         if (turn == null || entity == null) return null;
         State state = ((Participant) entity).fabrolia$mobState();
         // A reference to another island (e.g. a distant leash holder) can outlive that island's wave.
-        return state == null || state.wave == null || state.wave != turn.wave || state.turn == turn ? null : state;
+        if (state == null || state.wave == null || state.wave != turn.wave || state.turn == turn) return null;
+        return turn.pushing && turn.contact.follows(state.turn.contact) ? null : state;
+    }
+
+    /** Sensors keep their snapshot. Only the collision query can read a finished predecessor live. */
+    public static MobTurn enterPush() {
+        MobTurn turn = current();
+        if (turn == null || turn.pushing) return null;
+        turn.pushing = true;
+        return turn;
+    }
+
+    public void leavePush() { pushing = false; }
+
+    public static boolean deferPush(Entity target, double x, double y, double z) {
+        MobTurn turn = current();
+        if (turn == null) return false;
+        State state = ((Participant) target).fabrolia$mobState();
+        if (state != null && state.turn == turn) return false;
+        var impulse = new Impulse(target, x, y, z);
+        turn.effects.add(impulse);
+        if (turn.pushing && state != null && state.wave == turn.wave) {
+            state.turn.contact.receive(turn.contact, impulse);
+        }
+        return true;
+    }
+
+    // A later turn consumes the impulse before moving. If a gate held it back, the owner instead
+    // applies the impulse at the source rank, before any intervening gate can change the velocity.
+    private static final class Impulse implements Runnable {
+        private Entity target;
+        private final double x, y, z;
+
+        Impulse(Entity target, double x, double y, double z) {
+            this.target = target;
+            this.x = x;
+            this.y = y;
+            this.z = z;
+        }
+
+        @Override public void run() {
+            if (target == null) return;
+            target.push(x, y, z);
+            target = null;
+        }
     }
 
     /** True replaces the original call. Capture values, not a second lookup on the owner. */
