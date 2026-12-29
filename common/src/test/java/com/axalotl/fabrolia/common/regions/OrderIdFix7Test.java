@@ -76,4 +76,37 @@ class OrderIdFix7Test {
         OrderIds.cutTopology(resolver, born, new OrderIds.IslandState[] {fragmentOfFresh}, false);
         assertEquals(0, fragmentOfFresh.nextRound(0));
     }
+
+    @Test
+    void splittingTwiceDoesNotReopenThePreviousDetectorBoundary() {
+        var clock = new DetectorOrderClock();
+        clock.publishGameTick(1000, new DetectorOrderClock.Sample(6000, 0f, 0));
+        var source = new OrderIds.IslandState();
+        var child = new OrderIds.IslandState();
+        var nested = new OrderIds.IslandState();
+        source.lastCompletedUnitTick = 1080;
+        OrderIds.cutTopology(resolver, source, new OrderIds.IslandState[] {child}, false);
+        OrderIds.cutTopology(resolver, child, new OrderIds.IslandState[] {nested}, false);
+        for (var owner : new OrderIds.IslandState[] {source, child, nested}) {
+            assertEquals(1080, owner.lastCompletedUnitTick);
+            assertFalse(clock.dueInUnit(DetectorOrderClock.memo(53), 54, 1081, owner.lastCompletedUnitTick));
+            assertTrue(clock.dueInUnit(DetectorOrderClock.memo(53), 55, 1100, owner.lastCompletedUnitTick));
+        }
+    }
+
+    @Test
+    void mergeUsesOnlyTheSurvivorsClockForDetectorCatchUp() {
+        var clock = new DetectorOrderClock();
+        clock.publishGameTick(1000, new DetectorOrderClock.Sample(6000, 0f, 0));
+        for (long tick : new long[] {1079, 1080, Long.MIN_VALUE}) {
+            var survivor = new OrderIds.IslandState();
+            var donor = new OrderIds.IslandState();
+            survivor.lastCompletedUnitTick = tick;
+            donor.lastCompletedUnitTick = tick == 1080 ? 1079 : 1080;
+            OrderIds.cutTopology(resolver, survivor, new OrderIds.IslandState[] {donor}, true);
+            assertEquals(tick, survivor.lastCompletedUnitTick);
+            assertEquals(tick != 1080,
+                    clock.dueInUnit(DetectorOrderClock.memo(53), 54, 1081, survivor.lastCompletedUnitTick));
+        }
+    }
 }
