@@ -18,7 +18,7 @@ import java.util.concurrent.atomic.AtomicLong;
 public abstract class EntityFunctionPassMixin implements FunctionPassMark, RestingEntities.Rests {
 
     @Unique
-    private final AtomicLong fabrolia$functionPass = new AtomicLong(FunctionPassMark.FRESH);
+    private final AtomicLong fabrolia$functionPass = FunctionPassMark.newMark(this);
 
     @Override
     public Claim fabrolia$claimFunctionPass(long passId) {

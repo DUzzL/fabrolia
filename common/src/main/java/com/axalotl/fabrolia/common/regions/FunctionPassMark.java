@@ -38,6 +38,10 @@ public interface FunctionPassMark {
 
     void fabrolia$visibleOrder(long number);
 
+    static AtomicLong newMark(FunctionPassMark entity) {
+        return new AtomicLong(FRESH);
+    }
+
     static Claim claim(AtomicLong mark, long passId) {
         long observed = mark.get();
         if (observed == FRESH) {
