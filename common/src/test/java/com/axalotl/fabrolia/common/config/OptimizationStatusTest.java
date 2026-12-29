@@ -39,6 +39,17 @@ class OptimizationStatusTest {
     }
 
     @Test
+    void changingModeExplainsWhyTheOptimizationIsOffWithoutWarningOrRecoveryNotices() {
+        status.update(true, null, false);
+        status.offForMode("not used with region threading");
+        assertEquals(new OptimizationStatus.View(OFF, "not used with region threading", false), status.view());
+        status.update(true, null, false);
+        advance(MINUTE);
+        assertEquals(ON, status.view().state());
+        assertEquals(List.of(), notices);
+    }
+
+    @Test
     void reasonChangesImmediatelyButOnlyLatestReasonIsLoggedAfterCooldown() {
         status.update(true, "first blocker", false);
         status.update(true, "second blocker", false);

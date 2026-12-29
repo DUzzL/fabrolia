@@ -31,9 +31,16 @@ public final class OptimizationStatus {
         return view;
     }
 
-    synchronized void update(boolean configured, String reason, boolean restart) {
+    void update(boolean configured, String reason, boolean restart) {
         State state = !configured ? State.OFF : reason == null ? State.ON : State.SUSPENDED;
-        if (!configured && !restart) reason = null;
+        update(state, configured || restart ? reason : null, restart);
+    }
+
+    void offForMode(String reason) {
+        update(State.OFF, reason, false);
+    }
+
+    private synchronized void update(State state, String reason, boolean restart) {
         View previous = view;
         if (previous != null && previous.state == state && previous.restart == restart
                 && Objects.equals(previous.reason, reason)) return;

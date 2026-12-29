@@ -136,8 +136,11 @@ public final class OptimizationStatuses {
         updateSpawnHelp(helpers);
         Feature.SPAWN_RESERVATION.update(enabled && FabroliaConfig.fabroliaSpawnLocalCapReservation,
                 async || FabroliaConfig.enableFabroliaSpawn ? null : "Fabrolia spawning is off");
-        Feature.FLAT_DESPAWN.update(enabled && FabroliaConfig.enableFabroliaDespawn,
-                regions ? "only applies with region threading off" : null);
+        if (regions) {
+            Feature.FLAT_DESPAWN.status.offForMode("not used with region threading");
+        } else {
+            Feature.FLAT_DESPAWN.update(enabled && FabroliaConfig.enableFabroliaDespawn, null);
+        }
         if (PlatformUtils.isModLoaded("vmp")) {
             Feature.TRACKING.update(enabled && FabroliaConfig.enableFabroliaVmpTracking,
                     ParallelProcessor.executor == null ? "the helper pool is unavailable" : null);

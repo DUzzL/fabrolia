@@ -99,8 +99,9 @@ dynamic settings, for example, do not react to an island that cannot keep up.
 ### Optimization status
 
 Run `/fabrolia status` from the console or in game. **On** means the optimization is
-available when there is suitable work. **Off** means it is switched off. **Suspended**
-means it is enabled, but a mod or a missing prerequisite keeps it from running. The
+available when there is suitable work. **Off** means it is switched off or does not
+apply in the current mode. For example, flat-mode despawn is off with region threading.
+**Suspended** means it is enabled, but a mod or a missing prerequisite keeps it from running. The
 reason appears on the same line, including whether a restart is required. For example,
 an unreviewed mixin in natural spawning keeps idle workers from probing spawn attempts;
 the island still spawns mobs itself.
