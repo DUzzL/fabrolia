@@ -154,6 +154,8 @@ jobs:
         include:
           - seed: 1
             cases: player_portals
+          - seed: 2
+            cases: player_teleports
     name: load (${{ matrix.cases }})
     env:
       MC_EULA: ${{ vars.MC_EULA }}

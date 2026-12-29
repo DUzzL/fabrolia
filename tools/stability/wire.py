@@ -5,9 +5,11 @@ Run with PORT COUNT. After READY COUNT, send newline-delimited JSON objects
 with id (positive integer), name (Wire001, Wire002, ...), action, and its fields:
 command(command), respawn(command=None), use(yaw=None, pitch=None),
 use_on(x, y, z, face=1), break(x, y, z, stage, face=1), input(shift),
-move(), walk(x, z, yaw, steps, speed=0.2) or quit_after_use(yaw=None, pitch=None, delay_ms=220).
+move(), walk(x, z, yaw, steps, speed=0.2), quit_after_use(yaw=None, pitch=None, delay_ms=220),
+leave(), expect_kick() or join().
 walk takes one move() step per client tick once the server has placed the player
-near x, z, and stops at the next server teleport or respawn.
+near x, z, and stops at the next server teleport or respawn. After leave or
+expect_kick the connection may close; join logs the same player in again.
 The End credits are answered with a respawn request, like a player closing them.
 Angles default to the last synchronized view; block faces are
 down/up/north/south/west/east (0 through 5). Both uses are main-hand.
@@ -156,6 +158,7 @@ class WireClient(asyncio.Protocol):
         self.sequence = 0
         self.route = None
         self.walking = False
+        self.leaving = False
 
     def set_state(self, state):
         self.state = state
@@ -199,7 +202,8 @@ class WireClient(asyncio.Protocol):
         self.pending_sent.clear()
 
     def fail(self, reason):
-        self.session.finish(f'{self.name} [{self.state}]: {reason}')
+        if not self.leaving:
+            self.session.finish(f'{self.name} [{self.state}]: {reason}')
 
     def write(self, data):
         transport = self.transport
@@ -213,7 +217,7 @@ class WireClient(asyncio.Protocol):
         self.write(frame(SB[self.state][name], body))
 
     def data_received(self, data):
-        if self.session.done.done():
+        if self.session.done.done() or self.leaving and (self.transport is None or self.transport.is_closing()):
             return
         try:
             self.receive(data)
@@ -279,7 +283,16 @@ class WireClient(asyncio.Protocol):
         if pos < size:
             self.tail = data[pos:]
 
+    def leave(self):
+        self.leaving = True
+        self.loaded = False
+        if self.transport is not None:
+            self.transport.close()
+
     def disconnect(self, data, pos, end):
+        if self.leaving:
+            self.leave()
+            return
         if self.state == 'login':  # Login uses UTF-8 JSON, later phases use network NBT.
             pos = varint_end(data, pos, end)
         reason = data[pos:min(end, pos + 240)].decode('utf-8', 'replace')
@@ -501,6 +514,7 @@ class Session:
         self.done = self.loop.create_future()
         self.stdin = b''
         self.clients = {}
+        self.joining = set()
         for number in range(1, count + 1):
             client = WireClient(self, number)
             self.clients[client.name] = client
@@ -552,10 +566,27 @@ class Session:
                 if type(request_id) is not int or request_id < 1:
                     raise ValueError('id must be a positive integer')
                 client = self.clients[request.pop('name')]
-                client.act(request_id, request.pop('action'), request)
+                action = request.pop('action')
+                if action == 'join':
+                    task = self.loop.create_task(self.rejoin(client, request_id))
+                    self.joining.add(task)
+                    task.add_done_callback(self.joining.discard)
+                elif action in ('leave', 'expect_kick'):
+                    client.leaving = True
+                    if action == 'leave':
+                        client.leave()
+                    print(f'SENT {request_id}', flush=True)
+                else:
+                    client.act(request_id, action, request)
             except (KeyError, TypeError, ValueError, OverflowError, OSError, struct.error) as exc:
                 self.finish(f'stdin request {line!r}: {exc}')
                 return
+
+    async def rejoin(self, old, request_id):
+        old.leave()
+        client = self.clients[old.name] = WireClient(self, int(old.name[4:]))
+        await client.connect()
+        print(f'SENT {request_id}', flush=True)
 
     async def join(self):
         # Preserve admission order so the first player has later live roster entries.
@@ -569,7 +600,7 @@ class Session:
         while not self.done.done():
             await asyncio.sleep(CLIENT_TICK)
             for client in self.clients.values():
-                if client.loaded:
+                if client.loaded and not client.leaving:
                     try:
                         client.write(client.client_tick())
                     except OSError as exc:
