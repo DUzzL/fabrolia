@@ -224,8 +224,11 @@ final class FunctionPlanFixture implements FunctionPlanner.Sources {
         return tags.get(id);
     }
 
+    int predicateLookups;
+
     @Override
     public JsonElement predicate(String id) {
+        predicateLookups++;
         return predicates.get(id);
     }
 

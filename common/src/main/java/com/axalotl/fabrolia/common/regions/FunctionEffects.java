@@ -13,6 +13,8 @@ final class FunctionEffects {
     record FakeScore(String holder, String objective) {}
 
     String globalReason;
+    /** Only a root fan-out can supply an executor from a different level. */
+    boolean copiedColumn;
     /** Non-null on {@code schedule} writes; TimerQueue dedupes by world tick so roots stay Main-resident. */
     String timerReason;
     final Set<String> reads = new LinkedHashSet<>();
@@ -58,6 +60,7 @@ final class FunctionEffects {
     }
 
     void addAll(FunctionEffects other) {
+        copiedColumn |= other.copiedColumn;
         if (other.globalReason != null && globalReason == null) globalReason = other.globalReason;
         if (other.timerReason != null && timerReason == null) timerReason = other.timerReason;
         reads.addAll(other.reads);
