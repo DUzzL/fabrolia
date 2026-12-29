@@ -1,5 +1,6 @@
 package com.axalotl.fabrolia.common.regions;
 
+import com.axalotl.fabrolia.common.testsupport.TestUnsafe;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayDeque;
@@ -7,7 +8,9 @@ import java.util.ArrayList;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Tickets that islands leave to Main, and Main's own changes of the same tickets. */
 final class TicketsOnTheWayTest {
@@ -78,6 +81,33 @@ final class TicketsOnTheWayTest {
         island(HERE, "next");
         main(HERE, "own");
         assertEquals(List.of("next", "own"), done, "the failure ended the change");
+    }
+
+    @Test
+    void claimWaitServicesTicketsInOrderWithoutRunningOtherMainWork() {
+        RegionWorkerPool pool = new RegionWorkerPool(1);
+        TestUnsafe.setBooleanUnchecked(RegionWorkerPool.class, pool, "running", true);
+        TestUnsafe.setBooleanUnchecked(RegionWorkerPool.class, pool, "accepting", true);
+        try {
+            assertTrue(pool.enqueueGlobalMainOnly(tickets.handOver(HERE, () -> main(HERE, "add"))));
+            assertTrue(pool.stealOne(true));
+            assertTrue(pool.enqueueGlobalMainOnly(() -> done.add("other Main work")));
+            assertTrue(pool.enqueueGlobalMainOnly(tickets.handOver(HERE, () -> main(HERE, "load"))));
+            assertTrue(pool.enqueueGlobalMainOnly(tickets.handOver(THERE, () -> main(THERE, "elsewhere"))));
+            assertTrue(pool.enqueueGlobalMainOnly(tickets.handOver(HERE, () -> main(HERE, "remove"))));
+
+            assertTrue(pool.pollMainTicketRequest());
+            assertEquals(List.of("add", "load"), done);
+            assertTrue(pool.pollMainTicketRequest());
+            assertTrue(pool.pollMainTicketRequest());
+            assertFalse(pool.pollMainTicketRequest());
+            assertEquals(List.of("add", "load", "elsewhere", "remove"), done);
+
+            pool.drainMainSafeAll(true);
+            assertEquals(List.of("add", "load", "elsewhere", "remove", "other Main work"), done);
+        } finally {
+            pool.stop(() -> pool.drainMainSafeAll(true));
+        }
     }
 
     private void run() {

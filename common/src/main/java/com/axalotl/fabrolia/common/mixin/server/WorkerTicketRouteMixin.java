@@ -1,5 +1,6 @@
 package com.axalotl.fabrolia.common.mixin.server;
 
+import com.axalotl.fabrolia.common.regions.FailStops;
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
 import com.axalotl.fabrolia.common.regions.RegionalPlayerEntityTicksV2;
 import com.axalotl.fabrolia.common.regions.TicketsOnTheWay;
@@ -87,14 +88,21 @@ public abstract class WorkerTicketRouteMixin {
         }
         ServerChunkCache self = (ServerChunkCache) (Object) this;
         CompletableFuture<Object> loaded = new CompletableFuture<>();
-        RegionScheduler.enqueueGlobalMainOnly(this.fabrolia$onTheWay.handOver(fabrolia$ticketKey(type, pos, radius), () ->
+        RegionScheduler.enqueueGlobalMainOnly(this.fabrolia$onTheWay.handOver(fabrolia$ticketKey(type, pos, radius), () -> {
+            try {
                 self.addTicketAndLoadWithRadius(type, pos, radius).whenComplete((result, failure) -> {
                     if (failure == null) {
                         loaded.complete(result);
                     } else {
                         loaded.completeExceptionally(failure);
                     }
-                })));
+                });
+            } catch (Throwable thrown) {
+                Throwable failure = RegionScheduler.publishFatalAndSelectWinner(thrown);
+                loaded.completeExceptionally(failure);
+                FailStops.<RuntimeException>rethrow(failure);
+            }
+        }));
         return loaded;
     }
 
