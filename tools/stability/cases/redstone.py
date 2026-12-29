@@ -215,6 +215,34 @@ def _comparators(s):
                [5, 0, 0], [6, 14, 0], [8, 14, 14], [9, 14, 14], [10, 0, 0]])
 
 
+def _routed_comparator(s):
+    source, second = (135, -137), (135, -135)
+    target, rear = (135, -130), (134, -130)
+    _floor(s, 135, -137, 135, -128)
+    for pos in (source, second):
+        _put(s, pos, "comparator[facing=west]")
+    _impulse(s, (139, -130), f"execute in minecraft:overworld run setblock {_at(rear)} redstone_block")
+    _put(s, (134, -137), "redstone_block")
+    yield 1
+    _put(s, (140, -130), "redstone_block")
+    # Clone preserves the deadline but assigns orders after the last copied tick.
+    # The second source gets a tick after the impulse, so the impulse runs first.
+    _put(s, (134, -135), "redstone_block")
+    s.cmd(f"clone {_at(source)} {_at(second)} {_at(target)}")
+    yield 1
+    trace = [_analog(s, target)]
+    if s.profile != "vanilla":
+        status = s.cmd(f"fabrolia regions ticks inspect {_at(target)}")
+        s.check("hasScheduledTick(current block)=false" in status, status)
+    yield 1
+    _put(s, rear, "air")
+    yield 1
+    trace.append(_analog(s, target))
+    yield 1
+    trace.append(_analog(s, target))
+    s.observe("routed-impulse-does-not-requeue-a-collected-comparator", trace, [15, 15, 0])
+
+
 def _repeater_priority(s):
     target, rear, side, side_rear = (-128, 24), (-128, 23), (-129, 24), (-130, 24)
     wire = (-128, 25)
@@ -367,6 +395,7 @@ def stages(s):
     yield from _pistons(s)
     yield from _observer_pulse(s)
     yield from _comparators(s)
+    yield from _routed_comparator(s)
     yield from _repeater_priority(s)
     yield from _impulse_order(s)
     yield from _fresh_hoppers(s)

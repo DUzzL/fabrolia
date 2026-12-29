@@ -686,8 +686,8 @@ class ScheduledTickSliceRegistryTest {
         }
     }
 
-    private static <T> void runSliceCaptured(
-            TestLevelTicks<T> source, LongArrayList due, long gameTime,
+    static <T> void runSliceCaptured(
+            LevelTicksIslandAccess<T> source, LongArrayList due, long gameTime,
             BiConsumer<BlockPos, T> ticker,
             AtomicReference<Throwable> failure) {
         try {
