@@ -39,15 +39,16 @@ final class FunctionPredicateEffects {
      * @param resolver predicate id → encoded JSON (null when absent)
      * @param selfPlayerPossible the bound entity may be a player
      * @param originAtSelf the loot origin is the bound entity's own position
+     * @param copiedLevel the position may have been copied from a different level
      */
     static void classify(String id, Function<String, JsonElement> resolver,
-                         boolean selfPlayerPossible, boolean originAtSelf,
+                         boolean selfPlayerPossible, boolean originAtSelf, boolean copiedLevel,
                          FunctionEffects fx, String where) {
-        classifyRef(id, resolver, selfPlayerPossible, originAtSelf, fx, where, new HashSet<>());
+        classifyRef(id, resolver, selfPlayerPossible, originAtSelf, copiedLevel, fx, where, new HashSet<>());
     }
 
     private static void classifyRef(String id, Function<String, JsonElement> resolver,
-                                    boolean selfPlayerPossible, boolean originAtSelf,
+                                    boolean selfPlayerPossible, boolean originAtSelf, boolean copiedLevel,
                                     FunctionEffects fx, String where, Set<String> visiting) {
         String key = id.contains(":") ? id : "minecraft:" + id;
         if (!visiting.add(key)) {
@@ -59,17 +60,17 @@ final class FunctionPredicateEffects {
             fx.global(where, "unknown predicate " + key);
             return;
         }
-        condition(json, resolver, selfPlayerPossible, originAtSelf, fx,
+        condition(json, resolver, selfPlayerPossible, originAtSelf, copiedLevel, fx,
                 where + " predicate " + key, visiting);
         visiting.remove(key);
     }
 
     private static void condition(JsonElement json, Function<String, JsonElement> resolver,
-                                  boolean selfPlayerPossible, boolean originAtSelf,
+                                  boolean selfPlayerPossible, boolean originAtSelf, boolean copiedLevel,
                                   FunctionEffects fx, String where, Set<String> visiting) {
         if (json.isJsonArray()) {
             for (JsonElement e : json.getAsJsonArray()) {
-                condition(e, resolver, selfPlayerPossible, originAtSelf, fx, where, visiting);
+                condition(e, resolver, selfPlayerPossible, originAtSelf, copiedLevel, fx, where, visiting);
             }
             return;
         }
@@ -89,17 +90,17 @@ final class FunctionPredicateEffects {
         if (!type.contains(":")) type = "minecraft:" + type;
         switch (type) {
             case "minecraft:inverted" -> condition(o.get("term"), resolver,
-                    selfPlayerPossible, originAtSelf, fx, where, visiting);
+                    selfPlayerPossible, originAtSelf, copiedLevel, fx, where, visiting);
             case "minecraft:all_of", "minecraft:any_of" -> {
                 JsonElement terms = o.get("terms");
                 if (terms == null) {
                     fx.global(where, type + " without terms");
                 } else {
-                    condition(terms, resolver, selfPlayerPossible, originAtSelf, fx, where, visiting);
+                    condition(terms, resolver, selfPlayerPossible, originAtSelf, copiedLevel, fx, where, visiting);
                 }
             }
             case "minecraft:reference" -> classifyRef(string(o, "name"), resolver,
-                    selfPlayerPossible, originAtSelf, fx, where, visiting);
+                    selfPlayerPossible, originAtSelf, copiedLevel, fx, where, visiting);
             case "minecraft:entity_properties" -> {
                 if (!"this".equals(string(o, "entity"))) {
                     fx.global(where, "entity_properties of " + string(o, "entity"));
@@ -107,7 +108,7 @@ final class FunctionPredicateEffects {
                 }
                 JsonElement predicate = o.get("predicate");
                 if (predicate != null && predicate.isJsonObject()) {
-                    entityPredicate(predicate.getAsJsonObject(), selfPlayerPossible, fx, where);
+                    entityPredicate(predicate.getAsJsonObject(), selfPlayerPossible, copiedLevel, fx, where);
                 }
             }
             case "minecraft:entity_scores" -> {
@@ -124,6 +125,7 @@ final class FunctionPredicateEffects {
                 }
             }
             case "minecraft:location_check" -> {
+                fx.copiedColumn |= copiedLevel;
                 if (!originAtSelf) {
                     fx.global(where, "location_check at a non-entity origin");
                     return;
@@ -146,7 +148,7 @@ final class FunctionPredicateEffects {
         }
     }
 
-    private static void entityPredicate(JsonObject p, boolean selfPlayerPossible,
+    private static void entityPredicate(JsonObject p, boolean selfPlayerPossible, boolean copiedLevel,
                                         FunctionEffects fx, String where) {
         boolean playerPossible = selfPlayerPossible;
         JsonElement type = p.get("type");
@@ -164,6 +166,7 @@ final class FunctionPredicateEffects {
                 return;
             }
             switch (key) {
+                case "location", "stepping_on", "movement_affected_by" -> fx.copiedColumn |= copiedLevel;
                 case "nbt" -> {
                     if (playerPossible) {
                         fx.global(where, "full NBT read of a player");

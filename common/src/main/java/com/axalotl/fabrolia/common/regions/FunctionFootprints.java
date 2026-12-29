@@ -899,7 +899,7 @@ final class FunctionFootprints {
     /** What a predicate looks at, by the words of its JSON. {@link FunctionPredicateEffects} knows its scores. */
     private void predicate(String id, Place at, FunctionFootprint f) {
         FunctionEffects known = new FunctionEffects();
-        FunctionPredicateEffects.classify(id, sources::predicate, false, true, known, id);
+        FunctionPredicateEffects.classify(id, sources::predicate, false, true, false, known, id);
         if (known.isGlobal()) {
             f.read(false, ANY, ANY);
             return;

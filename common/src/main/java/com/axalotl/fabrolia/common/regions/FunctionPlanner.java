@@ -50,7 +50,11 @@ public final class FunctionPlanner {
         boolean playerPossible() { return this == PLAYER || this == ANY; }
     }
 
-    record Ctx(Self self, boolean anchorSelf) {}
+    record Ctx(Self self, boolean anchorSelf, boolean copiedLevel) {
+        Ctx(Self self, boolean anchorSelf) {
+            this(self, anchorSelf, false);
+        }
+    }
 
     private static final Identifier TICK = Identifier.withDefaultNamespace("tick");
     private static final Identifier LOAD = Identifier.withDefaultNamespace("load");
@@ -473,6 +477,7 @@ public final class FunctionPlanner {
         }
         Ctx body = new Ctx(self, false);
         stages(stages, fan + 1, body, fx, where);
+        if (fx.copiedColumn) fx.global(where, "positioned as copies coordinates but not the entity's level");
         if (fx.timerReason != null) {
             // Deliberate: TimerQueue dedupes by (id, worldTick), so running per island tick would
             // collapse or multiply scheduled events; keep the whole root Main-resident at world-tick cadence.
@@ -595,14 +600,15 @@ public final class FunctionPlanner {
             case "positioned" -> {
                 if (s.hasLiteral("as")) {
                     if (!selfSelector(s.arg("targets"), ctx, fx, where, "positioned as")) return ctx;
-                    return new Ctx(ctx.self(), true);
+                    return new Ctx(ctx.self(), true, ctx.copiedLevel() || !ctx.anchorSelf());
                 }
                 if (s.hasLiteral("over")) {
                     if (!ctx.anchorSelf()) fx.global(where, "positioned over away from @s");
+                    fx.copiedColumn |= ctx.copiedLevel();
                     return ctx;
                 }
                 FunctionIR.Node pos = s.arg("pos");
-                return new Ctx(ctx.self(), ctx.anchorSelf() && pos != null && localOffset(pos.text()));
+                return new Ctx(ctx.self(), ctx.anchorSelf() && pos != null && localOffset(pos.text()), ctx.copiedLevel());
             }
             case "rotated" -> {
                 if (s.hasLiteral("as")) selfSelector(s.arg("targets"), ctx, fx, where, "rotated as");
@@ -948,7 +954,7 @@ public final class FunctionPlanner {
 
     private void predicate(String id, Self self, FunctionEffects fx, String where) {
         FunctionPredicateEffects.classify(FunctionSelectorOptions.unquote(id), sources::predicate,
-                self.playerPossible(), true, fx, where);
+                self.playerPossible(), true, false, fx, where);
     }
 
     private void predicate(FunctionIR.Node node, Ctx ctx, boolean originAtSelf,
@@ -967,7 +973,7 @@ public final class FunctionPlanner {
             return;
         }
         FunctionPredicateEffects.classify(text, sources::predicate,
-                ctx.self().playerPossible(), originAtSelf, fx, where);
+                ctx.self().playerPossible(), originAtSelf, ctx.copiedLevel(), fx, where);
     }
 
     private boolean selfData(Ctx ctx, FunctionEffects fx, String where) {
