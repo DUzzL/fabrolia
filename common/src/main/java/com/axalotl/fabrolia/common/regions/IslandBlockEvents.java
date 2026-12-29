@@ -10,6 +10,10 @@ import net.minecraft.world.level.ChunkPos;
 
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
+import java.util.IdentityHashMap;
+import java.util.List;
+import java.util.Set;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.Predicate;
 
@@ -73,6 +77,7 @@ public final class IslandBlockEvents {
                 return true;
             }
         }
+        if (rs != null && rs.captureTopologyBlockEvent(ev)) return true;
         IslandRegistry.PIsland ctx = null;
         if (CAPTURING.get()) {
             ctx = CAPTURING_ISLAND.get();
@@ -161,6 +166,42 @@ public final class IslandBlockEvents {
             if (acc.fabrolia$pendingBlockEventIdentities().get(event.ev()) != event.ev()) return;
             if (owner == null) acc.fabrolia$blockEvents().add(event.ev());
             else owner.stashStamped(event);
+        }
+    }
+
+    /** Append the replay and any older shared admissions after the carried stash. */
+    static void finishTopologyReplay(RegionizedServer rs, List<BlockEventData> events) {
+        BlockEventQueueAccess acc = (BlockEventQueueAccess) rs.level;
+        synchronized (acc.fabrolia$blockEventLock()) {
+            var pending = acc.fabrolia$pendingBlockEventIdentities();
+            var shared = acc.fabrolia$blockEvents();
+            IdentityHashMap<IslandRegistry.PIsland, BlockEventData> through = new IdentityHashMap<>();
+            Set<BlockEventData> replay = Collections.newSetFromMap(new IdentityHashMap<>());
+            for (BlockEventData event : events) {
+                if (pending.get(event) != event) continue;
+                IslandRegistry.PIsland owner = rs.asyncActive ? ownerIsland(rs, event) : null;
+                if (owner == null) {
+                    shared.add(event);
+                } else {
+                    replay.add(event);
+                    through.put(owner, event);
+                }
+            }
+            // The admission set orders the two queues without re-admitting either. Leave each newer suffix alone.
+            if (through.isEmpty()) return;
+            for (BlockEventData event : pending) {
+                boolean replayed = replay.contains(event);
+                if (!replayed && !shared.contains(event)) continue;
+                IslandRegistry.PIsland owner = ownerIsland(rs, event);
+                BlockEventData tail = through.get(owner);
+                if (tail == null) continue;
+                if (!replayed) shared.remove(event);
+                owner.stashBlockEvent(event, rs.level.getGameTime());
+                if (event == tail) {
+                    through.remove(owner);
+                    if (through.isEmpty()) break;
+                }
+            }
         }
     }
 

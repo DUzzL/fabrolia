@@ -26,6 +26,7 @@ import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.animal.golem.CopperGolem;
 import net.minecraft.world.entity.item.PrimedTnt;
 import net.minecraft.world.entity.projectile.FishingHook;
+import net.minecraft.world.level.BlockEventData;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.entity.BlockEntity;
@@ -294,6 +295,7 @@ public final class RegionizedServer {
 
     /** Main thread: rebuild body is between its BFS population read and the committed snapshot. */
     private boolean topologyRebuildInFlight;
+    private ArrayList<BlockEventData> topologyBlockEvents;
     private long lastTopologyRebuildGameTime;
     private int regionCountAtLastRebuild;
 
@@ -1190,7 +1192,9 @@ public final class RegionizedServer {
                 topologyRebuildInFlight = true;
                 try {
                     rebuildIslandsBody();
+                    if (topologyBlockEvents != null) IslandBlockEvents.finishTopologyReplay(this, topologyBlockEvents);
                 } finally {
+                    topologyBlockEvents = null;
                     topologyRebuildInFlight = false;
                 }
                 lastTopologyRebuildGameTime = level.getGameTime();
@@ -1855,6 +1859,14 @@ public final class RegionizedServer {
         Region r = regionizer.peekByGridKey(regionizer.grid.keyFor(target.getX() >> 4, target.getZ() >> 4));
         EpochDomain d = r != null && r.domain != null ? r.domain : globalDomain;
         d.deferredOps.add(op);
+    }
+
+    /** Replay and migration callbacks must not enqueue against a half-published map. */
+    boolean captureTopologyBlockEvent(BlockEventData event) {
+        if (!currentThreadHoldsAllClaims() || !topologyRebuildInFlight) return false;
+        if (topologyBlockEvents == null) topologyBlockEvents = new ArrayList<>();
+        topologyBlockEvents.add(event);
+        return true;
     }
 
     /** Replay collected island deferred effects while Main holds every island claim for a rebuild. */
