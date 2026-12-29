@@ -19,7 +19,6 @@ public final class IslandModCommands {
     /** Commands that only send packets, whomever they select. */
     private static final Set<String> MESSAGES = Set.of("particle", "playsound", "stopsound", "title", "tellraw",
             "msg", "tell", "w", "say", "me", "tm", "teammsg");
-    /** Parts of {@code execute} that write. Its conditions, positions and selectors only read. */
     private static final List<String> EXECUTE_WRITES = List.of("store", "summon", "function");
     /** Commands that change nothing but the entities they select. */
     private static final Set<String> SELECTED = Set.of("give", "clear", "effect", "xp", "experience", "attribute",
@@ -27,40 +26,47 @@ public final class IslandModCommands {
 
     private IslandModCommands() {}
 
-    public static boolean runHere(CommandSourceStack source, ParseBox.Result parsed, String command) {
-        if (!(Thread.currentThread() instanceof RegionWorkerThread worker)) return true;
+    public enum Route { INLINE, IMMEDIATE_MAIN, MAIN }
+
+    public static Route route(CommandSourceStack source, ParseBox.Result parsed, String command) {
+        if (!(Thread.currentThread() instanceof RegionWorkerThread worker)) return Route.INLINE;
         if (command.equals(worker.provenCommand)) {
             worker.provenCommand = null;
-            return true;
+            return Route.INLINE;
         }
-        if (!IslandMainCall.inIslandTick()) return true;
+        if (!IslandMainCall.inIslandTick()) return Route.INLINE;
         List<FunctionIR.Stage> stages;
         try {
             stages = FunctionIR.stagesOf(parsed.unpack());
         } catch (CommandSyntaxException syntax) {
-            return true; // Vanilla only tells the source about it.
+            return Route.INLINE; // Vanilla only tells the source about it.
         }
         Entity self = source.getEntity();
-        return staysInIsland(stages, self != null && !ForeignEntityEffects.isForeign(self));
+        return route(stages, self != null && !ForeignEntityEffects.isForeign(self));
     }
 
-    static boolean staysInIsland(List<FunctionIR.Stage> stages, boolean ownsSource) {
+    static Route route(List<FunctionIR.Stage> stages, boolean ownsSource) {
         int run = 0;
+        boolean checksSlots = false;
         boolean executes = isLiteral(stages.getFirst().nodes(), "execute");
         if (executes) {
             while (!stages.get(run).hasLiteral("run")) {
-                if (EXECUTE_WRITES.stream().anyMatch(stages.get(run)::hasLiteral)) return false;
-                if (++run == stages.size()) return false;
+                var stage = stages.get(run);
+                if (EXECUTE_WRITES.stream().anyMatch(stage::hasLiteral)) return Route.MAIN;
+                checksSlots |= stage.hasLiteral("items") || stage.hasLiteral("slots");
+                if (++run == stages.size()) return Route.MAIN;
             }
             run++;
         }
         // An alias such as xp is a stage of its own in front of the command that it redirects to.
         List<FunctionIR.Node> nodes = stages.subList(run, stages.size()).stream()
                 .flatMap(stage -> stage.nodes().stream()).toList();
-        if (nodes.isEmpty() || !nodes.getFirst().literal()) return false;
+        if (nodes.isEmpty() || !nodes.getFirst().literal()) return Route.MAIN;
         String root = nodes.getFirst().name();
-        return MESSAGES.contains(root)
-                || ownsSource && !executes && SELECTED.contains(root) && selectsSourceOnly(root, nodes);
+        // Checking slots can unpack loot, but a formerly inline message must not run later.
+        if (MESSAGES.contains(root)) return checksSlots ? Route.IMMEDIATE_MAIN : Route.INLINE;
+        return ownsSource && !executes && SELECTED.contains(root) && selectsSourceOnly(root, nodes)
+                ? Route.INLINE : Route.MAIN;
     }
 
     private static boolean isLiteral(List<FunctionIR.Node> nodes, String name) {
