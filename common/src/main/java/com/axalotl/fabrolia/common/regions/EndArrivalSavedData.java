@@ -66,7 +66,7 @@ public final class EndArrivalSavedData extends SavedData {
     /** A loaded world entity must be resolved before absence can mean settled. */
     private static final class RestoredLanding {
         final UUID uuid;
-        final long entityChunk;
+        volatile long entityChunk;
         volatile Entity resolved;
         RestoredLanding(UUID uuid, long entityChunk) {
             this.uuid = uuid;
@@ -265,6 +265,9 @@ public final class EndArrivalSavedData extends SavedData {
                 entry.putLong("chunk", entity.chunkPosition().pack());
             } else {
                 RestoredLanding restored = (RestoredLanding) landing.handle();
+                Entity entity = restored.resolved;
+                // Move the lease with the last position observed under destination ownership.
+                if (entity != null) restored.entityChunk = entity.chunkPosition().pack();
                 entry.putString("uuid", restored.uuid.toString());
                 entry.putLong("chunk", restored.entityChunk);
             }
