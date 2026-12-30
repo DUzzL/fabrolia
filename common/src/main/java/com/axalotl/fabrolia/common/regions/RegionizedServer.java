@@ -3298,7 +3298,9 @@ public final class RegionizedServer {
                 case MinecartTNT cart -> cart.isPrimed() && cart.getFuse() <= 1 || cart.getDeltaMovement().lengthSqr() >= .005;
                 case AbstractArrow arrow -> arrow.getDeltaMovement().lengthSqr() > 0;
                 case FallingBlockEntity block -> lands(block);
-                case LivingEntity _, VehicleEntity _, ItemEntity _, ExperienceOrb _, BlockAttachedEntity _,
+                // The pickup gate looks two blocks out. Leave one block for acceleration before the move.
+                case ItemEntity item -> item.getDeltaMovement().lengthSqr() > 1;
+                case LivingEntity _, VehicleEntity _, ExperienceOrb _, BlockAttachedEntity _,
                      Display _, Interaction _, Marker _ -> false;
                 default -> true;
             } || triggers(entity);
