@@ -442,10 +442,12 @@ public final class NetherPortalPlayerAccess {
 
     /** Called by the core's clean Main drain and already-exclusive healthy-stop settlement. */
     public static void drainMetadata() {
-        int remaining = METADATA.size();
-        while (remaining-- > 0) {
-            Reservation reservation = METADATA.peek();
-            if (reservation == null || !reservation.runMetadata()) return;
+        // Inside a tail's body: a callback of another mod.
+        if (CURRENT.get() != null) return;
+        for (Reservation reservation : METADATA) {
+            // A tail that waits for all islands runs their commands, which must find the other crossings ended.
+            if (reservation.runsMetadata()) continue;
+            if (!reservation.runMetadata()) return;
             METADATA.remove(reservation);
         }
     }
@@ -878,11 +880,13 @@ public final class NetherPortalPlayerAccess {
             FailStops.<Void, RuntimeException>rethrowValue(winner);
         }
 
+        private synchronized boolean runsMetadata() {
+            return metadata;
+        }
+
         private boolean runMetadata() {
             synchronized (this) {
                 if (terminal) return true;
-                // Another mod's command in this tail waits for all islands, and so for the commands they wait for.
-                if (metadata) return false;
                 if (active || !queued || CURRENT.get() != null)
                     throw new IllegalStateException("Nether metadata tail entered twice");
                 active = true;

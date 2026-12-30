@@ -475,6 +475,31 @@ class NetherTransferAdmissionTest {
         }
     }
 
+    /** A player who quits in his crossing leaves behind its packets; that waits for all islands, and so for this command. */
+    @Test
+    void aCommandDuringTheMainPartOfOneCrossingRunsAfterTheOthers() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            fixture.pool.start();
+            try {
+                List<String> steps = new java.util.ArrayList<>();
+                var first = fixture.queueMainPart(() -> steps.add("first"), 4 << 3);
+                Runnable quit = () -> AsyncIslandPlayerTicks.runFencedMainMutation("quit", () -> steps.add("quit"));
+                var disconnect = Class.forName(NetherPortalPlayerAccess.class.getName() + "$DeferredDisconnect")
+                        .getDeclaredConstructors()[0];
+                disconnect.setAccessible(true);
+                @SuppressWarnings("unchecked")
+                var disconnects = (List<Object>) field(first.getClass(), "disconnectOrder").get(first);
+                disconnects.add(disconnect.newInstance(null, quit));
+                fixture.queueMainPart(() -> steps.add("second"), 4 << 3);
+                fixture.command(fixture.other, () -> steps.add("command"));
+                assertFalse(NetherPortalTransfers.holdsNextTick(fixture.server));
+                assertEquals(List.of("first", "second", "command", "quit"), steps);
+            } finally {
+                fixture.pool.stop();
+            }
+        }
+    }
+
     /** Neither a sealed region nor a unit that waits inside its tick and lends its island to the fence. */
     @Test
     void nothingKeepsACrossingFromEndingUnderTheWorldFence() throws Exception {
