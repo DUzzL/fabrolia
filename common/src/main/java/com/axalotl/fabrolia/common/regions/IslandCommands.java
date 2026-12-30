@@ -1459,13 +1459,16 @@ public final class IslandCommands {
         }
     }
 
-    /** {@link #settleHandedOver} scoped to work preceding this routed command block's tick and island. */
+    /**
+     * Ends the Nether crossings of players, whom the islands already meet at the exit. Before a command block also
+     * {@link #settleHandedOver}, scoped to work preceding its tick and island.
+     */
     private static void settleBefore(RoutedCmd rc) {
-        if (rc.owner == null || rc.ownerTime < 0L || !"command_block".equals(rc.inv.sourceKind) || !fenceWindowHeld()) {
-            return;
-        }
+        if (!fenceWindowHeld()) return;
         var packet = MainPacketBlockCorrections.suspend();
         try {
+            NetherPortalPlayerAccess.drainMetadata();
+            if (rc.owner == null || rc.ownerTime < 0L || !"command_block".equals(rc.inv.sourceKind)) return;
             HandedOver.runWaitingBefore(rc.ownerTime, rc.owner);
             RegionScheduler.drainMainOnlyBefore(rc.ownerTime, rc.owner);
             AdvancementBuffer.applyPreceding(from -> from.precedes(rc.ownerTime, rc.owner));

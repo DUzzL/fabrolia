@@ -419,11 +419,49 @@ class NetherTransferAdmissionTest {
         }
     }
 
-    /** What refuses it then is no unit of an island: waiting for the islands in every tick would not help. */
+    /** In vanilla a crossing is over before a command block at its exit runs. */
     @Test
-    void aCrossingThatCannotEndYetStopsTheIslandsOnlyOnce() throws Exception {
+    void aCommandOfTheArrivalIslandRunsAfterTheCrossing() throws Exception {
         try (Fixture fixture = new Fixture()) {
             fixture.pool.start();
+            try {
+                List<String> steps = new java.util.ArrayList<>();
+                var reservation = fixture.queueMainPart(() -> steps.add("packets"), 4 << 3);
+                field(reservation.getClass(), "arrived").set(reservation,
+                        new java.util.ArrayList<Runnable>(List.of(() -> steps.add("triggers"))));
+                fixture.command(fixture.arrival, () -> steps.add("command"));
+                assertFalse(NetherPortalTransfers.holdsNextTick(fixture.server));
+                assertEquals(List.of("packets", "triggers", "command"), steps);
+            } finally {
+                fixture.pool.stop();
+            }
+        }
+    }
+
+    /** A command that a mod runs there needs all islands, and one of them waits for its own command first. */
+    @Test
+    void theMainPartOfACrossingMayWaitForTheCommandOfAnotherIsland() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            fixture.pool.start();
+            try {
+                List<String> steps = new java.util.ArrayList<>();
+                fixture.queueMainPart(() -> AsyncIslandPlayerTicks.runFencedMainMutation("mod",
+                        () -> steps.add("command of the mod")), 4 << 3);
+                fixture.command(fixture.other, () -> steps.add("command of the island"));
+                assertFalse(NetherPortalTransfers.holdsNextTick(fixture.server));
+                assertEquals(List.of("command of the island", "command of the mod"), steps);
+            } finally {
+                fixture.pool.stop();
+            }
+        }
+    }
+
+    /** Neither a sealed region nor a unit that waits inside its tick and lends its island to the fence. */
+    @Test
+    void nothingKeepsACrossingFromEndingUnderTheWorldFence() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            fixture.pool.start();
+            var resume = new AtomicBoolean();
             try {
                 var ran = new java.util.concurrent.atomic.AtomicInteger();
                 fixture.queueMainPart(ran::incrementAndGet, 4 << 3);
@@ -431,15 +469,20 @@ class NetherTransferAdmissionTest {
                 synchronized (region.admissionLock) {
                     assertTrue(region.tryBeginDoneSeal(region.domain.epoch));
                 }
-                for (int tick = 0; tick < 3; tick++)
-                    assertFalse(NetherPortalTransfers.holdsNextTick(fixture.server));
-                assertEquals(0, ran.get());
-                assertEquals(1L, fixture.fences());
-                region.releaseDoneSeal();
+                CountDownLatch waits = new CountDownLatch(1);
+                fixture.unit(fixture.arrival, () -> {
+                    waits.countDown();
+                    IslandCommands.parkUnitUntil(fixture.runtime, fixture.arrival, resume::get,
+                            System.nanoTime() + TimeUnit.SECONDS.toNanos(5), new java.util.concurrent.atomic.LongAdder(),
+                            null, false, null, null);
+                });
+                await(waits);
                 assertFalse(NetherPortalTransfers.holdsNextTick(fixture.server));
                 assertEquals(1, ran.get());
                 assertEquals(1L, fixture.fences());
+                region.releaseDoneSeal();
             } finally {
+                resume.set(true);
                 fixture.pool.stop();
             }
         }
@@ -483,6 +526,8 @@ class NetherTransferAdmissionTest {
             field(MinecraftServer.class, "serverThread").set(server, Thread.currentThread());
             field(MinecraftServer.class, "levels").set(server, Map.of());
             field(MinecraftServer.class, "running").set(server, true);
+            field(net.minecraft.util.thread.BlockableEventLoop.class, "pendingRunnables").set(server,
+                    new java.util.concurrent.ConcurrentLinkedQueue<>());
             field(NetherPortalTransfers.class, "server").set(null, server);
             level = (TestLevel) unsafe.allocateInstance(TestLevel.class);
             field(ServerLevel.class, "server").set(level, server);
@@ -547,6 +592,33 @@ class NetherTransferAdmissionTest {
 
         long fences() {
             return MainFallbackStats.FENCES.count("nether arrival") - fences;
+        }
+
+        /** A worker holds {@code island} for {@code body}. */
+        void unit(IslandRegistry.PIsland island, Runnable body) {
+            assertTrue(pool.enqueueUnit(() -> {
+                RegionWorkerThread worker = (RegionWorkerThread) Thread.currentThread();
+                assertTrue(island.tryClaimAutonomousWork());
+                island.noteClaim("unit");
+                worker.currentDomain = island.domain;
+                try {
+                    body.run();
+                } finally {
+                    worker.currentDomain = null;
+                    island.clearClaim();
+                    island.unitClaim.set(false);
+                }
+            }));
+        }
+
+        /** A unit of {@code island} waits until Main runs {@code body}, as at a command block. */
+        void command(IslandRegistry.PIsland island, Runnable body) {
+            unit(island, () -> IslandCommands.routeFencedIslandBody(runtime, island, "command", () -> {
+                body.run();
+                return true;
+            }));
+            for (int i = 0; i < 50_000 && !island.waitingOnRoutedCommand; i++)
+                java.util.concurrent.locks.LockSupport.parkNanos(100_000L);
         }
 
         AutoCloseable tryClaims() throws Exception {

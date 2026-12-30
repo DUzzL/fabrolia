@@ -451,15 +451,13 @@ public final class NetherPortalPlayerAccess {
     }
 
     /**
-     * Main, right before its next tick: in vanilla a crossing ends in the tick it began in. Islands that keep Main's pace
-     * are idle now; the others are stopped by the world fence, once per crossing.
+     * Main, right before its next tick: in vanilla a crossing ends in the tick it began in. Islands that keep Main's
+     * pace are idle now; the others are stopped by the world fence, under which every crossing can end.
      */
     static void finishCrossings() {
         if (METADATA.isEmpty()) return;
         drainMetadata();
-        Reservation waiting = METADATA.peek();
-        if (waiting == null || waiting.fenced) return;
-        waiting.fenced = true;
+        if (METADATA.isEmpty()) return;
         AsyncIslandPlayerTicks.runFencedMainMutation("nether arrival", NetherPortalPlayerAccess::drainMetadata);
     }
 
@@ -642,8 +640,6 @@ public final class NetherPortalPlayerAccess {
         private boolean cancellationQueued;
         private boolean canceled;
         private boolean metadataCompleted;
-        /** Main only: {@link #finishCrossings} has stopped the islands for it. */
-        private boolean fenced;
         private boolean terminal;
         private Throwable failure;
         private Runnable releaseSource;
@@ -885,6 +881,8 @@ public final class NetherPortalPlayerAccess {
         private boolean runMetadata() {
             synchronized (this) {
                 if (terminal) return true;
+                // Another mod's command in this tail waits for all islands, and so for the commands they wait for.
+                if (metadata) return false;
                 if (active || !queued || CURRENT.get() != null)
                     throw new IllegalStateException("Nether metadata tail entered twice");
                 active = true;

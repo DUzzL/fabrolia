@@ -1447,7 +1447,9 @@ public final class NetherPortalTransfers {
             throw new IllegalStateException("Nether metadata lost its exact Main request");
         if (transfer.state.get() != BODY_DONE) throw new IllegalStateException("Nether metadata preceded body completion");
         ArrayList<NetherPortalPreparation.ChunkRef> footprint = new ArrayList<>();
-        boolean quiescent = !RegionScheduler.isActive() || RegionScheduler.ownsExactExecutionTurn();
+        // The world fence is enough: a unit that waits inside its tick lends its island, but keeps the claim.
+        boolean quiescent = !RegionScheduler.isActive() || RegionScheduler.ownsExactExecutionTurn()
+                || IslandCommands.fenceWindowHeld();
         if (!transfer.addFootprint(footprint, quiescent)) return false;
         Claims claims = Claims.tryAcquire(footprint, quiescent);
         if (claims == null) return false;
