@@ -1,5 +1,7 @@
 package com.axalotl.fabrolia.common.regions;
 
+import com.axalotl.fabrolia.common.compat.mobs.MobAdmission;
+
 import net.minecraft.core.BlockPos;
 import net.minecraft.network.protocol.common.custom.CustomPacketPayload;
 import net.minecraft.network.protocol.common.custom.DiscardedPayload;
@@ -108,6 +110,7 @@ public final class ForeignMainWork {
         private final ServerPlayer sender;
         private List<IslandRegistry.PIsland> held = List.of();
         private boolean closed;
+        private boolean modFence;
         /** The last cell that this window was asked for and owns. */
         private ServerLevel ownLevel;
         private long ownCell;
@@ -230,6 +233,14 @@ public final class ForeignMainWork {
                 || IslandCommands.fenceWindowHeld()) return null;
         Window window = new Window(source, current, sender);
         current = window;
+        if (MobAdmission.current().guards(source.name) && !IslandCommands.globalFenceTransitionInProgress()
+                && !CommandState.mainWindowHeld()) {
+            try {
+                window.modFence = IslandCommands.quiesceAllExcept(null);
+            } catch (Throwable thrown) {
+                throw exitAfter(thrown, window);
+            }
+        }
         if (again) {
             source.runs++;
             if (!source.places.isEmpty()) {
@@ -247,6 +258,7 @@ public final class ForeignMainWork {
         if (window.closed) return null;
         window.closed = true;
         current = window.outer;
+        if (window.modFence) IslandCommands.releaseAllExcept();
         Throwable failure = null;
         for (int i = window.held.size() - 1; i >= 0; i--) {
             try {

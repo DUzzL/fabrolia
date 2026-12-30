@@ -38,12 +38,12 @@ import static org.objectweb.asm.Opcodes.*;
 public final class MobAnalysis {
     public enum Kind { CLEAN, SCRATCH_ONLY, COLLECTIONS, COUNTERS, CHECK_THEN_ACT, UNKNOWN, NEEDS_MAIN }
     public record Finding(Kind kind, String source, String reason) {}
-    public enum Mode { REWRITE, LOCK, INTERFACE_LOCK, SAVED_DATA }
+    public enum Mode { REWRITE, LOCK, INTERFACE_LOCK, SAVED_DATA, ROUTE }
     public enum Scope { UNKNOWN, DIMENSION, GLOBAL, MIXED }
     public record DataUse(String owner, Scope scope, String access, String tick, String refusal) {}
     public record Transform(String target, String origin, String hash, Mode mode, List<String> fields) {}
-    public record Verdict(Kind kind, List<Finding> findings, List<Transform> changes, String refusal, List<DataUse> data) {}
-    public record Report(String hash, Map<String, Verdict> mobs) {}
+    public record Verdict(Kind kind, List<Finding> findings, List<Transform> changes, String refusal, List<DataUse> data, boolean cooperative) {}
+    public record Report(String hash, Map<String, Verdict> mobs, Set<String> classes, Set<String> patched) {}
 
     // Dependencies affect dispatch too. Store results, never the open jars or instruction trees.
     private static final Map<List<String>, Map<String, Report>> CACHE = new ConcurrentHashMap<>();
@@ -60,6 +60,8 @@ public final class MobAnalysis {
     private final Set<String> dataTypes = new HashSet<>();
     private final Map<Finding, Finding> sharedFindings = new HashMap<>();
     private final Map<String, List<String>> mixins = new HashMap<>();
+    private final Map<String, Set<String>> vanillaTargets = new HashMap<>();
+    private final Set<String> escaping = new HashSet<>();
     private final Map<Transform, String> refusals = new HashMap<>();
     private static final Map<String, Set<String>> ACTIVE_MIXINS = new ConcurrentHashMap<>();
     private final UnaryOperator<String> intermediary;
@@ -143,6 +145,10 @@ public final class MobAnalysis {
                 for (Object target : targets) {
                     String owner = target instanceof org.objectweb.asm.Type t ? t.getInternalName() : target.toString().replace('.', '/');
                     if (!owner.startsWith(MINECRAFT)) mixins.computeIfAbsent(owner, k -> new ArrayList<>()).add(type);
+                    else if (header.methods.stream().anyMatch(method -> !method.name.startsWith("<")
+                            && (method.access & (ACC_ABSTRACT | ACC_NATIVE)) == 0)) {
+                        vanillaTargets.computeIfAbsent(hash, k -> new HashSet<>()).add(owner);
+                    }
                 }
             }
         }
@@ -166,12 +172,50 @@ public final class MobAnalysis {
                 mobs.get(owners.get(name)).put(name.replace('/', '.'), verdict);
             }
         }
+        Map<String, Set<String>> patched = new HashMap<>();
+        for (String origin : escaping) {
+            for (String target : vanillaTargets.getOrDefault(origin, Set.of())) {
+                if (!is(target, MOB)) continue;
+                patched.computeIfAbsent(origin, k -> new HashSet<>()).add(target.replace('/', '.'));
+                for (var types : mobs.values()) {
+                    for (var entry : types.entrySet()) {
+                        var verdict = entry.getValue();
+                        if (verdict.cooperative || !is(entry.getKey().replace('.', '/'), target)) continue;
+                        entry.setValue(new Verdict(verdict.kind, verdict.findings, verdict.changes,
+                                "inherited shared state", verdict.data, true));
+                    }
+                }
+            }
+        }
         Map<String, Report> result = new HashMap<>();
-        mobs.forEach((hash, types) -> result.put(hash, new Report(hash, Map.copyOf(types))));
+        Map<String, Set<String>> participants = new HashMap<>();
+        mobs.forEach((hash, types) -> {
+            if (types.values().stream().anyMatch(v -> v.cooperative || !v.changes.isEmpty())) participants.put(hash, new HashSet<>());
+        });
+        owners.forEach((name, hash) -> {
+            var group = participants.get(hash);
+            if (group != null) group.add(name.replace('/', '.'));
+        });
+        mobs.forEach((hash, types) -> result.put(hash, new Report(hash, Map.copyOf(types),
+                Set.copyOf(participants.getOrDefault(hash, Set.of())), Set.copyOf(patched.getOrDefault(hash, Set.of())))));
         return Map.copyOf(result);
     }
 
-    private Transform transform(String name, Mode mode, List<String> fields) {
+    void escapingState(String owner) { escaping.add(owners.get(owner)); }
+
+    boolean closedGuard(ClassNode owner, List<String> fields) throws IOException {
+        var mode = (owner.access & ACC_INTERFACE) != 0 ? Mode.INTERFACE_LOCK : Mode.LOCK;
+        var change = transform(owner.name, mode, fields);
+        if (!refusals.containsKey(change)) {
+            var proof = MobStateLock.prove(owner, fields);
+            String refusal = proof.refusal();
+            if (refusal == null && !closedKeys(owner, fields, proof)) refusal = "external map access or key callback";
+            refusals.put(change, refusal);
+        }
+        return refusals.get(change) == null;
+    }
+
+    Transform transform(String name, Mode mode, List<String> fields) {
         String origin = owners.get(name);
         var parents = containers.getOrDefault(origin, Set.of());
         String state = parents.size() == 1 ? parents.iterator().next() : origin;
@@ -200,14 +244,20 @@ public final class MobAnalysis {
     }
 
     Verdict verdict(ClassNode actor, Kind kind, List<Finding> findings, Set<String> changed, List<DataUse> data) throws IOException {
+        var direct = closed(actor, kind, findings, changed, data);
+        if (kind == Kind.CLEAN || !direct.changes.isEmpty()) return direct;
+        return new MobEffects(this, actor).plan(direct, changed);
+    }
+
+    private Verdict closed(ClassNode actor, Kind kind, List<Finding> findings, Set<String> changed, List<DataUse> data) throws IOException {
         if (kind == Kind.CLEAN || findings.stream().anyMatch(f -> f.kind == Kind.UNKNOWN
                 || f.kind == Kind.NEEDS_MAIN && !f.reason.startsWith("mod SavedData "))) {
-            return new Verdict(kind, findings, List.of(), null, data);
+            return new Verdict(kind, findings, List.of(), null, data, false);
         }
         var changes = new ArrayList<Transform>();
         for (var use : data) {
             if (use.refusal != null || !sameJar(actor.name, use.owner) || mixins(use.owner).iterator().hasNext()) {
-                return new Verdict(kind, findings, List.of(), use.refusal == null ? "foreign data or mixin" : use.refusal, data);
+                return new Verdict(kind, findings, List.of(), use.refusal == null ? "foreign data or mixin" : use.refusal, data, false);
             }
             changes.add(transform(use.owner, Mode.SAVED_DATA, List.of()));
         }
@@ -219,25 +269,18 @@ public final class MobAnalysis {
         for (var entry : grouped.entrySet()) {
             var owner = own(entry.getKey());
             if (owner == null || !sameJar(actor.name, owner.name) || mixins(owner.name).iterator().hasNext()) {
-                return new Verdict(kind, findings, List.of(), "foreign state or mixin", data);
+                return new Verdict(kind, findings, List.of(), "foreign state or mixin", data, false);
             }
             var fields = List.copyOf(entry.getValue());
             var mode = owner == actor && MobRewrite.canApply(owner, fields) ? Mode.REWRITE
                     : (owner.access & ACC_INTERFACE) != 0 ? Mode.INTERFACE_LOCK : Mode.LOCK;
             var change = transform(owner.name, mode, fields);
-            if (mode != Mode.REWRITE) {
-                if (!refusals.containsKey(change)) {
-                    var proof = MobStateLock.prove(owner, fields);
-                    String refusal = proof.refusal();
-                    if (refusal == null && !closedKeys(owner, fields, proof)) refusal = "external map access or key callback";
-                    refusals.put(change, refusal);
-                }
-                String refusal = refusals.get(change);
-                if (refusal != null) return new Verdict(kind, findings, List.of(), refusal + ": " + fields.getFirst(), data);
+            if (mode != Mode.REWRITE && !closedGuard(owner, fields)) {
+                return new Verdict(kind, findings, List.of(), refusals.get(change) + ": " + fields.getFirst(), data, false);
             }
             changes.add(change);
         }
-        return new Verdict(kind, findings, List.copyOf(changes), null, data);
+        return new Verdict(kind, findings, List.copyOf(changes), null, data, false);
     }
  
     // A WeakHashMap calls equals/hashCode, even on get. Entity's implementations read only getId.

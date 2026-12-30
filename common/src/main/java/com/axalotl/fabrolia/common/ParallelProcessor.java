@@ -566,7 +566,8 @@ public final class ParallelProcessor {
     private static boolean requiresMainThreadTree(Entity entity) {
         if ((entity instanceof WitherBoss || entity instanceof EnderDragon) && !MobTurn.owns(entity)
                 || entity instanceof ServerPlayer
-                || (immutableTypeFlags(entity) & SYNC_API_UNSUPPORTED) != 0) return true;
+                || (immutableTypeFlags(entity) & SYNC_API_UNSUPPORTED) != 0
+                || MobAdmission.current().hasQuarantine() && MobAdmission.current().quarantined(EntityType.getKey(entity.getType()))) return true;
         for (Entity passenger : entity.getPassengers()) {
             if (requiresMainThreadTree(passenger)) return true;
         }
@@ -577,7 +578,8 @@ public final class ParallelProcessor {
     public static boolean requiresMainThreadBesidesPlayers(Entity entity) {
         if (entity instanceof WitherBoss || entity instanceof EnderDragon
                 || (!(entity instanceof ServerPlayer)
-                    && (immutableTypeFlags(entity) & SYNC_API_UNSUPPORTED) != 0)) return true;
+                    && (immutableTypeFlags(entity) & SYNC_API_UNSUPPORTED) != 0)
+                || MobAdmission.current().hasQuarantine() && MobAdmission.current().quarantined(EntityType.getKey(entity.getType()))) return true;
         for (Entity passenger : entity.getPassengers()) {
             if (requiresMainThreadBesidesPlayers(passenger)) return true;
         }

@@ -31,11 +31,13 @@ public final class NeoForgeMobCompiler implements IMixinConfigPlugin {
                     .map(info -> info.getFile().getFilePath()).distinct()
                     .filter(file -> file.getFileSystem() == FileSystems.getDefault() && Files.isRegularFile(file)
                             && file.getFileName().toString().endsWith(".jar")).toList();
+            var changes = new HashMap<String, MobAnalysis.Transform>();
             for (var report : MobAnalysis.scanPack(jars, name -> name).values()) {
                 for (var verdict : report.mobs().values()) {
-                    for (var change : verdict.changes()) plans.put(change.target(), node -> MobRewrite.apply(node, change));
+                    for (var change : verdict.changes()) changes.merge(change.target(), change, MobRewrite::combine);
                 }
             }
+            changes.forEach((name, change) -> plans.put(name, node -> MobRewrite.apply(node, change)));
             MobClassProcessor.install(plans);
         } catch (IOException | IllegalArgumentException failure) {
             LoggerFactory.getLogger(NeoForgeMobCompiler.class).warn("Cannot select mob rewrites; affected types stay on Main", failure);

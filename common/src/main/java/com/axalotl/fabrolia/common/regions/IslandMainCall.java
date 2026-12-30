@@ -67,6 +67,13 @@ public final class IslandMainCall {
         return unanswered.get();
     }
 
+    public static <T> T exact(String label, Supplier<T> body) {
+        if (!(Thread.currentThread() instanceof RegionWorkerThread worker)) return body.get();
+        var outcome = parkedNow(worker, label, body, IslandCommands.ModCall.EXACT);
+        if (outcome == null) throw new IllegalStateException("No mod coordinator for " + label);
+        return outcome.get();
+    }
+
     public static void run(String label, Runnable vanillaCall) {
         call(label, () -> {
             vanillaCall.run();

@@ -2,6 +2,7 @@ package com.axalotl.fabrolia.common.regions;
 
 import com.axalotl.fabrolia.api.fastutil.Long2ObjectConcurrentHashMap;
 import com.axalotl.fabrolia.common.ParallelProcessor;
+import com.axalotl.fabrolia.common.compat.mobs.MobAdmission;
 import com.axalotl.fabrolia.common.config.FabroliaConfig;
 import com.axalotl.fabrolia.common.mixin.world.ServerLevelEntityManagerAccessor;
 import com.axalotl.fabrolia.common.utils.SpawnFutureTaker;
@@ -3351,7 +3352,8 @@ public final class RegionizedServer {
 
         private boolean vanillaTree(Entity entity) {
             if (!entity.getClass().getName().startsWith("net.minecraft.")
-                    || !EntityType.getKey(entity.getType()).getNamespace().equals("minecraft")) return false;
+                    || !EntityType.getKey(entity.getType()).getNamespace().equals("minecraft")
+                    || MobAdmission.current().patched(entity.getClass())) return false;
             for (Entity rider : entity.getPassengers()) if (!vanillaTree(rider)) return false;
             return true;
         }
@@ -3586,8 +3588,19 @@ public final class RegionizedServer {
 
     private void tickOne(Region region, Entity e, ServerLevel lvl, TickRateManager trm,
                          LongPredicate readTickingRange, EntityChunkGate gate) {
-        RegionScheduler.runSuccessBodyIfHealthy(
-                () -> tickOneAdmitted(region, e, lvl, trm, readTickingRange, gate));
+        RegionScheduler.runSuccessBodyIfHealthy(() -> {
+            if (e != null && (e instanceof Mob || e.isVehicle()) && asyncActive
+                    && Thread.currentThread() instanceof RegionWorkerThread && !MobTurn.owns(e)) {
+                var work = ModMobTurn.work(e);
+                if (work != null && IslandCommands.exclusiveCoordinatorIsland(lvl) == region.domain.owner
+                        && region.domain.owner != null) {
+                    ModMobTurn.run(this, region.domain.owner, work,
+                            () -> tickOneAdmitted(region, e, lvl, trm, readTickingRange, gate));
+                    return;
+                }
+            }
+            tickOneAdmitted(region, e, lvl, trm, readTickingRange, gate);
+        });
     }
 
     private boolean fabrolia$fishingOwnerIsRemote(Region region, ServerPlayer owner) {
@@ -3772,6 +3785,9 @@ public final class RegionizedServer {
         if (e.isRemoved()) {
             dropFromRegion(region, e);
             return;
+        }
+        if (Thread.currentThread() instanceof RegionWorkerThread worker && worker.modMob != null) {
+            worker.modMob.turns().increment();
         }
         ParallelProcessor.tickEntity(lvl, e, true);
     }

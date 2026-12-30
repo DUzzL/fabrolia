@@ -6,6 +6,7 @@ import com.axalotl.fabrolia.common.regions.ConsoleCommandFenceScope;
 import com.axalotl.fabrolia.common.regions.IslandCommands;
 import com.axalotl.fabrolia.common.regions.IslandMainCall;
 import com.axalotl.fabrolia.common.regions.IslandModCommands;
+import com.axalotl.fabrolia.common.regions.ModMobTurn;
 import com.axalotl.fabrolia.common.regions.PlayerCommandFenceScope;
 import com.axalotl.fabrolia.common.regions.RconCommandFenceScope;
 import com.axalotl.fabrolia.common.regions.RegionMainBlockingWaitGuard;
@@ -53,6 +54,10 @@ public abstract class CommandsMixin {
     private void fabrolia$fenceMainCommands(CommandSourceStack source, String command,
                                             Operation<Void> original) {
         MinecraftServer server = source.getServer();
+        if (ModMobTurn.route(null)) {
+            IslandMainCall.exact("mob command", () -> original.call(source, command));
+            return;
+        }
         if (fabrolia$isForeignCommand(server)) {
             fabrolia$runForeignCommand(server,
                     () -> ((Commands) (Object) this).performPrefixedCommand(source, command));
@@ -132,6 +137,10 @@ public abstract class CommandsMixin {
             CommandSourceStack source, ParseBox.Result parsed, String command,
             Operation<Void> original) {
         MinecraftServer server = source.getServer();
+        if (ModMobTurn.route(null)) {
+            IslandMainCall.exact("mob command", () -> original.call(source, parsed, command));
+            return;
+        }
         if (fabrolia$isForeignCommand(server)) {
             fabrolia$runForeignCommand(server,
                     () -> Commands.performCommand(source, parsed, command));

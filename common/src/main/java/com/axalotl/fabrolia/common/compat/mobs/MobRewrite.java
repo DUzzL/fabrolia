@@ -9,6 +9,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
 
 import static org.objectweb.asm.Opcodes.*;
@@ -28,8 +29,20 @@ public final class MobRewrite {
 
     private MobRewrite() {}
 
+    public static Transform combine(Transform first, Transform second) {
+        if (first.mode() != MobAnalysis.Mode.ROUTE) return first;
+        if (second.mode() != MobAnalysis.Mode.ROUTE) return second;
+        if (first.equals(second)) return first;
+        var union = new TreeSet<>(first.fields());
+        union.addAll(second.fields());
+        return new Transform(first.target(), first.origin(), first.hash(), first.mode(), List.copyOf(union));
+    }
+
     static boolean applied(Transform change) {
-        return change.equals(APPLIED.get(change.target()));
+        var receipt = APPLIED.get(change.target());
+        return change.equals(receipt) || change.mode() == MobAnalysis.Mode.ROUTE && receipt != null
+                && receipt.mode() == change.mode() && receipt.origin().equals(change.origin())
+                && receipt.fields().containsAll(change.fields());
     }
 
     static boolean canApply(ClassNode node, List<String> fields) {
@@ -38,7 +51,9 @@ public final class MobRewrite {
 
     public static boolean apply(ClassNode node, Transform change) {
         if (!node.name.replace('/', '.').equals(change.target())) return false;
-        if (change.mode() == MobAnalysis.Mode.REWRITE) {
+        if (change.mode() == MobAnalysis.Mode.ROUTE) {
+            if (!MobEffects.apply(node, change.fields())) return false;
+        } else if (change.mode() == MobAnalysis.Mode.REWRITE) {
             var edits = new ArrayList<Runnable>();
             if (!plan(node, change.fields(), edits)) return false;
             edits.forEach(Runnable::run);

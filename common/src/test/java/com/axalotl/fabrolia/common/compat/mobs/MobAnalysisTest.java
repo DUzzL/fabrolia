@@ -98,7 +98,8 @@ class MobAnalysisTest {
         assertEquals(CHECK_THEN_ACT, verdict.kind());
         assertEquals(Set.of(COLLECTIONS, SCRATCH_ONLY), verdict.findings().stream()
                 .map(MobAnalysis.Finding::kind).collect(Collectors.toSet()));
-        assertTrue(verdict.changes().isEmpty(), "an escaped map reference cannot be transparently wrapped");
+        assertTrue(verdict.cooperative() || verdict.changes().stream().allMatch(t -> t.mode() == MobAnalysis.Mode.ROUTE),
+                "an escaped map reference cannot be transparently wrapped");
     }
 
     private interface Tracker {
@@ -183,10 +184,10 @@ class MobAnalysisTest {
         var policy = new MobAdmission(true, Set.of("pond:koi"), Map.of(origin, report));
         assertTrue(policy.admits(Local.class, id));
         assertFalse(policy.admits(Local.class, other));
-        assertFalse(policy.admits(Commands.class, Identifier.parse("pond:piranha")));
+        assertTrue(policy.admits(Commands.class, Identifier.parse("pond:piranha")));
         String status = policy.byMod().get("pond");
-        assertTrue(status.contains("1/3 islands") && status.contains("2 Main"));
-        assertTrue(status.contains("1 excluded") && status.contains("1 server task or wait"));
+        assertTrue(status.contains("2/3 islands") && status.contains("1 Main"));
+        assertTrue(status.contains("1 excluded") && status.contains("1 whole"));
         assertFalse(new MobAdmission(false, Set.of(), Map.of(origin, report)).admits(Local.class, id));
         assertFalse(new MobAdmission(true, Set.of("pond:*"), Map.of(origin, report)).admits(Local.class, id));
         assertFalse(new MobAdmission(true, Set.of(), Map.of("file:/shadow.jar", report)).admits(Local.class, id));

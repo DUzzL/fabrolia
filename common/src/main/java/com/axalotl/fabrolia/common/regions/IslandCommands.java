@@ -51,6 +51,7 @@ public final class IslandCommands {
     enum ModCall {
         /** Complete in itself. */
         ALONE,
+        EXACT,
         /** Cross-island look: Main holds a lease until the follow-up change. */
         LOOK,
         /** Follow-up change: runs only while Main still holds the lease from {@link #LOOK}. */
@@ -415,7 +416,7 @@ public final class IslandCommands {
         Invocation inv = new Invocation("mod_call", owner.id, label);
         inv.observesPlayers = 2;
         inv.movesPlayers = 2;
-        inv.returnable = true;
+        inv.returnable = kind != ModCall.EXACT;
         inv.modCall = kind;
         inv.wantsLease = kind == ModCall.LOOK || System.nanoTime() - owner.modCallEnd < LEASE_IDLE_NANOS;
         try {
@@ -505,6 +506,7 @@ public final class IslandCommands {
     private static boolean parkForMain(RegionizedServer rs, IslandRegistry.PIsland owner,
                                        Invocation inv, BooleanSupplier body, String lane) {
         CommandState.beforeIslandPark();
+        ModMobTurn.request();
         PlayerTickOrder.noteRouted(owner, inv);
         inv.scheduledSlice = IslandScheduledTicks.CURRENT_SLICE.get();
         LockCircle.Watch locks = inv.returnable ? new LockCircle.Watch() : null;
@@ -1444,6 +1446,7 @@ public final class IslandCommands {
         IslandRegistry.PIsland outerRoutedOwner = IslandBlockEvents.enterRoutedBody(routedOwner);
         var packet = MainPacketBlockCorrections.suspend();
         var outerSlice = IslandScheduledTicks.CURRENT_SLICE.get();
+        var outerMob = ModMobTurn.borrow(rc.waiter);
         try {
             IslandScheduledTicks.CURRENT_SLICE.set(rc.inv.scheduledSlice);
             rc.inv.result = IslandClock.callWithRoutedOwnerTime(rc.ownerTime, rc.beforeTick, rc.body) ? 1 : 0;
@@ -1453,6 +1456,7 @@ public final class IslandCommands {
             RegionScheduler.throwWorkerFailureIfAny();
             FailStops.<RuntimeException>rethrow(failure);
         } finally {
+            ModMobTurn.restore(outerMob);
             IslandScheduledTicks.CURRENT_SLICE.set(outerSlice);
             MainPacketBlockCorrections.restore(packet);
             IslandBlockEvents.exitRoutedBody(outerRoutedOwner);
@@ -2003,6 +2007,7 @@ public final class IslandCommands {
         var server = RegionScheduler.getServer();
         if (server == null || !server.isSameThread()) return 0;
         SharedTurn.giveWay();
+        ModMobTurn.checkStall();
         Object wait = ForeignMainWork.enterWait();
         try {
             return pumpChunkExecutors(server.getAllLevels(), System.nanoTime());

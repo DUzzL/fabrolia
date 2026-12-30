@@ -1,5 +1,6 @@
 package com.axalotl.fabrolia.common.regions;
 
+import com.axalotl.fabrolia.common.compat.mobs.MobAdmission;
 import com.axalotl.fabrolia.common.config.FabroliaConfig;
 import it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet;
 import net.minecraft.world.entity.player.Player;
@@ -87,6 +88,7 @@ public final class RegionWorkerThread extends Thread {
 
     /** Only set while running the parallel prefix of a mob turn. */
     MobTurn mobTurn;
+    volatile MobAdmission.Work modMob;
     CrowdRandom crowdRandom;
 
     CrowdRandom enterVisit(CrowdRandom.Phase phase, int rank) {

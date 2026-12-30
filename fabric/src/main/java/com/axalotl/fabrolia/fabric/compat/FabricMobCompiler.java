@@ -67,7 +67,7 @@ public final class FabricMobCompiler {
             for (var report : MobAnalysis.scanPack(paths(), FabricMobCompiler::mapped).values()) {
                 for (var verdict : report.mobs().values()) {
                     for (var change : verdict.changes()) {
-                        if (!launcher.isClassLoaded(change.target())) plans.put(change.target(), change);
+                        if (!launcher.isClassLoaded(change.target())) plans.merge(change.target(), change, MobRewrite::combine);
                     }
                 }
             }
