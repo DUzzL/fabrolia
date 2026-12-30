@@ -281,6 +281,7 @@ public final class MainClock {
 
     /** Physical Main, at {@code tickServer} start: computes the lead-wait bound for after this tick. */
     public static void noteTickStart(MinecraftServer server) {
+        ModMobTurn.checkStall();
         leadBound = leadBound(Util.getNanos(), server.getNextTickTime(),
                 server.tickRateManager().nanosecondsPerTick(), leadBound, leadBoundReached);
         leadBoundReached = false;

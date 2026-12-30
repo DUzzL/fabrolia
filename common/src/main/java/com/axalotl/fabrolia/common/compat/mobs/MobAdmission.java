@@ -40,9 +40,11 @@ public final class MobAdmission {
         this.origins = Map.copyOf(origins);
         var targets = new java.util.HashSet<String>();
         for (var report : origins.values()) {
-            if (report.patched().isEmpty()) continue;
             targets.addAll(report.patched());
-            callbacks.addAll(report.classes());
+            if (!report.patched().isEmpty() || report.mobs().values().stream().anyMatch(MobAnalysis.Verdict::cooperative)) {
+                participating.add(report.hash());
+                callbacks.addAll(report.classes());
+            }
         }
         this.patched = Set.copyOf(targets);
     }
@@ -67,8 +69,11 @@ public final class MobAdmission {
     public static MobAdmission current() { return active; }
     public boolean patched(Class<?> type) { return !patched.isEmpty() && patched.contains(type.getName()); }
     public boolean hasQuarantine() { return !quarantined.isEmpty(); }
-    public boolean quarantined(Identifier id) { return quarantined.contains(id.getNamespace()); }
-    public boolean quarantine(Identifier id) { return quarantined.add(id.getNamespace()); }
+    public boolean quarantined(Identifier id) { return !quarantined.isEmpty() && quarantined.contains(key(id)); }
+    public boolean quarantine(Identifier id) { return quarantined.add(key(id)); }
+    private static String key(Identifier id) {
+        return id.getNamespace().equals("minecraft") ? id.toString() : id.getNamespace();
+    }
     public boolean guards(String source) {
         if (callbacks.isEmpty()) return false;
         if (source.endsWith("Event.Pre") || source.endsWith("Event.Post")) return true;

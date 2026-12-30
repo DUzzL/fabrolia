@@ -36,13 +36,20 @@ final class MobEffects {
             if (finding.kind() == Kind.UNKNOWN) opaque = true;
             if (finding.kind() != Kind.NEEDS_MAIN) continue;
             var reason = finding.reason();
-            if (reason.startsWith("remote entity field ")) {
+            boolean world = reason.startsWith("shared world state ");
+            if (world || reason.startsWith("remote entity field ")) {
                 String source = finding.source();
                 int split = source.indexOf('.');
                 var owner = jar.own(source.substring(0, split));
                 String member = source.substring(split + 1);
-                select(owner, method(owner, member.substring(0, member.indexOf('(')), member.substring(member.indexOf('('))), true);
-            } else if (reason.startsWith("shared world state ") || reason.startsWith("thread, executor")) {
+                if (world) {
+                    opaque = true;
+                    var operation = method(owner, member.substring(0, member.indexOf('(')), member.substring(member.indexOf('(')));
+                    if (operation != null && readsLevel(operation)) select(owner, operation, false);
+                } else {
+                    select(owner, method(owner, member.substring(0, member.indexOf('(')), member.substring(member.indexOf('('))), true);
+                }
+            } else if (reason.startsWith("thread, executor")) {
                 opaque = true;
             } else if (!reason.startsWith("mod SavedData ") && !reason.contains("Command")) {
                 opaque = true;
@@ -58,6 +65,22 @@ final class MobEffects {
                 }
                 for (var method : owner.methods) {
                     if ((method.access & ACC_STATIC) == 0 && !method.name.startsWith("<")) select(owner, method, false);
+                }
+                for (var finding : result.findings()) {
+                    if (!finding.reason().equals("mod SavedData " + owner.name)) continue;
+                    String site = finding.source();
+                    int dot = site.indexOf('.'), descriptor = site.indexOf('(');
+                    var caller = jar.own(site.substring(0, dot));
+                    if (caller == owner) continue;
+                    var operation = method(caller, site.substring(dot + 1, descriptor), site.substring(descriptor));
+                    int uses = 0;
+                    for (var op : operation.instructions) {
+                        if (op instanceof MethodInsnNode call && call.owner.equals(owner.name)
+                                && op.getOpcode() == INVOKEVIRTUAL && ++uses == 2) {
+                            select(caller, operation, false);
+                            break;
+                        }
+                    }
                 }
             }
             for (var field : changed) {
@@ -89,10 +112,18 @@ final class MobEffects {
             }
         }
         for (var entry : operations.entrySet()) {
-            var methods = entry.getValue().stream().filter(k -> !opaque || k.startsWith("@")).toList();
+            var methods = entry.getValue().stream().filter(k -> !opaque || k.startsWith("@") || k.startsWith("!")).toList();
             if (!methods.isEmpty()) transforms.add(jar.transform(entry.getKey(), Mode.ROUTE, methods));
         }
         return new Verdict(result.kind(), result.findings(), List.copyOf(transforms), result.refusal(), result.data(), opaque);
+    }
+
+    private boolean readsLevel(MethodNode method) throws IOException {
+        for (var op : method.instructions) {
+            if (op instanceof FieldInsnNode f && op.getOpcode() == GETSTATIC && f.desc.startsWith("L")
+                    && jar.is(Type.getType(f.desc).getInternalName(), MINECRAFT + "world/level/Level")) return true;
+        }
+        return false;
     }
 
     private void select(ClassNode owner, MethodNode method, boolean remote) throws IOException {
@@ -119,21 +150,24 @@ final class MobEffects {
                 }
             }
         }
-        operations.computeIfAbsent(owner.name, key -> new TreeSet<>()).add((remote ? "@" : "") + method.name + method.desc);
+        String scope = remote ? "@" : readsLevel(method) ? "!" : "";
+        operations.computeIfAbsent(owner.name, key -> new TreeSet<>()).add(scope + method.name + method.desc);
     }
 
     static boolean apply(ClassNode owner, List<String> signatures) {
         var methods = new ArrayList<MethodNode>();
         for (String key : signatures) {
             int split = key.indexOf('(');
-            var method = method(owner, key.substring(key.startsWith("@") ? 1 : 0, split), key.substring(split));
+            var method = method(owner, key.substring(key.startsWith("@") || key.startsWith("!") ? 1 : 0, split), key.substring(split));
             if (method == null || (method.access & (ACC_NATIVE | ACC_ABSTRACT | ACC_SYNCHRONIZED)) != 0) return false;
             methods.add(method);
         }
         for (int i = 0; i < methods.size(); i++) {
             var method = methods.get(i);
             boolean remote = signatures.get(i).startsWith("@");
-            if (!remote || !signatures.contains(method.name + method.desc)) intercept(owner, method, remote);
+            if (!remote || !signatures.contains(method.name + method.desc) && !signatures.contains("!" + method.name + method.desc)) {
+                intercept(owner, method, remote);
+            }
         }
         return true;
     }
@@ -145,7 +179,7 @@ final class MobEffects {
         var local = new LabelNode();
         if (remote && instance) code.add(new VarInsnNode(ALOAD, 0));
         else code.add(new InsnNode(ACONST_NULL));
-        code.add(new MethodInsnNode(INVOKESTATIC, TURN, "route", "(Ljava/lang/Object;)Z"));
+        code.add(new MethodInsnNode(INVOKESTATIC, TURN, "operation", "(Ljava/lang/Object;)Z"));
         code.add(new JumpInsnNode(IFEQ, local));
         code.add(new LdcInsnNode(new Handle(instance ? H_INVOKESPECIAL : H_INVOKESTATIC,
                 owner.name, method.name, method.desc, false)));

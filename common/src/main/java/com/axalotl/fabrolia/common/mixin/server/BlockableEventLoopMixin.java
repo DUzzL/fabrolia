@@ -1,6 +1,7 @@
 package com.axalotl.fabrolia.common.mixin.server;
 
 import com.axalotl.fabrolia.common.regions.IslandServerTasks;
+import com.axalotl.fabrolia.common.regions.ModMobTurn;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import net.minecraft.util.thread.BlockableEventLoop;
@@ -40,10 +41,10 @@ public abstract class BlockableEventLoopMixin {
         return CompletableFuture.completedFuture(null);
     }
 
-    /** Include CompletableFuture continuations; a plain task runs on Main, later. */
+    /** An opaque caller can join its own future after execute, not just a CompletableFuture continuation. */
     @WrapMethod(method = "execute(Ljava/lang/Runnable;)V")
     private void fabrolia$execute(Runnable task, Operation<Void> original) {
-        if (IslandServerTasks.isAwaited(task) && IslandServerTasks.runHere(this)) {
+        if ((ModMobTurn.cooperative() || IslandServerTasks.isAwaited(task)) && IslandServerTasks.runHere(this)) {
             IslandServerTasks.run(task);
         } else {
             original.call(task);

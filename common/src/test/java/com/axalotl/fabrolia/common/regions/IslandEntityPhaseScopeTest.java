@@ -1237,6 +1237,7 @@ class IslandEntityPhaseScopeTest {
         static VisitProbe at(int id, Region region, int chunkX, List<Object> trace) throws Exception {
             VisitProbe probe = (VisitProbe) unsafe().allocateInstance(VisitProbe.class);
             probe.place = new AtomicReference<>();
+            TestUnsafe.setUnchecked(Entity.class, probe, "passengers", ImmutableList.of());
             TestUnsafe.setUnchecked(Entity.class, probe, "chunkPosition", new ChunkPos(chunkX, 0));
             probe.setId(id);
             probe.key = region.gridKey;

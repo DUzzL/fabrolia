@@ -27,8 +27,9 @@ public final class ModMobTurn {
         Work result = null;
         if (entity instanceof Mob) {
             var id = EntityType.getKey(entity.getType());
-            if (!id.getNamespace().equals("minecraft") || MobAdmission.current().patched(entity.getClass())) {
-                var work = MobAdmission.current().work(entity.getClass(), id);
+            var admission = MobAdmission.current();
+            if ((!id.getNamespace().equals("minecraft") || admission.patched(entity.getClass())) && !admission.quarantined(id)) {
+                var work = admission.work(entity.getClass(), id);
                 if (work.way() == Way.COOPERATIVE) return work;
                 if (work.way() != Way.MAIN) result = work;
             }
@@ -43,10 +44,24 @@ public final class ModMobTurn {
     }
 
     static void run(RegionizedServer runtime, IslandRegistry.PIsland owner, Work work, Runnable body) {
-        var worker = (RegionWorkerThread) Thread.currentThread();
+        if (!(Thread.currentThread() instanceof RegionWorkerThread worker)) {
+            Work outer = CONTINUATION.get();
+            if (outer == null || !IslandCommands.fenceWindowHeld()) throw new IllegalStateException("No borrowed mod turn");
+            CONTINUATION.set(work);
+            try {
+                body.run();
+            } finally {
+                restore(outer);
+            }
+            return;
+        }
         Work previous = worker.modMob;
         boolean locked = work.way() == Way.COOPERATIVE && HOLDER.get() != worker;
-        if (locked) acquire(runtime, owner, worker);
+        if (locked && !acquire(runtime, owner, worker, work)) {
+            // No mob method has started. The venue check in the body now hands this tick to Main.
+            body.run();
+            return;
+        }
         worker.modMob = work;
         try {
             body.run();
@@ -59,7 +74,7 @@ public final class ModMobTurn {
         }
     }
 
-    private static void acquire(RegionizedServer runtime, IslandRegistry.PIsland owner, RegionWorkerThread worker) {
+    private static boolean acquire(RegionizedServer runtime, IslandRegistry.PIsland owner, RegionWorkerThread worker, Work work) {
         if (!HOLDER.compareAndSet(null, worker)) {
             IslandCommands.endLeaseAtUnitEnd(runtime, owner);
             while (true) {
@@ -69,9 +84,11 @@ public final class ModMobTurn {
                 RegionScheduler.throwWorkerFailureIfAny();
                 if (!RegionScheduler.poolRunning()) throw new IllegalStateException("Stopped while waiting for a mod turn");
                 checkStall();
+                if (MobAdmission.current().quarantined(work.id())) return false;
             }
         }
         progress = System.nanoTime();
+        return true;
     }
 
     static void checkStall() {
@@ -110,8 +127,31 @@ public final class ModMobTurn {
         return Thread.currentThread() instanceof RegionWorkerThread worker ? worker.modMob : CONTINUATION.get();
     }
 
+    /** Main obtains the turn by quiescing the holders. The fence pump serves a holder's requests first. */
+    public static boolean mainAccess(String source) {
+        if (!MobAdmission.current().guards(source) || !RegionScheduler.asyncLive()
+                || !RegionalPlayerEntityTicksV2.isPhysicalServerThread(RegionScheduler.getServer())
+                || IslandCommands.globalFenceTransitionInProgress() || IslandCommands.fenceWindowHeld()
+                || CommandState.mainWindowHeld()) return false;
+        return IslandCommands.quiesceAllExcept(null);
+    }
+
+    public static boolean cooperative() {
+        return Thread.currentThread() instanceof RegionWorkerThread worker && worker == HOLDER.get();
+    }
+
     public static boolean route(Object target) {
         return Thread.currentThread() instanceof RegionWorkerThread worker && worker.modMob != null
+                && (target == null || target instanceof Entity entity && ForeignEntityEffects.isForeign(entity));
+    }
+
+    /** Events such as a player's interaction can enter the same method outside a mob tick. */
+    public static boolean operation(Object target) {
+        if (!(Thread.currentThread() instanceof RegionWorkerThread worker)) return false;
+        if (worker.modMob != null) return route(target);
+        if (worker.mobTurn != null) MobTurn.gate("mod state");
+        var island = IslandMainCall.runningIsland();
+        return island != null && IslandCommands.exclusiveCoordinatorIsland(island.domainLevel()) == island
                 && (target == null || target instanceof Entity entity && ForeignEntityEffects.isForeign(entity));
     }
 

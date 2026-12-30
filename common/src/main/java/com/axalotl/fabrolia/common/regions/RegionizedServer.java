@@ -3675,6 +3675,10 @@ public final class RegionizedServer {
         if (keyed instanceof ParallelProcessor.TickGuard tg && tg.fabrolia$isPortalPending()) return;
         boolean directPlayer = e instanceof ServerPlayer;
         boolean containsPlayerTick = ParallelProcessor.containsServerPlayerTick(e);
+        if (MobAdmission.current().hasQuarantine() && MobAdmission.current().quarantined(EntityType.getKey(e.getType()))) {
+            RegionScheduler.queueMainSyncFencedTick(e, () -> fabrolia$admitFencedTick(e, lvl), null);
+            return;
+        }
         // Memoize ticket-view eligibility per chunk so entities in the same chunk agree.
         if (!directPlayer && !gate.permits(packed, curKey, readTickingRange)) {
             // Vanilla runs checkDespawn before the range gate; only the tick is range-gated. Without it far mobs

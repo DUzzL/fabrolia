@@ -98,8 +98,7 @@ class MobAnalysisTest {
         assertEquals(CHECK_THEN_ACT, verdict.kind());
         assertEquals(Set.of(COLLECTIONS, SCRATCH_ONLY), verdict.findings().stream()
                 .map(MobAnalysis.Finding::kind).collect(Collectors.toSet()));
-        assertTrue(verdict.cooperative() || verdict.changes().stream().allMatch(t -> t.mode() == MobAnalysis.Mode.ROUTE),
-                "an escaped map reference cannot be transparently wrapped");
+        assertTrue(verdict.cooperative(), "moving a getter to Main would still expose the mutable map");
     }
 
     private interface Tracker {
@@ -188,6 +187,11 @@ class MobAnalysisTest {
         String status = policy.byMod().get("pond");
         assertTrue(status.contains("2/3 islands") && status.contains("1 Main"));
         assertTrue(status.contains("1 excluded") && status.contains("1 whole"));
+        assertTrue(policy.quarantine(Identifier.parse("pond:piranha")));
+        assertFalse(policy.admits(Local.class, id));
+        assertTrue(new MobAdmission(true, Set.of(), Map.of(origin, report)).admits(Local.class, id));
+        assertTrue(policy.quarantine(Identifier.parse("minecraft:parrot")));
+        assertFalse(policy.quarantined(Identifier.parse("minecraft:player")));
         assertFalse(new MobAdmission(false, Set.of(), Map.of(origin, report)).admits(Local.class, id));
         assertFalse(new MobAdmission(true, Set.of("pond:*"), Map.of(origin, report)).admits(Local.class, id));
         assertFalse(new MobAdmission(true, Set.of(), Map.of("file:/shadow.jar", report)).admits(Local.class, id));

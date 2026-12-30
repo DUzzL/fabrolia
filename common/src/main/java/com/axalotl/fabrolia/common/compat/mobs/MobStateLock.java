@@ -1,5 +1,7 @@
 package com.axalotl.fabrolia.common.compat.mobs;
 
+import com.axalotl.fabrolia.common.regions.IslandCommands;
+import com.axalotl.fabrolia.common.regions.ModMobTurn;
 import net.minecraft.world.level.saveddata.SavedData;
 import net.minecraft.world.level.saveddata.SavedDataType;
 import org.objectweb.asm.ConstantDynamic;
@@ -50,7 +52,12 @@ public final class MobStateLock {
                                BiConsumer<SavedDataType<?>, Optional<SavedData>> encode) {
         var binding = value.isPresent() ? DATA.get(value.get().getClass()) : null;
         if (binding == null) {
-            encode.accept(key, value);
+            boolean acquired = value.isPresent() && ModMobTurn.mainAccess(value.get().getClass().getName());
+            try {
+                encode.accept(key, value);
+            } finally {
+                if (acquired) IslandCommands.releaseAllExcept();
+            }
             return;
         }
         if (binding.codec != key.codec()) throw new IllegalStateException("Unanalysed codec for " + key.id());

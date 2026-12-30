@@ -84,6 +84,7 @@ import com.axalotl.fabrolia.common.regions.IslandChunkPassAccess;
 import com.axalotl.fabrolia.common.regions.IslandClock;
 import com.axalotl.fabrolia.common.regions.IslandFunctionScope;
 import com.axalotl.fabrolia.common.regions.IslandMainCall;
+import com.axalotl.fabrolia.common.regions.ModMobTurn;
 import com.axalotl.fabrolia.common.regions.IslandRegistry;
 import com.axalotl.fabrolia.common.regions.MainPacketBlockCorrections;
 import com.axalotl.fabrolia.common.regions.NaturalSpawnChunks;
@@ -595,6 +596,11 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
             }
         }
 
+        if (loadOrGenerate && ModMobTurn.cooperative()) {
+            cir.setReturnValue(IslandMainCall.exact("mob chunk load",
+                    () -> ((ServerChunkCache) (Object) this).getChunk(x, z, targetStatus, true)));
+            return;
+        }
         cir.setReturnValue(fabrolia$awaitMainThreadResult(
                 fabrolia$submitMainThreadRequest(x, z, targetStatus, loadOrGenerate),
                 pos, targetStatus, loadOrGenerate));

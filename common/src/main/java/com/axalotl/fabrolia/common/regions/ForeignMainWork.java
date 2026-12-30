@@ -1,7 +1,5 @@
 package com.axalotl.fabrolia.common.regions;
 
-import com.axalotl.fabrolia.common.compat.mobs.MobAdmission;
-
 import net.minecraft.core.BlockPos;
 import net.minecraft.network.protocol.common.custom.CustomPacketPayload;
 import net.minecraft.network.protocol.common.custom.DiscardedPayload;
@@ -233,13 +231,10 @@ public final class ForeignMainWork {
                 || IslandCommands.fenceWindowHeld()) return null;
         Window window = new Window(source, current, sender);
         current = window;
-        if (MobAdmission.current().guards(source.name) && !IslandCommands.globalFenceTransitionInProgress()
-                && !CommandState.mainWindowHeld()) {
-            try {
-                window.modFence = IslandCommands.quiesceAllExcept(null);
-            } catch (Throwable thrown) {
-                throw exitAfter(thrown, window);
-            }
+        try {
+            window.modFence = ModMobTurn.mainAccess(source.name);
+        } catch (Throwable thrown) {
+            throw exitAfter(thrown, window);
         }
         if (again) {
             source.runs++;
