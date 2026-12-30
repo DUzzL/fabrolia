@@ -16,6 +16,7 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.Pose;
 import net.minecraft.world.entity.item.ItemEntity;
+import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.entity.EntityInLevelCallback;
 import net.minecraft.world.phys.Vec3;
@@ -358,6 +359,92 @@ class NetherTransferAdmissionTest {
         }
     }
 
+    /** Vanilla ends a crossing in the tick it began in; at the boundary behind that tick the islands still run it. */
+    @Test
+    void theMainPartOfACrossingRunsBeforeTheNextTickStarts() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            fixture.pool.start();
+            try {
+                var ran = new java.util.concurrent.atomic.AtomicInteger();
+                fixture.queueMainPart(ran::incrementAndGet, 4 << 3);
+                assertTrue(fixture.arrival.tryClaimAutonomousWork());
+                NetherPortalTransfers.serviceMain(fixture.server);
+                assertEquals(0, ran.get(), "the destination runs its unit");
+                fixture.arrival.unitClaim.set(false);
+                assertFalse(NetherPortalTransfers.holdsNextTick(fixture.server));
+                assertEquals(1, ran.get(), "the unit has ended when the next tick is due");
+                assertEquals(0L, fixture.fences());
+
+                // An island that needs longer than a tick starts its next unit at once: Main has to ask for it.
+                fixture.queueMainPart(ran::incrementAndGet, 4 << 3);
+                CountDownLatch started = new CountDownLatch(1);
+                Thread unit = new Thread(() -> {
+                    if (!fixture.arrival.tryClaimAutonomousWork()) throw new AssertionError("no unit");
+                    started.countDown();
+                    for (int i = 0; i < 20_000 && !fixture.arrival.claimInterestAnnounced(); i++)
+                        java.util.concurrent.locks.LockSupport.parkNanos(100_000L);
+                    fixture.arrival.unitClaim.set(false);
+                });
+                unit.start();
+                await(started);
+                assertFalse(NetherPortalTransfers.holdsNextTick(fixture.server));
+                assertEquals(2, ran.get());
+                unit.join(5_000L);
+                assertFalse(fixture.arrival.unitClaim.get());
+            } finally {
+                fixture.pool.stop();
+            }
+        }
+    }
+
+    /** Vanilla's triggers end the teleport itself: no unit, and so no command, may get the player before them. */
+    @Test
+    void theIslandsOfACrossingStayWithMainUntilTheTriggersHaveRun() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            fixture.pool.start();
+            try {
+                List<String> steps = new java.util.ArrayList<>();
+                java.util.function.Function<String, Runnable> step = name ->
+                        () -> steps.add(name + (fixture.arrival.unitClaim.get() ? "" : " (the island is free)"));
+                var reservation = fixture.queueMainPart(step.apply("packets"), 4 << 3);
+                field(reservation.getClass(), "releaseSource").set(reservation, step.apply("source"));
+                field(reservation.getClass(), "arrived").set(reservation,
+                        new java.util.ArrayList<>(List.of(step.apply("triggers"))));
+                assertFalse(NetherPortalTransfers.holdsNextTick(fixture.server));
+                assertEquals(List.of("packets", "source", "triggers"), steps);
+                assertFalse(fixture.arrival.unitClaim.get());
+            } finally {
+                fixture.pool.stop();
+            }
+        }
+    }
+
+    /** What refuses it then is no unit of an island: waiting for the islands in every tick would not help. */
+    @Test
+    void aCrossingThatCannotEndYetStopsTheIslandsOnlyOnce() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            fixture.pool.start();
+            try {
+                var ran = new java.util.concurrent.atomic.AtomicInteger();
+                fixture.queueMainPart(ran::incrementAndGet, 4 << 3);
+                Region region = fixture.runtime.regionizer().regionForChunk(0L);
+                synchronized (region.admissionLock) {
+                    assertTrue(region.tryBeginDoneSeal(region.domain.epoch));
+                }
+                for (int tick = 0; tick < 3; tick++)
+                    assertFalse(NetherPortalTransfers.holdsNextTick(fixture.server));
+                assertEquals(0, ran.get());
+                assertEquals(1L, fixture.fences());
+                region.releaseDoneSeal();
+                assertFalse(NetherPortalTransfers.holdsNextTick(fixture.server));
+                assertEquals(1, ran.get());
+                assertEquals(1L, fixture.fences());
+            } finally {
+                fixture.pool.stop();
+            }
+        }
+    }
+
     private static void await(CountDownLatch latch) {
         try {
             assertTrue(latch.await(5, TimeUnit.SECONDS), "Main did not publish the fence");
@@ -381,6 +468,9 @@ class NetherTransferAdmissionTest {
         final Object previousActive = field(RegionScheduler.class, "active").get(null);
         final Object previousFailure = field(RegionScheduler.class, "orphanFatalFailure").get(null);
         final Object previousServer = field(RegionScheduler.class, "server").get(null);
+        final Object previousNether = field(NetherPortalTransfers.class, "server").get(null);
+        final RegionWorkerPool pool = new RegionWorkerPool(1);
+        final long fences = MainFallbackStats.FENCES.count("nether arrival");
         final Class<?> transferType = Class.forName(NetherPortalTransfers.class.getName() + "$Transfer");
         final Class<?> claimsType = Class.forName(NetherPortalTransfers.class.getName() + "$Claims");
         final Class<?> scopeType = Class.forName(NetherPortalTransfers.class.getName() + "$Scope");
@@ -392,6 +482,8 @@ class NetherTransferAdmissionTest {
             server = (MinecraftServer) unsafe.allocateInstance(com.axalotl.fabrolia.common.regions.TestDedicatedServer.class);
             field(MinecraftServer.class, "serverThread").set(server, Thread.currentThread());
             field(MinecraftServer.class, "levels").set(server, Map.of());
+            field(MinecraftServer.class, "running").set(server, true);
+            field(NetherPortalTransfers.class, "server").set(null, server);
             level = (TestLevel) unsafe.allocateInstance(TestLevel.class);
             field(ServerLevel.class, "server").set(level, server);
             runtime = new RegionizedServer(level, new RegionGrid(3));
@@ -417,7 +509,7 @@ class NetherTransferAdmissionTest {
             levels.put(level, runtime);
             field(RegionScheduler.class, "active").set(null, true);
             field(RegionScheduler.class, "server").set(null, server);
-            field(RegionScheduler.class, "pool").set(null, new RegionWorkerPool(1));
+            field(RegionScheduler.class, "pool").set(null, pool);
             field(RegionScheduler.class, "orphanFatalFailure").set(null, null);
         }
 
@@ -430,6 +522,31 @@ class NetherTransferAdmissionTest {
             field(Entity.class, "level").set(source, level);
             field(Entity.class, "passengers").set(source, ImmutableList.of());
             return source;
+        }
+
+        /** As {@code Transfer.execute} leaves a crossing that has a part for Main, from chunk 0 to {@code chunkX}. */
+        NetherPortalPlayerAccess.Reservation queueMainPart(Runnable step, int chunkX) throws Exception {
+            Object transfer = newTransfer();
+            var preparation = unsafe.allocateInstance(NetherPortalPreparation.Request.class);
+            field(NetherPortalPreparation.Request.class, "chunks").set(preparation, new java.util.LinkedHashSet<>(List.of(
+                    new NetherPortalPreparation.ChunkRef(level, 0L),
+                    new NetherPortalPreparation.ChunkRef(level, ChunkPos.pack(chunkX, 0)))));
+            field(transferType, "preparation").set(transfer, preparation);
+            ((java.util.concurrent.atomic.AtomicInteger) field(transferType, "state").get(transfer))
+                    .set(field(NetherPortalTransfers.class, "BODY_DONE").getInt(null));
+            Class<?> type = NetherPortalPlayerAccess.Reservation.class;
+            Constructor<?> constructor = type.getDeclaredConstructor(Entity.class, Object.class);
+            constructor.setAccessible(true);
+            var reservation = (NetherPortalPlayerAccess.Reservation) constructor.newInstance(entity, transfer);
+            field(transferType, "players").set(transfer, reservation);
+            reservation.deferMetadata(step);
+            field(type, "entered").setBoolean(reservation, true);
+            reservation.complete(() -> {});
+            return reservation;
+        }
+
+        long fences() {
+            return MainFallbackStats.FENCES.count("nether arrival") - fences;
         }
 
         AutoCloseable tryClaims() throws Exception {
@@ -510,6 +627,8 @@ class NetherTransferAdmissionTest {
             field(RegionScheduler.class, "active").set(null, previousActive);
             field(RegionScheduler.class, "orphanFatalFailure").set(null, previousFailure);
             field(RegionScheduler.class, "server").set(null, previousServer);
+            field(NetherPortalTransfers.class, "server").set(null, previousNether);
+            ((java.util.Collection<?>) field(NetherPortalPlayerAccess.class, "METADATA").get(null)).clear();
         }
     }
 

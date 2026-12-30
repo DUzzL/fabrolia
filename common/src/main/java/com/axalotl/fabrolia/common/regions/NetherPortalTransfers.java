@@ -1488,10 +1488,11 @@ public final class NetherPortalTransfers {
      * ({@code MinecraftServerMixin.fabrolia$markExactTopLevelManagedBlock}), never inside a task.
      */
     public static boolean holdsNextTick(MinecraftServer current) {
-        if (server != current || !current.isRunning() || !hasWaitingHead()) {
+        if (server != current || !current.isRunning()) {
             endHold();
             return false;
         }
+        if (!hasWaitingHead()) return startNextTick();
         long now = System.nanoTime();
         if (holdSince == 0L) {
             holdSince = now;
@@ -1505,10 +1506,7 @@ public final class NetherPortalTransfers {
         }
         if (now - holdServedAt >= HOLD_SERVICE_NANOS) {
             RegionScheduler.repeatPostTickBoundary(current);
-            if (!hasWaitingHead()) {
-                endHold();
-                return false;
-            }
+            if (!hasWaitingHead()) return startNextTick();
             RegionScheduler.rebuildPendingTopologyWhileHeld(current);
             // Spaced from the end of a pass, so a long one is not followed by the next at once.
             now = System.nanoTime();
@@ -1534,6 +1532,12 @@ public final class NetherPortalTransfers {
                     holdQuietKey == null ? 0L : (now - holdQuietSince) / 1_000_000L, holdForensics());
         }
         return true;
+    }
+
+    private static boolean startNextTick() {
+        endHold();
+        NetherPortalPlayerAccess.finishCrossings();
+        return false;
     }
 
     /** Physical Main: whether it holds its next tick right now. */

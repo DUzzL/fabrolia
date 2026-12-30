@@ -230,7 +230,9 @@ Core concepts and the classes that own them:
      `rebuildPendingTopologyWhileHeld`. Both repeat the post-tick boundary services meanwhile
      (`RegionScheduler.repeatPostTickBoundary`; a repetition is no tick:
      `repeatingPostTickBoundary`) and park 100 µs between polls as vanilla's managed stalls do
-     (`fabrolia$wakeAtDeferralBound`; see the Nether row in §7).
+     (`fabrolia$wakeAtDeferralBound`; see the Nether row in §7). Then Main ends the crossings
+     of players that still wait for its part (`NetherPortalPlayerAccess.finishCrossings`):
+     the islands are idle here, right behind Main's tick they mostly are not.
 2. `tickChildren` is wrapped by `MinecraftServerMixin.fabrolia$regionalPlayerServerPhase`.
    - V2 on: `RegionalPlayerEntityTicksV2.beginServerTick` → body → `RegionScheduler.commitSuccessIfHealthy` → `finishServerTick` / `abortServerTick`.
    - V2 off: `commitSuccessIfHealthy(() -> {})` before and after the body; no permit is held across it.

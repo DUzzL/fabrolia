@@ -450,6 +450,19 @@ public final class NetherPortalPlayerAccess {
         }
     }
 
+    /**
+     * Main, right before its next tick: in vanilla a crossing ends in the tick it began in. Islands that keep Main's pace
+     * are idle now; the others are stopped by the world fence, once per crossing.
+     */
+    static void finishCrossings() {
+        if (METADATA.isEmpty()) return;
+        drainMetadata();
+        Reservation waiting = METADATA.peek();
+        if (waiting == null || waiting.fenced) return;
+        waiting.fenced = true;
+        AsyncIslandPlayerTicks.runFencedMainMutation("nether arrival", NetherPortalPlayerAccess::drainMetadata);
+    }
+
     private NetherPortalPlayerAccess() {}
 
     /** Null means a concurrent lifecycle publication or overlapping request must finish first. */
@@ -629,6 +642,8 @@ public final class NetherPortalPlayerAccess {
         private boolean cancellationQueued;
         private boolean canceled;
         private boolean metadataCompleted;
+        /** Main only: {@link #finishCrossings} has stopped the islands for it. */
+        private boolean fenced;
         private boolean terminal;
         private Throwable failure;
         private Runnable releaseSource;
