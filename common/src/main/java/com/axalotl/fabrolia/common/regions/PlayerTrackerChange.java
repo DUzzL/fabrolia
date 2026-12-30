@@ -12,10 +12,11 @@ public final class PlayerTrackerChange {
     private PlayerTrackerChange() {}
 
     public static void run(ServerPlayer player, Runnable vanillaCall) {
-        if (IslandMainCall.besideMain()) {
+        if (NetherPortalTransfers.currentTransfer() != null) {
+            vanillaCall.run();
+        } else if (IslandMainCall.besideMain()) {
             IslandMainCall.run("the tracking of a player", () -> run(player, vanillaCall));
-        } else if (NetherPortalTransfers.currentTransfer() != null
-                || AsyncIslandPlayerTicks.hardLifecycleBodyRunning(player) && IslandCommands.fenceWindowHeld()) {
+        } else if (AsyncIslandPlayerTicks.hardLifecycleBodyRunning(player) && IslandCommands.fenceWindowHeld()) {
             vanillaCall.run();
         } else {
             leased(player, vanillaCall);

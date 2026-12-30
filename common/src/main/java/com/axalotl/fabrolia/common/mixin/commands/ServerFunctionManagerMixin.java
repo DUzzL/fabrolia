@@ -282,7 +282,7 @@ public abstract class ServerFunctionManagerMixin implements FunctionTickTagAcces
                                 .runSuccessBodyIfHealthy(() -> original.call(function, source)));
                         return true;
                     });
-            if (!ran && IslandFunctionScope.current() == null && IslandMainCall.inIslandTick()) {
+            if (!ran && IslandFunctionScope.current() == null && IslandMainCall.onIslandThread()) {
                 IslandMainCall.run("a function", () -> original.call(function, source));
             } else if (!ran) {
                 IslandCommands.publishAndPropagate(new IllegalStateException(

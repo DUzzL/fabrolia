@@ -34,7 +34,7 @@ public final class IslandModCommands {
             worker.provenCommand = null;
             return Route.INLINE;
         }
-        if (!IslandMainCall.inIslandTick()) return Route.INLINE;
+        if (!IslandMainCall.onIslandThread()) return Route.INLINE;
         List<FunctionIR.Stage> stages;
         try {
             stages = FunctionIR.stagesOf(parsed.unpack());

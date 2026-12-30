@@ -130,10 +130,12 @@ public abstract class ChunkMapMixin extends SimpleRegionStorage implements Chunk
         Throwable failure = null;
         try {
             owner.noteClaim("incrSave");
+            IslandCommands.noteMainHeld(owner, true);
             saved = fabrolia$runIncrementalSaveBody(holder, now, original);
         } catch (Throwable thrown) {
             failure = RegionScheduler.publishFatalAndSelectWinner(thrown);
         }
+        IslandCommands.noteMainHeld(owner, false);
         try {
             owner.clearClaim();
         } catch (Throwable cleanup) {

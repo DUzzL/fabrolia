@@ -1446,7 +1446,8 @@ public final class NetherPortalTransfers {
             throw new IllegalStateException("Nether lifecycle cancellation lacks source ownership");
     }
 
-    public static boolean tryRunPlayerMetadata(Object identity, Runnable body) {
+    /** False if an island of the crossing is at work. Main holds the islands until {@code afterwards} is done. */
+    public static boolean tryRunPlayerMetadata(Object identity, Runnable body, Runnable afterwards) {
         if (!(identity instanceof Transfer transfer)
                 || !RegionalPlayerEntityTicksV2.isPhysicalServerThread(server))
             throw new IllegalStateException("Nether metadata lost its exact Main request");
@@ -1461,6 +1462,8 @@ public final class NetherPortalTransfers {
             if (!claims.allowsEntry()) return false;
             ACTIVE.set(new Scope(transfer, claims));
             RegionScheduler.runSuccessBodyIfHealthy(body);
+            ACTIVE.set(null);
+            afterwards.run();
             return true;
         } finally {
             ACTIVE.set(null);

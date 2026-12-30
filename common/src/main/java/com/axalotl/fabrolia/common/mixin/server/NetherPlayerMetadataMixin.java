@@ -27,6 +27,7 @@ public abstract class NetherPlayerMetadataMixin {
 
     @WrapMethod(method = "triggerDimensionChangeTriggers")
     private void fabrolia$orderedDimensionCriteria(ServerLevel oldLevel, Operation<Void> original) {
-        if (!NetherPortalPlayerAccess.deferMetadata(() -> original.call(oldLevel))) original.call(oldLevel);
+        if (!NetherPortalPlayerAccess.deferArrived((ServerPlayer) (Object) this, () -> original.call(oldLevel)))
+            original.call(oldLevel);
     }
 }

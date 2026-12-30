@@ -21,6 +21,7 @@ import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.allocate;
 import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.field;
 import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.set;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -123,6 +124,11 @@ final class NetherTransferClaimFenceTest {
             assertSame(broken, assertThrows(IllegalStateException.class, () ->
                     NetherPortalTransfers.tryRunPlayerMetadata(transfer, () -> {
                         assertTrue(IslandCommands.mainHolds(f.island));
+                        assertNotNull(NetherPortalTransfers.currentTransfer());
+                    }, () -> {
+                        // The triggers of the dimension change run here. They may start another crossing.
+                        assertTrue(IslandCommands.mainHolds(f.island));
+                        assertNull(NetherPortalTransfers.currentTransfer());
                         throw broken;
                     })));
             assertFalse(f.island.unitClaim.get());

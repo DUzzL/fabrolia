@@ -505,6 +505,23 @@ public final class NetherPortalPlayerAccess {
         return current.deferMetadata(operation);
     }
 
+    /**
+     * Defers what vanilla and other mods do once the player has changed the dimension: it may teleport the player
+     * again or run any command, so it runs when this crossing is over. Main still holds its islands then, as in
+     * vanilla no command comes in between.
+     */
+    public static boolean deferArrived(ServerPlayer player, Runnable operation) {
+        Reservation current = CURRENT.get();
+        if (current == null || current.metadata || current.inline) return false;
+        synchronized (current) {
+            current.requireWorker();
+            current.arrived.add(() -> {
+                if (!player.isRemoved()) RegionScheduler.runWithMainEntityClaim(player, operation);
+            });
+        }
+        return true;
+    }
+
     /** Defers a player's ChunkMap status change and marks the player so later section moves follow it into the tail. */
     public static boolean deferPlayerStatus(ServerPlayer player, Runnable operation) {
         Reservation current = CURRENT.get();
@@ -586,6 +603,8 @@ public final class NetherPortalPlayerAccess {
         private List<SourceReference> sourceLocations;
         private final ArrayList<PlayerReservation> players = new ArrayList<>();
         private final ArrayList<Runnable> outbox = new ArrayList<>();
+        /** {@link NetherPortalPlayerAccess#deferArrived}; only Main touches it after the worker body. */
+        private final ArrayList<Runnable> arrived = new ArrayList<>();
         /** Players with a ChunkMap status change in {@link #outbox}; guarded by this monitor, cleared with it. */
         private final IdentityHashMap<ServerPlayer, Boolean> statusDeferred = new IdentityHashMap<>();
         private final ArrayList<Entity> metadataArrivals = new ArrayList<>();
@@ -783,6 +802,12 @@ public final class NetherPortalPlayerAccess {
             return deferMetadata(operation);
         }
 
+        private void runArrived() {
+            List<Runnable> operations = List.copyOf(arrived);
+            arrived.clear();
+            operations.forEach(RegionScheduler::runSuccessBodyIfHealthy);
+        }
+
         private void drainOutbox() {
             for (int index = 0;; index++) {
                 Runnable operation;
@@ -854,11 +879,13 @@ public final class NetherPortalPlayerAccess {
                                 }
                             }
                             drainOutbox();
+                            boolean leaves;
+                            synchronized (this) { leaves = !disconnectOrder.isEmpty(); }
+                            if (leaves) runArrived();
                         } finally {
                             CURRENT.remove();
                         }
-                    });
-                    if (metadataCompleted) completeMetadata();
+                    }, this::completeMetadata);
                 });
             } catch (Throwable problem) {
                 thrown = RegionScheduler.publishFatalAndSelectWinner(problem);
@@ -877,7 +904,7 @@ public final class NetherPortalPlayerAccess {
             return metadataCompleted || terminal;
         }
 
-        /** Called only after tryRunPlayerMetadata returned and released every cohort claim. */
+        /** The transfer is over, but Main holds its islands until {@link #runArrived} is done. */
         private void completeMetadata() {
             synchronized (this) {
                 if (canceled || failure != null) return;
@@ -898,6 +925,7 @@ public final class NetherPortalPlayerAccess {
             });
             Throwable problem = settleArrivalPublications(true, null);
             if (problem != null) FailStops.<Void, RuntimeException>rethrowValue(problem);
+            runArrived();
         }
 
         private Throwable settleArrivalPublications(boolean publish, Throwable problem) {

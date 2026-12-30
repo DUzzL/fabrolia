@@ -1946,7 +1946,7 @@ public final class IslandCommands {
     }
 
     /** Main took {@code owner}'s claim by hand: its fences and claims must not wait for it. No-op off Main. */
-    static void noteMainHeld(IslandRegistry.PIsland owner, boolean held) {
+    public static void noteMainHeld(IslandRegistry.PIsland owner, boolean held) {
         var server = RegionScheduler.getServer();
         if (server == null || !RegionalPlayerEntityTicksV2.isPhysicalServerThread(server)) return;
         if (held) MAIN_HELD.add(owner);
