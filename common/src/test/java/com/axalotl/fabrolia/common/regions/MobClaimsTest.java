@@ -2,16 +2,11 @@ package com.axalotl.fabrolia.common.regions;
 
 import com.axalotl.fabrolia.common.testsupport.TestUnsafe;
 import net.minecraft.SharedConstants;
-import net.minecraft.core.Holder;
-import net.minecraft.core.component.DataComponentMap;
-import net.minecraft.core.component.DataComponents;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.animal.cow.Cow;
-import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.item.ItemStack;
-import net.minecraft.world.item.Items;
 import net.minecraft.world.level.gameevent.GameEvent;
 import net.minecraft.world.phys.Vec3;
 import org.junit.jupiter.api.BeforeAll;
@@ -32,23 +27,6 @@ class MobClaimsTest {
     @BeforeAll static void bootstrap() {
         SharedConstants.tryDetectVersion();
         Bootstrap.bootStrap();
-    }
-
-    @Test void bothPickersSeeTheItemButTheFirstConsumesIt() throws Exception {
-        var animals = new Actor[]{actor(), actor()};
-        var drop = TestUnsafe.allocate(Drop.class);
-        drop.items = new ItemStack(new Holder.Direct<>(Items.WHEAT,
-                DataComponentMap.builder().set(DataComponents.MAX_STACK_SIZE, 64).build()), 3);
-        List<Integer> takers = new ArrayList<>();
-        pair(animals, i -> {
-            assertEquals(3, drop.getItem().getCount());
-            MobTurn.record(() -> MobClaims.pickup(animals[i], null, drop, () -> {
-                takers.add(i);
-                drop.items = ItemStack.EMPTY;
-            }));
-        });
-        assertEquals(List.of(0), takers);
-        assertTrue(drop.getItem().isEmpty());
     }
 
     @Test void twoParentsOfTheSamePairProduceOneChild() throws Exception {
@@ -139,11 +117,5 @@ class MobClaimsTest {
         @Override public boolean isAlive() { return true; }
         @Override public boolean isPanicking() { return false; }
         @Override public boolean wantsToPickUp(ServerLevel level, ItemStack stack) { return true; }
-    }
-
-    private static final class Drop extends ItemEntity {
-        private ItemStack items;
-        private Drop() { super(null, null); }
-        @Override public ItemStack getItem() { return items; }
     }
 }

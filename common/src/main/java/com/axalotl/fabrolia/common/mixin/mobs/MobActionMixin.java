@@ -11,8 +11,12 @@ import net.minecraft.world.entity.InsideBlockEffectApplier;
 import net.minecraft.world.entity.Leashable;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.Mob;
+import net.minecraft.world.entity.animal.bee.Bee;
+import net.minecraft.world.entity.animal.golem.IronGolem;
 import net.minecraft.world.entity.monster.Creeper;
+import net.minecraft.world.entity.monster.Zoglin;
 import net.minecraft.world.entity.monster.breeze.BreezeUtil;
+import net.minecraft.world.entity.monster.hoglin.Hoglin;
 import net.minecraft.world.entity.vehicle.minecart.AbstractMinecart;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import net.minecraft.world.level.Level;
@@ -49,10 +53,14 @@ abstract class LivingActionMixin {
 
 }
 
-@Mixin({LivingEntity.class, Mob.class})
+// The last four do not call super.
+@Mixin({LivingEntity.class, Mob.class, IronGolem.class, Hoglin.class, Zoglin.class, Bee.class})
 abstract class MobAttackGateMixin {
-    @Inject(method = "doHurtTarget", at = @At("HEAD"))
-    private void fabrolia$attack(CallbackInfoReturnable<Boolean> cir) { MobTurn.gate("attack"); }
+    @Inject(method = "doHurtTarget", at = @At("HEAD"), cancellable = true)
+    private void fabrolia$attack(CallbackInfoReturnable<Boolean> cir) {
+        // An earlier turn can have killed the attacker while it waited.
+        if (MobTurn.gate("attack") && !((LivingEntity) (Object) this).isAlive()) cir.setReturnValue(false);
+    }
 }
 
 @Mixin(AbstractMinecart.class)

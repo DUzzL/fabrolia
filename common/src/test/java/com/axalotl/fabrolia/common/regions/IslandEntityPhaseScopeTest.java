@@ -248,31 +248,6 @@ class IslandEntityPhaseScopeTest {
     }
 
     @Test
-    void aMobPickedUpByALaterCartDoesNotGetASecondBody() throws Exception {
-        try (Fixture f = new Fixture()) {
-            TransferProbe rider = TransferProbe.indexed(f, 75, SOURCE);
-            rider.fabrolia$mobState(new MobTurn.State());
-            onWorker(() -> {
-                var owner = (RegionWorkerThread) Thread.currentThread();
-                f.claimUnit(owner);
-                try (var serial = IslandEntityPhaseScope.enter(f.runtime, f.own)) {
-                    var turn = new MobTurn();
-                    owner.islandDispatchInFlight = true;
-                    turn.enter(owner, null, reason -> fail(reason));
-                    try { assertTrue(MobTurn.admitBody(rider)); }
-                    finally {
-                        turn.leave(owner);
-                        owner.islandDispatchInFlight = false;
-                    }
-                    assertFalse(MobTurn.admitBody(rider), "later serial cart enumerates the live passenger list");
-                    assertTrue(rider.fabrolia$tryMarkRegionTick(f.own.domain.tickToken()),
-                            "the list entry still owes its independent despawn check");
-                } finally { f.releaseUnit(owner); }
-            });
-        }
-    }
-
-    @Test
     void trackingCanBorrowOnlyTheClaimOfItsOwnLiveLevelCoordinator() throws Exception {
         try (Fixture fixture = new Fixture()) {
             onWorker(() -> {

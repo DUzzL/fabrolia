@@ -64,7 +64,7 @@ class MobBatchTest {
 
     private static MobTurn cow(double x) {
         var turn = new MobTurn();
-        turn.contact.include(new AABB(x - .45, 0, -.45, x + .45, 1, .45), Vec3.ZERO, 0);
+        turn.contact.include(new AABB(x - .45, 0, -.45, x + .45, 1, .45), Vec3.ZERO, 0, 0);
         return turn;
     }
 
@@ -161,6 +161,34 @@ class MobBatchTest {
         };
         new MobBatch(scene, SPARES, turns.length).finish(null);
         assertEquals(List.of("effects0", "effects1", "resume1", "effects2", "resume2", "move3"), scene.history);
+    }
+
+    @Test void aHeldTurnAndOneThatChangedItsSectionLeaveTheirContactsToTheOwner() {
+        for (int herd : new int[]{3, 70}) {
+            // Two rows: the first starts with a held boat, the second with a cow that changes its section.
+            var turns = new MobTurn[2 * herd];
+            for (int i = 0; i < herd; i++) {
+                turns[i] = cow(i * .85);
+                turns[herd + i] = cow(1000 + i * .85);
+            }
+            turns[0].contact.hold();
+            var plan = new MobContacts();
+            plan.plan(turns, turns.length);
+            var ran = new ArrayList<Integer>();
+            var ordered = new ArrayList<Integer>();
+            var scene = new Scene() {
+                @Override public MobContacts contacts() { return plan; }
+                @Override public void run(int index, Consumer<String> gate) { ran.add(index); }
+                @Override public boolean settled(int index) { return index != herd; }
+                @Override public void apply(int index, String reason) {
+                    if (turns[index].contact.blocked()) ordered.add(index);
+                }
+            };
+            new MobBatch(scene, SPARES, turns.length).finish(null);
+            assertEquals(List.of(herd), ran);
+            assertEquals(turns.length - 1, ordered.size());
+            assertEquals(ordered.stream().sorted().toList(), ordered);
+        }
     }
 
     @Test void exceptionUnwindsOtherStoppedStacksBeforeReturning() {

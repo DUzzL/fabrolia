@@ -24,10 +24,10 @@ final class MobContacts {
         private double x, z, bottom, top, radius, travel;
         private int rank, next, incoming, cellX, cellZ;
         private final long[] before = new long[WORDS];
-        private boolean blocked;
+        private boolean blocked, held;
         private Runnable[] impulses = NO_IMPULSES;
 
-        void include(AABB box, Vec3 velocity, double speed) {
+        void include(AABB box, Vec3 velocity, double speed, double reach) {
             if (radius == 0) {
                 x = (box.minX + box.maxX) * .5;
                 z = (box.minZ + box.maxZ) * .5;
@@ -36,7 +36,7 @@ final class MobContacts {
             }
             // A vehicle, its riders and any dragon parts take one turn.
             double extent = Math.max(Math.max(x - box.minX, box.maxX - x), Math.max(z - box.minZ, box.maxZ - z));
-            radius = Math.max(radius, extent + 1e-7);
+            radius = Math.max(radius, extent + reach + 1e-7);
             bottom = Math.min(bottom, box.minY + Math.min(0, velocity.y) - 1);
             top = Math.max(top, box.maxY + Math.max(0, velocity.y) + 1);
             double drive = Math.max(.04, speed * Math.min(1, speed + .001) + .001);
@@ -53,6 +53,7 @@ final class MobContacts {
         }
 
         private boolean ready(long[] unfinished) {
+            if (held) return false;
             for (int word = rank >>> 6; word >= 0; word--) {
                 if ((before[word] & unfinished[word]) != 0) return false;
             }
@@ -75,13 +76,16 @@ final class MobContacts {
 
         boolean blocked() { return blocked; }
 
+        /** Leaves this turn, and with it its later contacts, to the ordered finish. */
+        void hold() { blocked = held = true; }
+
         void clear() {
             if (incoming != 0) {
                 Arrays.fill(impulses, 0, incoming, null);
                 Arrays.fill(before, 0L);
                 incoming = 0;
             }
-            blocked = false;
+            blocked = held = false;
             radius = travel = 0;
         }
     }
@@ -214,7 +218,7 @@ final class MobContacts {
 
     boolean blocked(int index) { return rows[order[index]].blocked; }
 
-    /** A gate holds only its downstream contacts, not earlier or independent branches of the group. */
+    /** Holds only the downstream contacts, not earlier or independent branches of the group. */
     void holdFollowers(int index) {
         if (split(index)) return;
         Contact source = rows[order[index]];

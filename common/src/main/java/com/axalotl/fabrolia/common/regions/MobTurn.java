@@ -4,6 +4,7 @@ import com.axalotl.fabrolia.common.ParallelProcessor;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
+import net.minecraft.core.SectionPos;
 import net.minecraft.world.effect.MobEffect;
 import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.entity.AgeableMob;
@@ -15,6 +16,7 @@ import net.minecraft.world.entity.ai.attributes.Attributes;
 import net.minecraft.world.entity.boss.enderdragon.EnderDragon;
 import net.minecraft.world.entity.animal.Animal;
 import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.entity.vehicle.VehicleEntity;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.phys.AABB;
@@ -68,7 +70,6 @@ public final class MobTurn {
     public static final class State {
         private MobTurn turn;
         private Object wave;
-        private long lastBody = Long.MIN_VALUE;
         private Vec3 position, velocity;
         private AABB box;
         private BlockPos block;
@@ -206,7 +207,9 @@ public final class MobTurn {
     private final ArrayList<Runnable> effects = new ArrayList<>();
     final MobContacts.Contact contact = new MobContacts.Contact();
     Object wave;
-    private boolean bodyEntered, pushing;
+    /** The fastest vehicle of the wave. One cart can pass its whole speed on to the next. */
+    double rush;
+    private boolean bodyEntered;
     private Consumer<String> stop;
     private Throwable abort;
     private IslandEntityPhaseScope borrowed;
@@ -218,6 +221,13 @@ public final class MobTurn {
         if (!hasFullTree(root)) return false;
         capture(root, tick);
         return true;
+    }
+
+    /** Leaves this tree and its later contacts to the owner. Until then nobody changes it, so all read it live. */
+    void hold(Entity root) {
+        root.getSelfAndPassengers().forEach(member ->
+                cover(member, member.getBoundingBox(), member.getDeltaMovement()));
+        contact.hold();
     }
 
     private static boolean hasFullTree(Entity actor) {
@@ -235,14 +245,28 @@ public final class MobTurn {
         State state = participant.fabrolia$mobState();
         if (state == null) participant.fabrolia$mobState(state = new State());
         state.publish(member, this, tick);
-        double speed = member instanceof Mob mob
-                ? Math.max(mob.getSpeed(), mob.getAttributeValue(Attributes.MOVEMENT_SPEED) * 1.5) : 0;
-        contact.include(state.box, state.velocity, speed);
+        cover(member, state.box, state.velocity);
         var riders = member.getPassengers();
         for (int i = 0; i < riders.size(); i++) capture(riders.get(i), tick);
         if (member instanceof EnderDragon dragon) {
             for (var part : dragon.getSubEntities()) capture(part, tick);
         }
+    }
+
+    private void cover(Entity member, AABB box, Vec3 velocity) {
+        // Vehicles look a little beyond their box.
+        double speed = 0, reach = member instanceof VehicleEntity ? .2 + rush : 0;
+        if (member instanceof Mob mob) {
+            speed = mob.getSpeed();
+            // Melee reach or a leap. A mob can find its target and hit it in the same turn.
+            if (mob.getAttributes().hasAttribute(Attributes.ATTACK_DAMAGE)) reach = 1;
+            // Only a recent hit starts a panic, up to 2.2 times as fast. A modded mob may lack the attribute.
+            if (mob.getAttributes().hasAttribute(Attributes.MOVEMENT_SPEED)) {
+                speed = Math.max(speed, mob.getAttributeValue(Attributes.MOVEMENT_SPEED)
+                        * (mob.getLastDamageSource() == null ? 1.5 : 2.5));
+            }
+        }
+        contact.include(box, velocity, speed, reach);
     }
 
     void clear() {
@@ -298,6 +322,16 @@ public final class MobTurn {
         return borrowed == null ? worker : owner;
     }
 
+    /** Section lists change only when the effects are applied. Until then a search can miss this turn's members. */
+    boolean changedSection() {
+        for (int i = 0; i < members.size(); i++) {
+            Entity member = members.get(i);
+            if (SectionPos.asLong(member.blockPosition())
+                    != SectionPos.asLong(((Participant) member).fabrolia$mobState().block)) return true;
+        }
+        return false;
+    }
+
     boolean hasEffects() {
         return !effects.isEmpty();
     }
@@ -323,22 +357,13 @@ public final class MobTurn {
 
     public static boolean active() { return current() != null; }
 
-    /** Under the tick lease. The list token accounts for checkDespawn, not for a body reached via a mount. */
-    public static boolean admitBody(Entity actor) {
-        if (!(actor instanceof Participant participant) || !(Thread.currentThread() instanceof RegionWorkerThread worker)
-                || worker.mobTurn == null && worker.exclusiveEntityPhase == null) return true;
-        State state = participant.fabrolia$mobState();
-        if (state == null) return true;
-        long token = worker.currentDomain.tickToken();
-        if (state.lastBody == token) return false;
-        state.lastBody = token;
-        MobTurn turn = worker.mobTurn;
-        if (turn != null && !turn.bodyEntered) {
-            turn.bodyEntered = true;
-            PARALLEL.increment();
-            if (worker.isPoolWorker()) HELPERS.increment();
-        }
-        return true;
+    /** Counts a turn from its first body. A mob mounted by a later cart gets a second one, as in vanilla. */
+    public static void enterBody() {
+        MobTurn turn = current();
+        if (turn == null || turn.bodyEntered) return;
+        turn.bodyEntered = true;
+        PARALLEL.increment();
+        if (((RegionWorkerThread) Thread.currentThread()).isPoolWorker()) HELPERS.increment();
     }
 
     public static boolean owns(Entity entity) {
@@ -354,18 +379,9 @@ public final class MobTurn {
         State state = ((Participant) entity).fabrolia$mobState();
         // A reference to another island (e.g. a distant leash holder) can outlive that island's wave.
         if (state == null || state.wave == null || state.wave != turn.wave || state.turn == turn) return null;
-        return turn.pushing && turn.contact.follows(state.turn.contact) ? null : state;
+        // An earlier contact has finished its turn.
+        return turn.contact.follows(state.turn.contact) ? null : state;
     }
-
-    /** Sensors keep their snapshot. Only the collision query can read a finished predecessor live. */
-    public static MobTurn enterPush() {
-        MobTurn turn = current();
-        if (turn == null || turn.pushing) return null;
-        turn.pushing = true;
-        return turn;
-    }
-
-    public void leavePush() { pushing = false; }
 
     public static boolean deferPush(Entity target, double x, double y, double z) {
         MobTurn turn = current();
@@ -374,7 +390,7 @@ public final class MobTurn {
         if (state != null && state.turn == turn) return false;
         var impulse = new Impulse(target, x, y, z);
         turn.effects.add(impulse);
-        if (turn.pushing && state != null && state.wave == turn.wave) {
+        if (state != null && state.wave == turn.wave) {
             state.turn.contact.receive(turn.contact, impulse);
         }
         return true;

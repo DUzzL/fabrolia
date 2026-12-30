@@ -1,6 +1,5 @@
 package com.axalotl.fabrolia.common.mixin.mobs;
 
-import com.axalotl.fabrolia.common.regions.MobClaims;
 import com.axalotl.fabrolia.common.regions.MobTurn;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
@@ -8,7 +7,6 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.network.syncher.SyncedDataHolder;
 import net.minecraft.network.syncher.SynchedEntityData;
-import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.effect.MobEffect;
 import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.entity.AgeableMob;
@@ -26,6 +24,8 @@ import net.minecraft.world.entity.monster.Enderman;
 import net.minecraft.world.entity.monster.zombie.ZombifiedPiglin;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.phys.AABB;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
@@ -35,6 +35,7 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
+import java.util.List;
 import java.util.Optional;
 
 @Mixin(SynchedEntityData.class)
@@ -159,10 +160,11 @@ abstract class PublishedMobMixin {
     }
 
     @WrapOperation(method = "aiStep", at = @At(value = "INVOKE",
-            target = "Lnet/minecraft/world/entity/Mob;pickUpItem(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/entity/item/ItemEntity;)V"))
-    private void fabrolia$pickUp(Mob mob, ServerLevel level, ItemEntity item, Operation<Void> original) {
-        if (!MobTurn.active()) original.call(mob, level, item);
-        else MobTurn.record(() -> MobClaims.pickup(mob, level, item, () -> original.call(mob, level, item)));
+            target = "Lnet/minecraft/world/level/Level;getEntitiesOfClass(Ljava/lang/Class;Lnet/minecraft/world/phys/AABB;)Ljava/util/List;"))
+    private List<ItemEntity> fabrolia$pickUp(Level level, Class<ItemEntity> type, AABB reach, Operation<List<ItemEntity>> original) {
+        // An item before this mob in the list still has to move.
+        if (MobTurn.active() && !original.call(level, type, reach.inflate(2)).isEmpty()) MobTurn.gate("pickup");
+        return original.call(level, type, reach);
     }
 }
 

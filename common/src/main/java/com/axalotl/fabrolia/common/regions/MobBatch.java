@@ -15,6 +15,8 @@ final class MobBatch {
     interface Turns {
         default MobContacts contacts() { return null; }
         void run(int index, Consumer<String> gate);
+        /** False if later contacts have to wait until the effects of this turn are applied. */
+        default boolean settled(int index) { return true; }
         void apply(int index, String reason);
     }
 
@@ -120,7 +122,9 @@ final class MobBatch {
                     } else {
                         turns.run(rank, this);
                         if (resume != null) return;
-                        if (contacts != null && contacts.split(index)) {
+                        if (contacts != null && !turns.settled(rank)) {
+                            contacts.holdFollowers(index);
+                        } else if (contacts != null && contacts.split(index)) {
                             synchronized (MobBatch.this) {
                                 contacts.completed(rank);
                             }
