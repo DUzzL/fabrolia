@@ -30,7 +30,8 @@ final class HelpCommand {
             new Entry("/fabrolia regions", "server overview: Main TPS, islands, dimensions", EVERYONE_REGIONS),
             new Entry("/fabrolia regions top", "the slowest islands with their figures", EVERYONE_REGIONS),
             new Entry("/fabrolia regions list", "every island, one line each", EVERYONE_REGIONS),
-            new Entry("/fabrolia stats", "mod status and features", EVERYONE_STATS),
+            new Entry("/fabrolia status", "which optimizations are running, and why any are suspended", EVERYONE_STATS),
+            new Entry("/fabrolia stats", "server tick time, entity count and helper pool size", EVERYONE_STATS),
             new Entry("/fabrolia stats entity", "entity counts per dimension and type", EVERYONE_STATS),
             new Entry("/fabrolia regions player ", "TPS where another player is",
                     PlatformPermission.require("command.regions.player", 2)));

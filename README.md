@@ -53,12 +53,13 @@ Everyone:
 | Command | What it does |
 | --- | --- |
 | `/fabrolia` | Lists the commands you may use. |
+| `/fabrolia status` | Which optimizations are running, off, or suspended, and why. |
 | `/fabrolia regions here` | TPS of the island you stand on. |
 | `/fabrolia regions tps` | Shows main thread and island TPS above the hotbar (toggle). |
 | `/fabrolia regions` | Main thread TPS, islands, regions, entities, and scheduler activity since the regional pool started. |
 | `/fabrolia regions list` | Every island on one line. |
 | `/fabrolia regions top [count] [mspt\|maxmspt\|lag\|tps]` | The slowest islands. |
-| `/fabrolia stats` | Mod status and enabled features. |
+| `/fabrolia stats` | Main thread tick time, entity count and helper pool size. |
 | `/fabrolia stats entity [count] [ticks]` | Entities per dimension and type; `ticks` also records their tick times. |
 
 These commands name players only on your own island, and only players you can see. Another
@@ -95,6 +96,30 @@ the running one.
 Vanilla's `/tick query` and other mods see the tick time of the main thread only. ServerCore's
 dynamic settings, for example, do not react to an island that cannot keep up.
 
+### Optimization status
+
+Run `/fabrolia status` from the console or in game. **On** means the optimization is
+available when there is suitable work. **Off** means it is switched off or does not
+apply in the current mode. For example, flat-mode despawn is off with region threading.
+**Suspended** means it is enabled, but a mod or a missing prerequisite keeps it from running. The
+reason appears on the same line, including whether a restart is required. For example,
+an unreviewed mixin in natural spawning keeps idle workers from probing spawn attempts;
+the island still spawns mobs itself.
+
+The parallel mob pass and cache placement are on by default. Mobs whose paths can
+touch take turns in list order, so a push can move the next mob in the same tick.
+Other mobs can still run in parallel. Existing settings are kept.
+`/fabrolia status` shows the share of mob turns that used the parallel path and
+the actual worker placement. `/fabrolia regions islandcrowd on` or `off` changes the
+saved mob setting for the next restart. The status line shows any pending change.
+The same startup setting enables island random-tick screening. The chunk and
+spawn-attempt counts tell you how much work has used those screening paths.
+
+The console warns when an optimization is suspended and reports when it runs again.
+Repeated compatibility changes are combined into at most one notice per minute per
+optimization. Commands that change a setting log who did it. Use `/fabrolia regions`
+for scheduler activity and the per-dimension island breakdown.
+
 ## Configuration
 
 `config/fabrolia.toml`; the commands above write the same settings.
@@ -105,6 +130,8 @@ dynamic settings, for example, do not react to an island that cannot keep up.
 | `enableRegionThreading` | `true` | Enable regional workers; does not select the clock. |
 | `enablePlayerTickActor` | `true` | Tick eligible players on their own island. |
 | `regionWorkerCount` | `-1` | Worker threads; `-1` uses the core count minus two. |
+| `regionWorkerCores` | `"cache"` | Groups workers and mob helpers by shared L3 cache within the server CPU mask. Requires 64-bit Linux and at least two cache groups. Otherwise, or if placement fails, workers run unpinned and `/fabrolia status` shows `off` and the reason. Set `"off"` to disable. Restart required. NeoForge: `[regions]`. |
+| `islandCrowdParallel` | `true` | Shares mob turns within each island. Set `false` for a single worker per island. Restart required. NeoForge: `[islands]`. |
 | `islandEntityParallel` | `true` | Allow workers to share Java AI sensor sorts (2,048+ candidates), tracker page preparation and C2ME holder probes. The island owner runs entity ticks and callbacks in tick-list order. `false` keeps these calculations on the calling thread. |
 | `fabroliaCrossDimCoupling` | `true` | Overworld and Nether islands that overlap share one clock anchor. |
 | `synchronizedEntities` | TNT, item, XP orb | Entity types ticked serially; used only with `enableRegionThreading = false`. |

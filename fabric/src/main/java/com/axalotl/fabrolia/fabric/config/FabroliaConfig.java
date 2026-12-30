@@ -114,9 +114,18 @@ public class FabroliaConfig {
         e.add(intEntry("regionWorkerCount", null,
                 "Region worker threads. -1 = cores minus 2.",
                 () -> regionWorkerCount, v -> regionWorkerCount = v));
+        e.add(new Entry() {
+            public String key() { return "regionWorkerCores"; }
+            public String comment() { return "Region worker placement: cache (default, Linux L3 groups) or off. Requires a restart."; }
+            public Object read() { return regionWorkerCores; }
+            public void write(Object value) { regionWorkerCores = "cache".equals(value) ? "cache" : "off"; }
+        });
         e.add(bool("islandEntityParallel", null,
                 "Parallelize dense entity calculations. Entity ticks stay in vanilla order. Runtime: /fabrolia regions islandentities vanilla|parallel.",
                 () -> islandEntityParallel, v -> islandEntityParallel = v));
+        e.add(bool("islandCrowdParallel", null,
+                "Tick vanilla mobs together using start-of-wave neighbours and per-turn randomness. On by default; requires a restart.",
+                () -> islandCrowdParallel, v -> islandCrowdParallel = v));
         e.add(bool("fabroliaCrossDimCoupling", null,
                 "Overworld and Nether islands that overlap share one clock anchor and the lower TPS. Runtime: /fabrolia regions crossdim on|off.",
                 () -> fabroliaCrossDimCoupling, v -> fabroliaCrossDimCoupling = v));

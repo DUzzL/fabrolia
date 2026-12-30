@@ -34,14 +34,12 @@ class CommandLevelsTest {
     @Test
     void everyCommandNeedsTheLevelTheReadmeNames() throws Exception {
         String readme = TestSources.repoSourceOrSkip("README.md");
-        CommandNode<CommandSourceStack> root =
-                FunctionsCommand.register(RegionCommand.register(
-                        StatsCommand.registerStatus(Commands.literal("fabrolia")))).build();
+        CommandDispatcher<CommandSourceStack> dispatcher = new CommandDispatcher<>();
+        FabroliaCommand.register(dispatcher);
+        CommandNode<CommandSourceStack> root = dispatcher.getRoot().getChild("fabrolia");
         int rows = 0;
         for (Matcher row = ROW.matcher(readme); row.find(); ) {
             String command = row.group(1).replace("\\|", "|");
-            // The config commands ask the loader platform which mods are installed.
-            if (command.startsWith("/fabrolia config")) continue;
             int promised = row.group(2) == null ? 0 : Integer.parseInt(row.group(2));
             check(root, command.split(" "), 1, 0, promised, command);
             rows++;

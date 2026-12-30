@@ -289,6 +289,10 @@ public final class RegionScheduler {
         RegionWorkerPool current = pool;
         return current == null ? 0 : current.size();
     }
+    public static String workerCores() {
+        RegionWorkerPool current = pool;
+        return current == null ? "off" : current.workerCores();
+    }
     public static RegionGrid grid() { return grid; }
 
     /** Exact scheduler-generation admission predicate for an island unit. */
@@ -1721,6 +1725,13 @@ public final class RegionScheduler {
                                         Runnable completion, boolean vanillaGuarded, boolean allIslandsFenced,
                                         ServerLevel joinLevel) {
         if (admission == null) throw new NullPointerException("admission");
+        // Main consumes a FIFO. A faster later turn must not publish its fenced blast first.
+        if (MobTurn.active()) {
+            MobTurn.ordered(allIslandsFenced ? "main-fence" : "main-sync");
+            MobTurn.record(() -> publishMainSync(e, vehicle, admission, completion, vanillaGuarded,
+                    allIslandsFenced, joinLevel));
+            return;
+        }
         RegionWorkerPool owner = pool;
         if (owner == null) {
             throw new IllegalStateException("MAIN_SYNC publication without a live region pool");

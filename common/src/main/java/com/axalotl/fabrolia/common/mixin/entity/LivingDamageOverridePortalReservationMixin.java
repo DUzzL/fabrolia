@@ -1,5 +1,7 @@
 package com.axalotl.fabrolia.common.mixin.entity;
 
+import com.axalotl.fabrolia.common.regions.CrowdRandom;
+import com.axalotl.fabrolia.common.regions.MobTurn;
 import com.axalotl.fabrolia.common.regions.NetherPortalTransfers;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
@@ -49,6 +51,7 @@ public abstract class LivingDamageOverridePortalReservationMixin {
     @WrapMethod(method = "hurtServer")
     private boolean fabrolia$guardReservedDamage(ServerLevel level, DamageSource source,
                                                 float damage, Operation<Boolean> original) {
+        if (CrowdRandom.ENABLED) MobTurn.gate("hurt");
         if (NetherPortalTransfers.isSourceMutationBlocked(this)) return false;
         return original.call(level, source, damage);
     }

@@ -3,7 +3,6 @@ package com.axalotl.fabrolia.common.commands;
 import com.axalotl.fabrolia.common.ParallelProcessor;
 import com.axalotl.fabrolia.common.config.FabroliaConfig;
 import com.axalotl.fabrolia.common.platform.PlatformPermission;
-import com.axalotl.fabrolia.common.platform.PlatformUtils;
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
 import com.axalotl.fabrolia.common.regions.TpsHud;
 import com.axalotl.fabrolia.common.utils.TickStats;
@@ -87,25 +86,13 @@ public class StatsCommand {
 
         var rate = server.tickRateManager();
         InfoText out = InfoText.titled("Fabrolia stats");
-        out.line("Fabrolia", FabroliaConfig.disabled
-                ? InfoText.text("disabled", ChatFormatting.RED)
-                : InfoText.text("enabled", ChatFormatting.GREEN));
         out.line("Main thread", InfoText.join(
                 InfoText.tps(TpsHud.mainTpsValue(), rate.tickrate()),
                 InfoText.mspt(server.getAverageTickTimeNanos() / 1_000_000.0, rate.millisecondsPerTick(), "")));
         out.line("Entities", InfoText.text(InfoText.count(totalEntities), ChatFormatting.WHITE));
         out.line("Threads", InfoText.text(String.valueOf(getPoolSize()), ChatFormatting.WHITE));
 
-        out.section("Features");
-        // These switches act on Main's lane and the flat (non-island) mode only: island units
-        // always spawn and random-tick on their workers, so the labels name the lane.
-        out.line("Main-lane spawning", InfoText.onOff(FabroliaConfig.enableFabroliaSpawn));
-        out.line("Main-lane random ticks", InfoText.onOff(FabroliaConfig.enableFabroliaRandomTicks));
-        out.line("Flat-mode despawn", InfoText.onOff(FabroliaConfig.enableFabroliaDespawn));
-        if (PlatformUtils.isModLoaded("vmp")) {
-            out.line("VMP tracking", InfoText.onOff(FabroliaConfig.enableFabroliaVmpTracking));
-        }
-        out.more("/fabrolia regions", "/fabrolia stats entity 10");
+        out.more("/fabrolia status", "/fabrolia regions", "/fabrolia stats entity 10");
         source.sendSystemMessage(out.build());
     }
 

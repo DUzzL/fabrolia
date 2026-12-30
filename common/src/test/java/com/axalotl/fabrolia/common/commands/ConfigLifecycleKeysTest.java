@@ -27,9 +27,10 @@ final class ConfigLifecycleKeysTest {
             FabroliaConfig.disabled = !live.disabled();
             FabroliaConfig.enableRegionThreading = !live.enableRegionThreading();
             FabroliaConfig.regionWorkerCount = live.regionWorkerCount() + 3;
+            FabroliaConfig.regionWorkerCores = live.regionWorkerCores().equals("cache") ? "off" : "cache";
             String kept = live.restoreChanged();
             assertTrue(kept.contains("disabled") && kept.contains("enableRegionThreading")
-                    && kept.contains("regionWorkerCount"), kept);
+                    && kept.contains("regionWorkerCount") && kept.contains("regionWorkerCores"), kept);
             assertEquals(live, ConfigCommand.LifecycleKeys.capture(), "every key is back at its running value");
         } finally {
             saved.restoreChanged();

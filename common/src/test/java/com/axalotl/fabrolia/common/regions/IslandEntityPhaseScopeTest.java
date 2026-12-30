@@ -3,6 +3,9 @@ package com.axalotl.fabrolia.common.regions;
 import com.axalotl.fabrolia.api.fastutil.Int2ObjectConcurrentHashMap;
 import com.axalotl.fabrolia.common.ParallelProcessor;
 import com.axalotl.fabrolia.common.config.FabroliaConfig;
+import com.axalotl.fabrolia.common.mixin.entity.MobConversionPortalReservationMixin;
+import com.axalotl.fabrolia.common.mixin.entity.breed.BreedGoalMixin;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.google.common.collect.ImmutableList;
 import it.unimi.dsi.fastutil.ints.Int2ObjectLinkedOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
@@ -19,6 +22,9 @@ import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.EntityTypes;
 import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.ai.goal.BreedGoal;
+import net.minecraft.world.entity.animal.Animal;
+import net.minecraft.world.entity.animal.cow.Cow;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.item.PrimedTnt;
 import net.minecraft.world.flag.FeatureFlags;
@@ -71,6 +77,174 @@ class IslandEntityPhaseScopeTest {
     static void bootstrapMinecraft() {
         net.minecraft.SharedConstants.tryDetectVersion();
         net.minecraft.server.Bootstrap.bootStrap();
+    }
+
+    @Test
+    void aLeashLookupCannotBorrowAnUnrelatedIslandsTransientView() throws Exception {
+        try (Fixture f = new Fixture()) {
+            TransferProbe holder = TransferProbe.indexed(f, 76, SOURCE);
+            var other = new MobTurn.State();
+            holder.fabrolia$mobState(other);
+            TestUnsafe.set(MobTurn.State.class, other, "turn", new MobTurn());
+            onWorker(() -> {
+                var worker = (RegionWorkerThread) Thread.currentThread();
+                worker.currentDomain = f.other.domain;
+                worker.islandDispatchInFlight = true;
+                var turn = new MobTurn();
+                turn.enter(worker, null, reason -> fail(reason));
+                try {
+                    assertNull(MobTurn.published(holder), "the other island may clear this state during the lookup");
+                } finally { turn.leave(worker); }
+            });
+        }
+    }
+
+    @Test
+    void publicationDoesNotReadPushabilityInADetachedChunk() throws Exception {
+        try (Fixture f = new Fixture()) {
+            installCut(f, TestUnsafe.allocate(TickingChunkMap.class));
+            TransferProbe actor = TransferProbe.indexed(f, 77, SOURCE);
+            var turn = new MobTurn();
+            turn.publish(actor, 0);
+            assertNull(actor.fabrolia$mobState(), "an absent FULL holder forbids even a ladder lookup");
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void deathDuringAConversionIsNotAnIntentionalDeathConversion(boolean aliveAtRequest) throws Exception {
+        try (Fixture f = new Fixture()) {
+            var conversion = TestUnsafe.allocate(Conversion.class);
+            conversion.live = aliveAtRequest;
+            var dispatch = java.util.Arrays.stream(MobConversionPortalReservationMixin.class.getDeclaredMethods())
+                    .filter(m -> m.getName().equals("fabrolia$departedMobDoesNotConvert")).findFirst().orElseThrow();
+            dispatch.setAccessible(true);
+            onWorker(() -> {
+                var owner = (RegionWorkerThread) Thread.currentThread();
+                f.claimUnit(owner);
+                var domain = f.own.domain;
+                try (var serial = IslandEntityPhaseScope.enter(f.runtime, f.own)) {
+                    assertTrue(f.source.tryClaimIslandEntityPhase(owner, domain, domain.epoch));
+                    serial.selectRegion(f.source);
+                    var resolver = new OrderIdResolver(1);
+                    var lane = new OrderIds.Producer().get(resolver);
+                    try {
+                        onWorker(() -> {
+                            var worker = (RegionWorkerThread) Thread.currentThread();
+                            var turn = new MobTurn();
+                            worker.currentDomain = domain;
+                            worker.currentRegion = f.source;
+                            worker.unitRuntime = f.runtime;
+                            worker.islandDispatchInFlight = true;
+                            turn.enter(worker, owner, reason -> conversion.live = false);
+                            try {
+                                Operation<net.minecraft.world.entity.Mob> original = ignored -> {
+                                    conversion.converted = true;
+                                    return null;
+                                };
+                                dispatch.invoke(conversion, null, null, null, null, original);
+                                assertEquals(!aliveAtRequest, conversion.converted);
+                                assertSame(lane, new OrderIds.Producer().get(resolver),
+                                        "an ordered continuation cannot consume a new producer lane");
+                            } finally { turn.leave(worker); }
+                        });
+                    } finally {
+                        f.source.release(owner);
+                        f.source.finishClaimTransaction();
+                    }
+                } finally { f.releaseUnit(owner); }
+            });
+        }
+    }
+
+    private static final class Conversion extends MobConversionPortalReservationMixin {
+        boolean live, converted;
+        @Override protected boolean fabrolia$liveConversionSource() { return live; }
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {1, 600})
+    void birthPrecedesTheInitiatorsAgeAndLoveStep(int love) throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            Parent first = TestUnsafe.allocate(Parent.class);
+            Parent mate = TestUnsafe.allocate(Parent.class);
+            for (Parent animal : List.of(first, mate)) {
+                TestUnsafe.set(Entity.class, animal, "position", Vec3.ZERO);
+                animal.setInLoveTime(love);
+            }
+            var goal = new BirthGoal(first, mate);
+            var dispatch = BreedGoalMixin.class.getDeclaredMethod("fabrolia$oneBirthPerPair", BreedGoal.class, Operation.class);
+            dispatch.setAccessible(true);
+            onWorker(() -> {
+                var owner = (RegionWorkerThread) Thread.currentThread();
+                fixture.claimUnit(owner);
+                var domain = fixture.own.domain;
+                try (var serial = IslandEntityPhaseScope.enter(fixture.runtime, fixture.own)) {
+                    assertTrue(fixture.source.tryClaimIslandEntityPhase(owner, domain, domain.epoch));
+                    serial.selectRegion(fixture.source);
+                    try {
+                        var turn = new MobTurn();
+                        onWorker(() -> {
+                            var helper = (RegionWorkerThread) Thread.currentThread();
+                            helper.currentDomain = domain;
+                            helper.currentRegion = fixture.source;
+                            helper.unitRuntime = fixture.runtime;
+                            helper.islandDispatchInFlight = true;
+                            turn.enter(helper, owner, reason -> assertSame(owner, fixture.own.claimHolder));
+                            try {
+                                Operation<Void> birth = ignored -> {
+                                    first.cooldown = mate.cooldown = 6000;
+                                    first.resetLove();
+                                    mate.resetLove();
+                                    return null;
+                                };
+                                dispatch.invoke(goal, null, birth);
+                                // AgeableMob.aiStep and Animal.aiStep run after the virtual breed call.
+                                if (first.cooldown > 0) first.cooldown--;
+                                if (first.isInLove()) first.setInLoveTime(first.getInLoveTime() - 1);
+                            } finally {
+                                turn.leave(helper);
+                            }
+                        });
+                        turn.apply(first);
+                        assertEquals(5999, first.cooldown);
+                        assertEquals(6000, mate.cooldown);
+                        assertFalse(first.isInLove());
+                        assertFalse(mate.isInLove());
+                    } finally {
+                        fixture.source.release(owner);
+                        fixture.source.finishClaimTransaction();
+                    }
+                } finally {
+                    fixture.releaseUnit(owner);
+                }
+            });
+        }
+    }
+
+    private static final class BirthGoal extends BreedGoalMixin {
+        BirthGoal(Animal first, Animal mate) {
+            animal = first;
+            partner = mate;
+        }
+    }
+
+    private static final class Parent extends Cow {
+        int cooldown;
+        private Parent() { super(null, null); }
+        @Override public boolean isAlive() { return true; }
+        @Override public boolean isPanicking() { return false; }
+    }
+
+    @Test
+    void offModeDoesNotReplaceEntityLocksWithAPrivateTurnMonitor() throws Exception {
+        onWorker(() -> {
+            var worker = (RegionWorkerThread) Thread.currentThread();
+            worker.mobTurn = new MobTurn();
+            Object shared = new Object();
+            assertSame(shared, FabroliaLocks.entityLock(shared));
+            assertSame(shared, FabroliaLocks.tickLockOr(shared));
+        });
     }
 
     @Test
@@ -1087,7 +1261,10 @@ class IslandEntityPhaseScopeTest {
     }
 
     private static final class TransferProbe extends ItemEntity
-            implements RegionKeyed, TickListMember, ParallelProcessor.TickGuard {
+            implements RegionKeyed, TickListMember, ParallelProcessor.TickGuard, MobTurn.Participant {
+        private MobTurn.State publication;
+        @Override public MobTurn.State fabrolia$mobState() { return publication; }
+        @Override public void fabrolia$mobState(MobTurn.State state) { publication = state; }
         private AtomicReference<Place> place;
         private TestLevel world;
         private ChunkPos chunk;

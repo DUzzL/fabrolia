@@ -45,6 +45,36 @@ class IslandBucketsTest {
     }
 
     @Test
+    void mainSyncFromTwoMobTurnsIsPublishedByRankNotCompletion() throws Exception {
+        try (Fixture f = new Fixture()) {
+            List<Integer> finished = new ArrayList<>();
+            MobTurn[] turns = {new MobTurn(), new MobTurn()};
+            Entity[] actors = new Entity[2];
+            for (int n : List.of(1, 0)) {
+                Entity actor = (Entity) f.unsafe.allocateInstance(ItemFrame.class);
+                actors[n] = actor;
+                field(Entity.class, "level").set(actor, f.level);
+                field(Entity.class, "passengers").set(actor, ImmutableList.of());
+                field(Entity.class, "chunkPosition").set(actor, ChunkPos.ZERO);
+                var task = new java.util.concurrent.FutureTask<Void>(() -> {
+                    var worker = (RegionWorkerThread) Thread.currentThread();
+                    worker.islandDispatchInFlight = true;
+                    turns[n].enter(worker, null, reason -> fail(reason));
+                    try { RegionScheduler.queueMainSyncGuardedTick(actor, () -> false, () -> finished.add(n)); }
+                    finally { turns[n].leave(worker); }
+                    return null;
+                });
+                new RegionWorkerThread(task, "queue-by-rank").start();
+                task.get(3, TimeUnit.SECONDS);
+            }
+            turns[0].apply(actors[0]);
+            turns[1].apply(actors[1]);
+            assertTrue(RegionScheduler.drainReadyMainSyncTicks());
+            assertEquals(List.of(0, 1), finished);
+        }
+    }
+
+    @Test
     void flushReadyRunsIdleIslandsAndKeepsBusyOnesRegisteredInOrder() throws Exception {
         try (Fixture f = new Fixture()) {
             List<String> ran = new ArrayList<>();

@@ -3,6 +3,7 @@ package com.axalotl.fabrolia.neoforge;
 import com.axalotl.fabrolia.common.FabroliaCommon;
 import com.axalotl.fabrolia.common.ParallelProcessor;
 import com.axalotl.fabrolia.common.commands.FabroliaCommand;
+import com.axalotl.fabrolia.common.config.OptimizationStatuses;
 import com.axalotl.fabrolia.common.regions.FreshBlockEntities;
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
 import com.axalotl.fabrolia.neoforge.world.NeoForgeFreshBlockEntities;
@@ -20,6 +21,7 @@ import net.neoforged.neoforge.event.RegisterCommandsEvent;
 import net.neoforged.neoforge.event.level.ChunkEvent;
 import net.neoforged.neoforge.event.level.LevelEvent;
 import net.neoforged.neoforge.event.server.ServerAboutToStartEvent;
+import net.neoforged.neoforge.event.server.ServerStartedEvent;
 import org.slf4j.Logger;
 
 import static com.axalotl.fabrolia.common.config.FabroliaConfig.getParallelism;
@@ -53,6 +55,11 @@ public class FabroliaNeoForge extends FabroliaCommon {
         ParallelProcessor.setServer(event.getServer());
         ParallelProcessor.setupThreadPool(getParallelism());
         RegionScheduler.start(event.getServer());
+    }
+
+    @SubscribeEvent
+    public void onServerStarted(ServerStartedEvent event) {
+        OptimizationStatuses.start();
     }
 
     @SubscribeEvent

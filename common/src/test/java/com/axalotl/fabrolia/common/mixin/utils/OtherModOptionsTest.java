@@ -130,6 +130,7 @@ class OtherModOptionsTest {
     @Test
     void everyLithiumMixinOfTheConfigIsAccountedFor() throws Exception {
         Set<String> needNoOption = Set.of("FabroliaLithiumInternerMixin", "LithiumGameEventDispatcherStorage",
+                "FabroliaLithiumCrowdCountsMixin", "FabroliaLithiumCrowdRebindMixin",
                 "LithiumServerLevel", "ReferenceMaskedListMixin");
         Set<String> known = new TreeSet<>(MixinCanceller.LITHIUM_COMPANIONS.keySet());
         known.addAll(needNoOption);

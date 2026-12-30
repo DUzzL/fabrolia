@@ -48,7 +48,7 @@ public final class EffectMap<K, V> extends AbstractMap<K, V> implements Concurre
     }
 
     private boolean ownsMutex() {
-        return Thread.holdsLock(this) || FabroliaLocks.mainRunsForIsland();
+        return Thread.holdsLock(mutex()) || FabroliaLocks.mainRunsForIsland();
     }
 
     @Override public V get(Object key) { return backing.get(key); }

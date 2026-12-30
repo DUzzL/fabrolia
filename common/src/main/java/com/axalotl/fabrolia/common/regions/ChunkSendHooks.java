@@ -1,5 +1,6 @@
 package com.axalotl.fabrolia.common.regions;
 
+import com.axalotl.fabrolia.common.config.OptimizationStatuses;
 import com.axalotl.fabrolia.common.platform.PlatformUtils;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.network.PlayerChunkSender;
@@ -11,15 +12,12 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.InputStream;
-import java.lang.annotation.Annotation;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Set;
 import java.util.TreeSet;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 
 /**
  * The code that the loader and other mods have in vanilla's {@link PlayerChunkSender}, found in the
@@ -34,8 +32,6 @@ public final class ChunkSendHooks {
     private static final String INJECT = "Lorg/spongepowered/asm/mixin/injection/Inject;";
     /** In every Fabric API; does nothing until a mod registers an attachment that clients get. */
     private static final String FABRIC_ATTACHMENTS = "net.fabricmc.fabric.mixin.attachment.";
-    /** Mixin does not export the annotation to other modules, but its text names the mixin. */
-    private static final Pattern MERGED_MIXIN = Pattern.compile("MixinMerged\\(.*?mixin=\"([^\"]+)\"");
 
     /** Mods add to what follows a chunk: they may run once the chunk is on its way. */
     final boolean afterChunk;
@@ -44,9 +40,12 @@ public final class ChunkSendHooks {
     final boolean atDrop;
     final boolean fabricAttachments;
 
-    private ChunkSendHooks(boolean afterChunk, boolean inBatch, boolean atDrop, boolean fabricAttachments) {
+    private final String batchMixin;
+
+    private ChunkSendHooks(boolean afterChunk, String batchMixin, boolean atDrop, boolean fabricAttachments) {
         this.afterChunk = afterChunk;
-        this.inBatch = inBatch;
+        this.batchMixin = batchMixin;
+        this.inBatch = batchMixin != null;
         this.atDrop = atDrop;
         this.fabricAttachments = fabricAttachments;
     }
@@ -77,13 +76,13 @@ public final class ChunkSendHooks {
     private static ChunkSendHooks readInstalled() {
         Set<String> mixins = new TreeSet<>();
         for (Method method : PlayerChunkSender.class.getDeclaredMethods()) {
-            String mixin = mergedMixin(method);
+            String mixin = AppliedMixinHooks.mixin(method);
             if (mixin == null || mixin.startsWith("com.axalotl.fabrolia.")) continue;
             if (method.getName().equals("dropChunk") || SEND_METHODS.contains(method.getName())) {
                 // An overwrite: the calls that Fabrolia answers in vanilla's body may be gone.
                 LOGGER.warn("{} replaces PlayerChunkSender.{}; Fabrolia sends the chunks, so its code does not run",
                         mixin, method.getName());
-                return new ChunkSendHooks(false, false, false, false);
+                return new ChunkSendHooks(false, null, false, false);
             }
             mixins.add(mixin);
         }
@@ -92,19 +91,13 @@ public final class ChunkSendHooks {
             nodes.add(readMixin(mixin));
         }
         ChunkSendHooks hooks = read(nodes);
-        if (hooks.afterChunk || hooks.inBatch || hooks.atDrop) {
-            LOGGER.info("Chunk sending runs code of {}{}", String.join(", ", mixins),
-                    hooks.inBatch ? " (chunk packets are built for each player on the server thread)" : "");
+        if (hooks.inBatch) {
+            OptimizationStatuses.chunkBatches(AppliedMixinHooks.owner(hooks.batchMixin)
+                    + " changes the chunk send batch");
+        } else if (hooks.afterChunk || hooks.atDrop) {
+            LOGGER.info("Chunk sending runs code of {}", String.join(", ", mixins));
         }
         return hooks;
-    }
-
-    private static String mergedMixin(Method method) {
-        for (Annotation annotation : method.getDeclaredAnnotations()) {
-            Matcher merged = MERGED_MIXIN.matcher(annotation.toString());
-            if (merged.find()) return merged.group(1);
-        }
-        return null;
     }
 
     /** The mixin as its mod ships it: the finished class no longer says where a handler was injected. */
@@ -130,7 +123,7 @@ public final class ChunkSendHooks {
 
     static ChunkSendHooks read(Collection<ClassNode> mixins) {
         boolean afterChunk = false;
-        boolean inBatch = false;
+        String batchMixin = null;
         boolean atDrop = false;
         boolean fabricAttachments = false;
         for (ClassNode mixin : mixins) {
@@ -147,12 +140,12 @@ public final class ChunkSendHooks {
                             && atEnd(value(injector, "at"))) {
                         afterChunk = true;
                     } else {
-                        inBatch = true;
+                        if (batchMixin == null) batchMixin = mixin.name.replace('/', '.');
                     }
                 }
             }
         }
-        return new ChunkSendHooks(afterChunk, inBatch, atDrop, fabricAttachments);
+        return new ChunkSendHooks(afterChunk, batchMixin, atDrop, fabricAttachments);
     }
 
     private static List<AnnotationNode> annotations(MethodNode method) {

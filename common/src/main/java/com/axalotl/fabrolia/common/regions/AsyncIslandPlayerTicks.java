@@ -4119,6 +4119,14 @@ public final class AsyncIslandPlayerTicks {
         return eligible(player, level, kind) ? null : "outside the current A5 player envelope";
     }
 
+    public static long completedIslandTurns() {
+        return REAL_LATE.sum() + CARPET_COMBINED.sum();
+    }
+
+    public static long replayedPacketCount() {
+        return PACKETS_REPLAYED.sum();
+    }
+
     public static String status() {
         return "islandEarly=" + REAL_EARLY.sum()
                 + ", islandLate=" + REAL_LATE.sum()

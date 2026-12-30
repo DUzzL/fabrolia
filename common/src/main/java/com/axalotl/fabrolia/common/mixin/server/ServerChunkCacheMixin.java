@@ -2,6 +2,7 @@ package com.axalotl.fabrolia.common.mixin.server;
 
 import com.axalotl.fabrolia.common.ParallelProcessor;
 import com.axalotl.fabrolia.common.config.FabroliaConfig;
+import com.axalotl.fabrolia.common.config.OptimizationStatuses;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
@@ -87,6 +88,7 @@ import com.axalotl.fabrolia.common.regions.IslandRegistry;
 import com.axalotl.fabrolia.common.regions.MainPacketBlockCorrections;
 import com.axalotl.fabrolia.common.regions.NaturalSpawnChunks;
 import com.axalotl.fabrolia.common.regions.PlayerTrackerChange;
+import com.axalotl.fabrolia.common.regions.RandomChunkPass;
 import com.axalotl.fabrolia.common.regions.Region;
 import com.axalotl.fabrolia.common.regions.RegionGrid;
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
@@ -412,7 +414,7 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
                         // ServerCore not present.
                     } catch (NoSuchMethodException | SecurityException | LinkageError unavailable) {
                         fabrolia$servercoreWarned = true;
-                        LOGGER.warn("[region-ticking] could not inspect ServerCore random-tick-distance setting; disabling incremental chunk list", unavailable);
+                        LOGGER.debug("Could not inspect ServerCore random-tick distance", unavailable);
                     } finally {
                         fabrolia$servercoreLookupDone = true;
                     }
@@ -420,12 +422,15 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
             }
         }
         if (fabrolia$servercoreConfigGet == null || fabrolia$servercoreFeatures == null || fabrolia$servercoreRandomTickDistance == null) {
+            if (fabrolia$servercoreWarned) OptimizationStatuses.serverCoreRandomTickList(true, true);
             return fabrolia$servercoreWarned;
         }
         try {
             Object config = fabrolia$servercoreConfigGet.invoke(null);
             Object features = fabrolia$servercoreFeatures.invoke(config);
-            return Boolean.TRUE.equals(fabrolia$servercoreRandomTickDistance.invoke(features));
+            boolean affectsDistance = Boolean.TRUE.equals(fabrolia$servercoreRandomTickDistance.invoke(features));
+            OptimizationStatuses.serverCoreRandomTickList(affectsDistance, false);
+            return affectsDistance;
         } catch (InvocationTargetException targetFailure) {
             Throwable cause = targetFailure.getCause();
             FailStops.<RuntimeException>rethrow(cause != null ? cause : targetFailure);
@@ -433,8 +438,9 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
         } catch (IllegalAccessException | IllegalArgumentException unavailable) {
             if (!fabrolia$servercoreWarned) {
                 fabrolia$servercoreWarned = true;
-                LOGGER.warn("[region-ticking] failed to query ServerCore random-tick-distance setting; disabling incremental chunk list", unavailable);
+                LOGGER.debug("Could not query ServerCore random-tick distance", unavailable);
             }
+            OptimizationStatuses.serverCoreRandomTickList(true, true);
             return true;
         }
     }
@@ -1518,7 +1524,7 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
     }
 
     /**
-     * Vanilla {@code ServerChunkCache.tickChunks} scoped to one island, run serially on the
+     * Vanilla {@code ServerChunkCache.tickChunks} scoped to one island, committed in order by the
      * island coordinator (inhabited time, lane census + summed {@link SpawnCapLanes} global cap,
      * shuffled spawning/thunder chunks, and random/fluid ticks). {@code customSpawners} stay
      * level-wide on Main. The local cap is exact; the potential calculator sees only this island's
@@ -1592,10 +1598,11 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
                 if (chunk != null) spawningChunks.add(chunk);
             }
         }
-        Util.shuffle(spawningChunks, lvl.getRandom());
+        SpawnProbe.shuffle(lvl, spawningChunks);
 
         LongOpenHashSet gate = fabrolia$buildSpawnGate(lvl, fabrolia$worldBorder, spawningChunks, spawningCategories);
         SpawnProbe probe = SpawnProbe.run(lvl, spawningChunks, gate, state, spawningCategories);
+        var randomTicks = new RandomChunkPass(lvl, tickSpeed);
         DistanceManager dm = this.distanceManager;
         for (int i = 0, n = spawningChunks.size(); i < n; i++) {
             int index = i;
@@ -1604,7 +1611,7 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
                 long packed = chunk.getPos().pack();
                 chunk.incrementInhabitedTime();
                 if (dm.inEntityTickingRange(packed)) {
-                    lvl.tickThunder(chunk);
+                    randomTicks.thunder(chunk);
                 }
                 if (probe != null) {
                     probe.spawn(index);
@@ -1624,16 +1631,18 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
                     if (holder == null) continue;
                     LevelChunk chunk = holder.getTickingChunk();
                     if (chunk == null) continue;
-                    RegionScheduler.runSuccessBodyIfHealthy(() -> lvl.tickChunk(chunk, tickSpeed));
+                    randomTicks.accept(chunk);
                 }
             }
+            randomTicks.finish();
             return;
         }
         var completedLevels = ((CompletedSimulationView) ((DistanceManagerAccessor) dm).fabrolia$simulationChunkTracker())
                 .fabrolia$completedLevels();
         int shift = grid.shift;
         if (RegionalTickingCells.tryForEach(
-                completedLevels, ownCells, shift, key -> fabrolia$tickVanillaIslandRandomChunk(lvl, key, tickSpeed))) {
+                completedLevels, ownCells, shift, key -> fabrolia$selectRandomChunk(randomTicks, key))) {
+            randomTicks.finish();
             return;
         }
         var entityTicking = completedLevels.reader();
@@ -1646,18 +1655,18 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
                 for (int dx = 0; dx < side; dx++) {
                     long key = ChunkPos.pack(baseX + dx, baseZ + dz);
                     if (!ChunkLevel.isEntityTicking(entityTicking.get(key))) continue;
-                    fabrolia$tickVanillaIslandRandomChunk(lvl, key, tickSpeed);
+                    fabrolia$selectRandomChunk(randomTicks, key);
                 }
             }
         }
+        randomTicks.finish();
     }
 
     @Unique
-    private void fabrolia$tickVanillaIslandRandomChunk(ServerLevel level, long key, int tickSpeed) {
+    private void fabrolia$selectRandomChunk(RandomChunkPass pass, long key) {
         ChunkHolder holder = this.getVisibleChunkIfPresent(key);
         if (holder == null) return;
         LevelChunk chunk = holder.getTickingChunk();
-        if (chunk == null) return;
-        RegionScheduler.runSuccessBodyIfHealthy(() -> level.tickChunk(chunk, tickSpeed));
+        if (chunk != null) pass.accept(chunk);
     }
 }

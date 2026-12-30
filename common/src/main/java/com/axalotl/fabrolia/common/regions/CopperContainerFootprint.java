@@ -31,7 +31,7 @@ public final class CopperContainerFootprint {
     }
 
     static boolean needsMain(RegionizedServer rs, IslandRegistry.PIsland source, Entity entity) {
-        if (!(entity instanceof CopperGolem)) return false;
+        if (!(entity instanceof CopperGolem) || CrowdRandom.ENABLED && MobTurn.owns(entity)) return false;
         // A new golem/rider may have appeared after this unit selected parallel helpers.
         // Do not read its brain, or a neighbouring opener, from a partial region claim.
         if (source == null || !(Thread.currentThread() instanceof RegionWorkerThread worker)

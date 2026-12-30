@@ -51,15 +51,13 @@ public final class OrderIds {
 
     /** Region workers cache this in a plain field to avoid per-entity-tick ThreadLocal lookups. */
     private static Execution execution() {
-        if (Thread.currentThread() instanceof RegionWorkerThread worker) {
-            Execution execution = (Execution) worker.orderExecution;
-            if (execution == null) {
-                execution = new Execution();
-                worker.orderExecution = execution;
-            }
-            return execution;
-        }
-        return EXECUTION.get();
+        return Thread.currentThread() instanceof RegionWorkerThread worker ? execution(worker) : EXECUTION.get();
+    }
+
+    private static Execution execution(RegionWorkerThread worker) {
+        Execution execution = (Execution) worker.orderExecution;
+        if (execution == null) worker.orderExecution = execution = new Execution();
+        return execution;
     }
 
     public interface IslandAccess {
@@ -150,6 +148,7 @@ public final class OrderIds {
     }
 
     private static final class Execution {
+        final Producer producer = new Producer();
         ScheduledTick<?> tick;
         DetectorScope detector;
         boolean loading;
@@ -168,12 +167,21 @@ public final class OrderIds {
         private long attemptedCut = -1;
 
         OrderIdResolver.Lane get(OrderIdResolver resolver) {
+            if (Thread.currentThread() instanceof RegionWorkerThread worker) {
+                // The owner waits for this continuation. Its producer still has just one writer.
+                var producer = worker.mobTurn == null ? worker : worker.mobTurn.orderedProducer(worker);
+                return execution(producer).producer.getFor(resolver, producer);
+            }
+            return getFor(resolver, Thread.currentThread());
+        }
+
+        private OrderIdResolver.Lane getFor(OrderIdResolver resolver, Thread carrier) {
             OrderIdResolver.Lane current = lane == null ? null : lane.get();
             if (current != null) return current;
             long cut = resolver.cut();
             if (attemptedCut == cut) return null;
             attemptedCut = cut;
-            current = resolver.register(Thread.currentThread());
+            current = resolver.register(carrier);
             if (current != null) lane = new WeakReference<>(current);
             return current;
         }

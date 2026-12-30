@@ -8,6 +8,7 @@ import net.minecraft.world.entity.projectile.throwableitemprojectile.ThrownEnder
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
+import org.spongepowered.asm.mixin.extensibility.IMixinConfig;
 
 import java.util.ServiceLoader;
 import java.util.function.Predicate;
@@ -33,6 +34,10 @@ public class PlatformUtils {
 
     public static boolean isModLoaded(String modId) {
         return ModHolder.MOD_PLATFORM.isModLoaded(modId);
+    }
+
+    public static String describeMixinOwner(IMixinConfig config) {
+        return ModHolder.MOD_PLATFORM.describeMixinOwner(config);
     }
 
     public static Predicate<CommandSourceStack> commandRequirement(String node, int level) {

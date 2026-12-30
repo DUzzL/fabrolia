@@ -30,6 +30,7 @@ public final class FabroliaLocks {
     public static Object tickLockOr(Object fallback) {
         Thread t = Thread.currentThread();
         if (t instanceof RegionWorkerThread w) {
+            if (CrowdRandom.ENABLED && w.mobTurn != null) return w.mobTurn;
             Region r = w.currentRegion;
             if (r != null) return r.lock;
             EpochDomain domain = w.currentDomain;
@@ -46,6 +47,8 @@ public final class FabroliaLocks {
      * again; in vanilla both are the same thread and the monitor is reentrant.
      */
     public static Object entityLock(Object own) {
+        // A stopped stack must not keep a monitor that another turn or Main can acquire.
+        if (CrowdRandom.ENABLED && Thread.currentThread() instanceof RegionWorkerThread worker && worker.mobTurn != null) return worker.mobTurn;
         return mainRunsForIsland() ? MAIN_FENCED : own;
     }
 

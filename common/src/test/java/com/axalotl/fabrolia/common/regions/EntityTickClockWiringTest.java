@@ -35,14 +35,13 @@ class EntityTickClockWiringTest {
     @Test
     void theIslandEntityPassReadsTheClockOncePerRegionChange() throws Exception {
         String server = commonRegionsSource("RegionizedServer.java");
-        String pass = section(server, "for (int i = 0, n = visits.size; i < n; i++) {",
-                "RegionTickHooks.firePost(phase.region)");
+        String pass = section(server, "for (; next < end; next++) {", "spent += now - start;");
         assertEquals(2, occurrences(pass, "System.nanoTime()"));
         int change = pass.indexOf("if (phase != timed) {");
         int read = pass.indexOf("long now = System.nanoTime();");
-        int close = pass.indexOf("if (timed != null) timed.nanos += now - mark;");
-        int tick = pass.indexOf("tickOne(phase.region, entity, level, tickRate, readTickingRange, phase.gate);");
-        int last = pass.indexOf("if (timed != null) timed.nanos += System.nanoTime() - mark;");
+        int close = pass.indexOf("else timed.nanos += now - mark;");
+        int tick = pass.indexOf("tickTurn(phase, entity, tickRate, range);");
+        int last = pass.lastIndexOf("timed.nanos += now - mark;");
         assertTrue(change >= 0 && read > change && close > read && tick > close && last > tick,
                 "a region's time is closed when the next region's first entity starts and after the pass");
     }

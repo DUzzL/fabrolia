@@ -85,13 +85,29 @@ public final class RegionWorkerThread extends Thread {
     /** Reusable serial entity cut, detached while in use on this worker. */
     RegionizedServer.IslandVisits idleIslandVisits;
 
+    /** Only set while running the parallel prefix of a mob turn. */
+    MobTurn mobTurn;
+    CrowdRandom crowdRandom;
+
+    CrowdRandom enterVisit(CrowdRandom.Phase phase, int rank) {
+        if (crowdRandom == null) crowdRandom = new CrowdRandom();
+        crowdRandom.enter(phase, rank);
+        return crowdRandom;
+    }
+
+    boolean isPoolWorker() { return readyOwner != null; }
+
+    void runMobTurns(int count, MobBatch.Turns turns) {
+        readyOwner.runMobTurns(count, turns);
+    }
+
     /** Carrier-confined preparation buffer and scoped hint for native table lookup. */
     RegionalHolderLookup idleHolderLookup;
     RegionalHolderLookup activeHolderLookup;
 
     /** Joined island entity passes keep the pre-join setting; other preparations read the live config. */
     public boolean allowsParallelCalculations() {
-        if (readyOwner == null || Thread.currentThread() != this
+        if (readyOwner == null || Thread.currentThread() != this || mobTurn != null
                 || FabroliaConfig.disabled || !FabroliaConfig.enableRegionThreading) return false;
         var scope = exclusiveEntityPhase;
         return scope == null ? FabroliaConfig.islandEntityParallel : scope.parallelCalculations;
@@ -164,6 +180,7 @@ public final class RegionWorkerThread extends Thread {
     /** Dekker wake flag: set before the final lane re-check prior to park, cleared after;
      *  submitters publish work first, then unpark only as many parked workers as needed. */
     volatile boolean parked;
+    WorkerCores.Group cacheGroup;
 
     /** Single-writer counters for operator summary; never synchronization inputs. */
     volatile long unitResumes;
@@ -177,6 +194,8 @@ public final class RegionWorkerThread extends Thread {
 
     /** Thread-confined {@code Level.randValue} ({@link com.axalotl.fabrolia.common.utils.RandomTickSequence}). */
     public int randomTickValue = ThreadLocalRandom.current().nextInt();
+    /** 0: normal, 1: screening a quiet chunk, 2: found a reaction. */
+    int randomTickProbe;
 
     /** Swapped only by the carrier so held sends stay with a suspended unit. */
     ConnectionOutbox.WorkerScope outbound = new ConnectionOutbox.WorkerScope();

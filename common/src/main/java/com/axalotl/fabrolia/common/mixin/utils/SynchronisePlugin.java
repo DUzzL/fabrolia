@@ -1,8 +1,11 @@
 package com.axalotl.fabrolia.common.mixin.utils;
 
+import com.axalotl.fabrolia.common.compat.CrowdStartup;
 import com.axalotl.fabrolia.common.compat.ForeignTickHandlers;
 import com.axalotl.fabrolia.common.compat.ModSharedState;
 import com.axalotl.fabrolia.common.compat.OtherModOptions;
+import com.axalotl.fabrolia.common.config.OptimizationStatuses;
+import com.axalotl.fabrolia.common.config.OptimizationStatuses.Feature;
 import com.axalotl.fabrolia.common.utils.C2meRegionalHolderCompatibility;
 import com.axalotl.fabrolia.common.utils.ProximityRosterTransform;
 import com.axalotl.fabrolia.common.utils.RandomTickSequence;
@@ -114,6 +117,8 @@ public class SynchronisePlugin implements IMixinConfigPlugin {
 
     @Override
     public boolean shouldApplyMixin(String targetClassName, String mixinClassName) {
+        if ((mixinClassName.contains(".mixin.mobs.") || mixinClassName.endsWith(".CrowdRandomMixin")
+                || mixinClassName.contains(".FabroliaLithiumCrowd")) && !CrowdStartup.ENABLED) return false;
         if (mixinClassName.equals("com.axalotl.fabrolia.common.mixin.server.ModernFixHolderMixin")) {
             return MixinCanceller.modLoaded("modernfix")
                     && OtherModOptions.modernFixPublishesFullEarly(MixinCanceller.modLoaded("neoforge"));
@@ -127,8 +132,7 @@ public class SynchronisePlugin implements IMixinConfigPlugin {
             }
         }
         if (mixinClassName.equals(FASTUTIL_MIXIN) && isLoaded(targetClassName)) {
-            LOGGER.warn("Another mod used {} before mixins were applied; Fabrolia leaves that class unchanged",
-                    targetClassName);
+            OptimizationStatuses.mixinUnavailable(Feature.FASTUTIL, targetClassName + " loaded before mixins");
             return false;
         }
         if (mixinClassName.startsWith(TOMS_MIXIN_PREFIX)) {
@@ -143,8 +147,11 @@ public class SynchronisePlugin implements IMixinConfigPlugin {
         }
         if (mixinClassName.endsWith(".c2me.FabroliaC2meRegionalHolderProbeMixin")
                 || mixinClassName.endsWith(".c2me.FabroliaC2meRegionalHolderProviderMixin")) {
-            return MixinCanceller.modLoaded("c2me-rewrites-chunk-system")
-                    && C2meRegionalHolderCompatibility.supportedLayout();
+            if (!MixinCanceller.modLoaded("c2me-rewrites-chunk-system")) return false;
+            if (C2meRegionalHolderCompatibility.supportedLayout()) return true;
+            OptimizationStatuses.mixinUnavailable(Feature.C2ME_PROBES,
+                    "C2ME (c2me-rewrites-chunk-system) uses an unsupported holder layout");
+            return false;
         }
         return !mixinClassName.startsWith("com.axalotl.fabrolia.common.mixin.orderid.")
                 || Boolean.parseBoolean(System.getProperty("fabrolia.orderIds", "true"));
@@ -213,6 +220,13 @@ public class SynchronisePlugin implements IMixinConfigPlugin {
         if (mixinClassName.endsWith(".common.mixin.world.LevelMixin")
                 || mixinClassName.endsWith(".common.mixin.world.ServerLevelMixin")) {
             RandomTickSequence.Transform.apply(targetClass);
+            if (CrowdStartup.ENABLED && targetClassName.equals("net.minecraft.server.level.ServerLevel")) {
+                String hook = ForeignTickHandlers.randomTickHook(targetClass);
+                if (hook != null) {
+                    targetClass.interfaces.add("com/axalotl/fabrolia/common/regions/RandomChunkPass$OrderedOnly");
+                    LOGGER.warn("Random ticks run {} inside tickChunk; running that loop once on the island owner", hook);
+                }
+            }
         }
         if (mixinClassName.endsWith(".server.ServerWaypointManagerMixin")) {
             for (MethodNode method : targetClass.methods) {

@@ -2,10 +2,13 @@ package com.axalotl.fabrolia.common.commands;
 
 import com.axalotl.fabrolia.common.ParallelProcessor;
 import com.axalotl.fabrolia.common.config.FabroliaConfig;
+import com.axalotl.fabrolia.common.config.OptimizationStatuses;
+import com.axalotl.fabrolia.common.config.OptimizationStatuses.Feature;
 import com.axalotl.fabrolia.common.platform.PlatformPermission;
 import com.axalotl.fabrolia.common.platform.PlatformUtils;
 import com.axalotl.fabrolia.common.regions.AsyncIslandPlayerTicks;
 import com.axalotl.fabrolia.common.regions.CrossDimLinks;
+import com.axalotl.fabrolia.common.regions.MobTurn;
 import com.axalotl.fabrolia.common.regions.FailStops;
 import com.axalotl.fabrolia.common.regions.ForeignMainWork;
 import com.axalotl.fabrolia.common.regions.IslandClock;
@@ -169,16 +172,22 @@ public final class RegionCommand {
                     return 1;
                 })
                 .then(literal("on").executes(ctx -> {
-                    FabroliaConfig.fabroliaCrossDimCoupling = true;
-                    FabroliaCommand.saveConfig(ctx.getSource());
+                    if (!FabroliaConfig.fabroliaCrossDimCoupling) {
+                        FabroliaConfig.fabroliaCrossDimCoupling = true;
+                        FabroliaCommand.saveConfig(ctx.getSource());
+                        OptimizationStatuses.changedBy(Feature.CROSS_DIMENSION, true, ctx.getSource().getTextName());
+                    }
                     send(ctx, "crossdim coupling: ",
                             "ON — linked Overworld↔Nether islands share one deadline anchor + rate "
                             + "(links form at the next rebuild pass)", false);
                     return 1;
                 }))
                 .then(literal("off").executes(ctx -> {
-                    FabroliaConfig.fabroliaCrossDimCoupling = false;
-                    FabroliaCommand.saveConfig(ctx.getSource());
+                    if (FabroliaConfig.fabroliaCrossDimCoupling) {
+                        FabroliaConfig.fabroliaCrossDimCoupling = false;
+                        FabroliaCommand.saveConfig(ctx.getSource());
+                        OptimizationStatuses.changedBy(Feature.CROSS_DIMENSION, false, ctx.getSource().getTextName());
+                    }
                     send(ctx, "crossdim coupling: ",
                             "off — islands pace independently; existing links drop at the next tick", false);
                     return 1;
@@ -187,25 +196,53 @@ public final class RegionCommand {
         // Each island reads this setting once before draining its region queues.
         regionsCmd.then(literal("islandentities").requires(PlatformPermission.require("command.regions.toggle", 4))
                 .executes(ctx -> {
-                    send(ctx, "island entity phase: ", FabroliaConfig.islandEntityParallel
-                            ? "parallel (adaptive calculations, vanilla tick order)"
-                            : "vanilla (serial calculations, vanilla tick order)", false);
+                    send(ctx, "", "See /fabrolia status for island entity calculations.", false);
                     return 1;
                 })
                 .then(literal("vanilla").executes(ctx -> {
-                    FabroliaConfig.islandEntityParallel = false;
-                    FabroliaCommand.saveConfig(ctx.getSource());
+                    if (FabroliaConfig.islandEntityParallel) {
+                        FabroliaConfig.islandEntityParallel = false;
+                        FabroliaCommand.saveConfig(ctx.getSource());
+                        OptimizationStatuses.changedBy(Feature.ENTITY_CALCULATIONS, false, ctx.getSource().getTextName());
+                    }
                     send(ctx, "island entity phase: ",
                             "vanilla — each island ticks its entities in one serial pass "
                             + "in insertion order (from its next unit)", true);
                     return 1;
                 }))
                 .then(literal("parallel").executes(ctx -> {
-                    FabroliaConfig.islandEntityParallel = true;
-                    FabroliaCommand.saveConfig(ctx.getSource());
+                    if (!FabroliaConfig.islandEntityParallel) {
+                        FabroliaConfig.islandEntityParallel = true;
+                        FabroliaCommand.saveConfig(ctx.getSource());
+                        OptimizationStatuses.changedBy(Feature.ENTITY_CALCULATIONS, true, ctx.getSource().getTextName());
+                    }
                     send(ctx, "island entity phase: ",
                             "parallel — split dense calculations, keep vanilla tick order "
                             + "(from the next unit)", true);
+                    return 1;
+                })));
+
+        regionsCmd.then(literal("islandcrowd").requires(PlatformPermission.require("command.regions.toggle", 4))
+                .executes(ctx -> {
+                    send(ctx, "Mob turn details: ", MobTurn.statistics().stripLeading(), false);
+                    return 1;
+                })
+                .then(literal("on").executes(ctx -> {
+                    if (!FabroliaConfig.islandCrowdParallel) {
+                        FabroliaConfig.islandCrowdParallel = true;
+                        FabroliaCommand.saveConfig(ctx.getSource());
+                        OptimizationStatuses.changedBy(Feature.PARALLEL_MOBS, true, ctx.getSource().getTextName());
+                    }
+                    send(ctx, "island crowd: ", "on after restart", true);
+                    return 1;
+                }))
+                .then(literal("off").executes(ctx -> {
+                    if (FabroliaConfig.islandCrowdParallel) {
+                        FabroliaConfig.islandCrowdParallel = false;
+                        FabroliaCommand.saveConfig(ctx.getSource());
+                        OptimizationStatuses.changedBy(Feature.PARALLEL_MOBS, false, ctx.getSource().getTextName());
+                    }
+                    send(ctx, "island crowd: ", "off after restart", true);
                     return 1;
                 })));
 
@@ -656,20 +693,11 @@ public final class RegionCommand {
     private static void summary(CommandSourceStack src) {
         MinecraftServer server = src.getServer();
         boolean active = RegionScheduler.isActive();
-        InfoText out = InfoText.titled("Fabrolia status");
-        out.line("Region threading", active
-                ? InfoText.join(InfoText.onOff(true),
-                        InfoText.text(InfoText.plural(RegionScheduler.workerCount(), "worker", "workers"),
-                                ChatFormatting.WHITE))
-                : InfoText.onOff(false));
-        out.line("Async islands", InfoText.onOff(active && RegionScheduler.anyAsyncActive()));
-        out.line("Players tick on their island", InfoText.onOff(FabroliaConfig.enablePlayerTickActor));
-        out.line("Island entities", InfoText.text(FabroliaConfig.islandEntityParallel
-                ? "parallel calculations (vanilla order)" : "vanilla order (serial)", ChatFormatting.WHITE));
+        InfoText out = InfoText.titled("Fabrolia region details");
         out.line("Main thread", mainTick(server));
         if (!active) {
-            out.note("Region threading is off: the whole server ticks on the main thread.");
-            out.more("/fabrolia regions on", "/fabrolia stats");
+            out.note("No regional scheduler details to show.");
+            out.more("/fabrolia status", "/fabrolia regions on");
             src.sendSystemMessage(out.build());
             return;
         }
@@ -932,6 +960,7 @@ public final class RegionCommand {
             throw new AssertionError("fatal region transition publication returned");
         }
 
+        OptimizationStatuses.changedBy(Feature.REGIONS, enable, src.getTextName());
         boolean nowActive = RegionScheduler.isActive();
         MutableComponent ok = prefix.copy()
                 .append(Component.literal("Region threading ").withStyle(ChatFormatting.WHITE))
@@ -1056,6 +1085,11 @@ public final class RegionCommand {
             }
             IslandCommands.publishAndPropagate(transitionFailure);
             throw new AssertionError("fatal player transition publication returned");
+        }
+        if (previousPreference != turningOn) {
+            OptimizationStatuses.changedBy(Feature.PLAYER_TICKS, turningOn, ctx.getSource().getTextName());
+        } else {
+            OptimizationStatuses.refresh();
         }
         send(ctx, "regional player entity ticks: ", turningOn
                 ? "ON — supported real players and exact Carpet fake players are owned by their autonomous island; "

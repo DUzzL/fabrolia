@@ -30,7 +30,8 @@ def run(s):
     s.until(lambda: s.test('if loaded 96 76 36 if loaded 160 76 36'), 'Missing active cells')
     if s.profile != 'vanilla':
         s.cmd('fabrolia regions islandentities parallel')
-        s.check('phase: parallel' in s.cmd('fabrolia regions islandentities'), 'Parallel entity phase not enabled')
+        status = s.cmd('fabrolia status')
+        s.check('Island entity calculations: on' in status, f'Parallel entity phase not enabled: {status}')
         def same_island():
             clocks = s.clocks()
             return all(p in clocks for p in s.names) and len({clocks[p][0] for p in s.names}) == 1

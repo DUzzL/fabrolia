@@ -6,6 +6,7 @@ import com.axalotl.fabrolia.common.config.FabroliaConfig;
 import com.axalotl.fabrolia.common.mixin.world.ServerLevelEntityManagerAccessor;
 import com.axalotl.fabrolia.common.utils.SpawnFutureTaker;
 import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
+import it.unimi.dsi.fastutil.longs.Long2BooleanOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.longs.LongArrays;
@@ -14,6 +15,7 @@ import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import it.unimi.dsi.fastutil.objects.ObjectArrays;
 import it.unimi.dsi.fastutil.objects.Reference2LongOpenHashMap;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.SectionPos;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ChunkHolder;
 import net.minecraft.server.level.DistanceManager;
@@ -22,14 +24,39 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.TickRateManager;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.entity.Mob;
+import net.minecraft.world.entity.vehicle.VehicleEntity;
+import net.minecraft.tags.BlockTags;
+import net.minecraft.world.entity.Display;
+import net.minecraft.world.entity.ExperienceOrb;
+import net.minecraft.world.entity.Interaction;
+import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.Marker;
+import net.minecraft.world.entity.decoration.BlockAttachedEntity;
+import net.minecraft.world.entity.decoration.ArmorStand;
+import net.minecraft.world.entity.item.FallingBlockEntity;
+import net.minecraft.world.entity.item.ItemEntity;
+import net.minecraft.world.entity.monster.Creeper;
+import net.minecraft.world.entity.monster.Ravager;
+import net.minecraft.world.entity.projectile.arrow.AbstractArrow;
+import net.minecraft.world.entity.projectile.Projectile;
+import net.minecraft.world.entity.vehicle.minecart.MinecartTNT;
 import net.minecraft.world.entity.animal.golem.CopperGolem;
 import net.minecraft.world.entity.item.PrimedTnt;
 import net.minecraft.world.entity.projectile.FishingHook;
 import net.minecraft.world.level.BlockEventData;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.ConcretePowderBlock;
+import net.minecraft.world.level.block.BasePressurePlateBlock;
+import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.entity.TickingBlockEntity;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.BlockStateProperties;
+import net.minecraft.world.level.chunk.ChunkAccess;
+import net.minecraft.world.phys.AABB;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
 import net.minecraft.world.ticks.LevelChunkTicks;
@@ -183,6 +210,9 @@ public final class RegionizedServer {
                     level.dimension().identifier());
         }
         if (wantAsync != asyncActive) {
+            if (FabroliaConfig.asyncFailClosedTripped) {
+                com.axalotl.fabrolia.common.config.OptimizationStatuses.refresh();
+            }
             if (wantAsync) {
                 if (level.getChunkSource() instanceof IslandChunkPassAccess chunkPass) {
                     chunkPass.fabrolia$publishWorldBorder();
@@ -3012,29 +3042,10 @@ public final class RegionizedServer {
                 TickRateManager tickRate = level.tickRateManager();
                 DistanceManager distance = level.getChunkSource().chunkMap.getDistanceManager();
                 LongPredicate readTickingRange = packed -> distance.inEntityTickingRange(packed);
-                // One nanoTime read per region switch (macOS nanoTime contends on a JVM-wide word).
-                IslandEntityRegionPhase timed = null;
-                long mark = 0L;
-                for (int i = 0, n = visits.size; i < n; i++) {
-                    IslandEntityRegionPhase phase = visits.phases[i];
-                    Entity entity = visits.entities[i];
-                    // A fenced callback may have re-keyed a later entity to another island; do not spend its token.
-                    long key = ((RegionKeyed) entity).fabrolia$getRegionKey();
-                    if (key != phase.region.gridKey) {
-                        if (key == RegionKeyed.NO_REGION) continue;
-                        Region destination = regionizer.peekByGridKey(key);
-                        if (destination == null || destination.domain != domain) continue;
-                    }
-                    serial.selectRegion(phase.region);
-                    if (phase != timed) {
-                        long now = System.nanoTime();
-                        if (timed != null) timed.nanos += now - mark;
-                        timed = phase;
-                        mark = now;
-                    }
-                    tickOne(phase.region, entity, level, tickRate, readTickingRange, phase.gate);
-                }
-                if (timed != null) timed.nanos += System.nanoTime() - mark;
+                boolean parallelMobs = CrowdRandom.ENABLED && visits.size > 0;
+                var turns = new SerialTurns(visits, serial, domain, tickRate, readTickingRange, parallelMobs);
+                if (parallelMobs) new MobPass(visits, serial, turns, tickRate, readTickingRange).tick();
+                turns.until(visits.size);
                 for (IslandEntityRegionPhase phase : phases) {
                     serial.selectRegion(phase.region);
                     RegionScheduler.runSuccessBodyIfHealthy(() -> RegionTickHooks.firePost(phase.region));
@@ -3131,6 +3142,330 @@ public final class RegionizedServer {
         visits.sortByListOrder();
     }
 
+    /** The owner's own turns: everything without a mark of the mob pass, in list order. */
+    private final class SerialTurns {
+        private final IslandVisits visits;
+        private final IslandEntityPhaseScope serial;
+        private final EpochDomain domain;
+        private final TickRateManager tickRate;
+        private final LongPredicate range;
+        private final boolean marked;
+        private int next;
+        private long spent;
+
+        SerialTurns(IslandVisits visits, IslandEntityPhaseScope serial, EpochDomain domain,
+                    TickRateManager tickRate, LongPredicate range, boolean marked) {
+            this.visits = visits;
+            this.serial = serial;
+            this.domain = domain;
+            this.tickRate = tickRate;
+            this.range = range;
+            this.marked = marked;
+        }
+
+        void until(int end) {
+            // One nanoTime read per region switch (macOS nanoTime contends on a JVM-wide word).
+            IslandEntityRegionPhase timed = null;
+            long mark = 0L, start = 0L;
+            for (; next < end; next++) {
+                if (marked && visits.seqs[next] != 0) continue;
+                IslandEntityRegionPhase phase = visits.phases[next];
+                Entity entity = visits.entities[next];
+                if (!owns(entity, phase)) continue;
+                serial.selectRegion(phase.region);
+                if (phase != timed) {
+                    long now = System.nanoTime();
+                    if (timed == null) start = now;
+                    else timed.nanos += now - mark;
+                    timed = phase;
+                    mark = now;
+                }
+                tickTurn(phase, entity, tickRate, range);
+            }
+            if (timed == null) return;
+            long now = System.nanoTime();
+            timed.nanos += now - mark;
+            spent += now - start;
+        }
+
+        /** A fenced callback may have re-keyed a later entity to another island; do not spend its token. */
+        boolean owns(Entity entity, IslandEntityRegionPhase phase) {
+            long key = ((RegionKeyed) entity).fabrolia$getRegionKey();
+            if (key == phase.region.gridKey) return true;
+            if (key == RegionKeyed.NO_REGION) return false;
+            Region destination = regionizer.peekByGridKey(key);
+            return destination != null && destination.domain == domain;
+        }
+    }
+
+    /** The tick-list order array is scratch after sorting. It then holds the marks of the turns up to the current one. */
+    private final class MobPass implements MobBatch.Turns {
+        private static final long SHARED = 1, HELD = 2, ALONE = 3;
+        private final IslandVisits visits;
+        private final IslandEntityPhaseScope serial;
+        private final SerialTurns others;
+        private final TickRateManager tickRate;
+        private final LongPredicate range;
+        private final CrowdRandom.Phase streams;
+        private final int activationTick = level.getServer().getTickCount();
+        private final int[] ranks = new int[MobBatch.WAVE];
+        private Object waveIdentity;
+        private int count, shared;
+        private double rush;
+        private final Long2BooleanOpenHashMap triggers = new Long2BooleanOpenHashMap();
+
+        MobPass(IslandVisits visits, IslandEntityPhaseScope serial, SerialTurns others,
+                TickRateManager tickRate, LongPredicate range) {
+            this.visits = visits;
+            this.serial = serial;
+            this.others = others;
+            this.tickRate = tickRate;
+            this.range = range;
+            this.streams = CrowdRandom.begin(level, visits.entities[0].getId());
+        }
+
+        void tick() {
+            for (int i = 0; i < visits.size; i++) {
+                Entity actor = visits.entities[i];
+                long mark = mark(actor);
+                if (mark == ALONE) {
+                    if (count > 0) wave();
+                    mark = 0;
+                }
+                visits.seqs[i] = mark;
+                if (mark == 0) continue;
+                if (count == 0) others.until(i);
+                var phase = visits.phases[i];
+                long packed = actor.chunkPosition().pack();
+                long key = ((RegionKeyed) actor).fabrolia$getRegionKey();
+                if (actor.isRemoved() || key != phase.region.gridKey || actor.isPassenger()) {
+                    visits.seqs[i] = 0;
+                    if (!actor.isRemoved() && !actor.isPassenger()) MobTurn.ordered("handoff");
+                    continue;
+                }
+                if (asyncActive && ParallelProcessor.containsCopperGolemTree(actor)) {
+                    // The owner alone can prove the container window, including claims made for open chests.
+                    serial.selectRegion(phase.region);
+                    if (CopperIslandClaims.treeNeedsMain(RegionizedServer.this, phase.region.domain.owner, actor)) {
+                        visits.seqs[i] = 0;
+                        MobTurn.ordered("copper-window");
+                        continue;
+                    }
+                }
+                long current = regionizer.grid.keyFor(packed);
+                if (current != key) indexMove(actor, phase.region, current);
+                if (!phase.gate.permits(packed, current, range) || tickRate.isEntityFrozen(actor)) {
+                    visits.seqs[i] = 0;
+                    continue;
+                }
+                ranks[count++] = i;
+                if (visits.seqs[i] == SHARED) shared++;
+                if (actor instanceof VehicleEntity) rush = Math.max(rush, actor.getDeltaMovement().horizontalDistance());
+                if (count == MobBatch.WAVE) wave();
+            }
+            if (count > 0) wave();
+        }
+
+        /** 0 is a turn of the owner that no mob notices, ALONE one that no later mob may run ahead of. */
+        private long mark(Entity root) {
+            if (root.isPassenger() || root instanceof ServerPlayer) return 0;
+            boolean tree = root.isVehicle();
+            boolean mob = root instanceof Mob || tree && root.getSelfAndPassengers().anyMatch(Mob.class::isInstance);
+            if (tree && ParallelProcessor.containsServerPlayerTick(root)) {
+                if (mob) MobTurn.ordered("player");
+                return ALONE;
+            }
+            if (tree ? root.getSelfAndPassengers().anyMatch(this::disturbs) : disturbs(root)) {
+                if (mob) MobTurn.ordered("alone");
+                return ALONE;
+            }
+            if (mob && vanillaTree(root)) return SHARED;
+            if (mob) MobTurn.ordered("modded");
+            // Vehicles, armor stands and mannequins push mobs or are pushed by them, so they keep their place among them.
+            return mob || root instanceof VehicleEntity
+                    || root instanceof LivingEntity && !(root instanceof ArmorStand stand && stand.isMarker()) ? HELD : 0;
+        }
+
+        /** True if this turn can hit, push or stop mobs beyond the contacts. */
+        private boolean disturbs(Entity entity) {
+            // In a crushed heap of minecarts the speed has no bound. Such a path is too long to search.
+            if (entity.getDeltaMovement().lengthSqr() > 64) return true;
+            return switch (entity) {
+                case Creeper creeper -> creeper.isIgnited() || creeper.getSwellDir() > 0 && creeper.getSwelling(1) >= 1;
+                case Ravager ravager -> ravager.getRoarTick() == 11;
+                case PrimedTnt tnt -> tnt.getFuse() <= 1;
+                // Without a lit fuse, a crash or a deep fall sets it off.
+                case MinecartTNT cart -> cart.isPrimed() && cart.getFuse() <= 1 || cart.getDeltaMovement().lengthSqr() >= .005;
+                case AbstractArrow arrow -> arrow.getDeltaMovement().lengthSqr() > 0;
+                case FallingBlockEntity block -> lands(block);
+                case LivingEntity _, VehicleEntity _, ItemEntity _, ExperienceOrb _, BlockAttachedEntity _,
+                     Display _, Interaction _, Marker _ -> false;
+                default -> true;
+            } || triggers(entity);
+        }
+
+        /** A plate, tripwire or detector rail can open or close the way of a later mob at once. */
+        private boolean triggers(Entity entity) {
+            if (entity instanceof BlockAttachedEntity || entity.isIgnoringBlockTriggers()) return false;
+            AABB box = entity.getBoundingBox().expandTowards(entity.getDeltaMovement()).inflate(.25, 0, .25);
+            int minX = SectionPos.blockToSectionCoord(box.minX), maxX = SectionPos.blockToSectionCoord(box.maxX);
+            int minY = SectionPos.blockToSectionCoord(box.minY), maxY = SectionPos.blockToSectionCoord(box.maxY);
+            int minZ = SectionPos.blockToSectionCoord(box.minZ), maxZ = SectionPos.blockToSectionCoord(box.maxZ);
+            boolean near = false;
+            for (int x = minX; x <= maxX && !near; x++) {
+                for (int z = minZ; z <= maxZ && !near; z++) {
+                    for (int y = minY; y <= maxY && !near; y++) near = triggers.computeIfAbsent(SectionPos.asLong(x, y, z), this::hasTrigger);
+                }
+            }
+            if (!near) return false;
+            for (BlockPos pos : BlockPos.betweenClosed(box)) {
+                BlockState state = level.getBlockState(pos);
+                if (isTrigger(state) && (entity instanceof VehicleEntity || !state.is(Blocks.DETECTOR_RAIL))) return true;
+            }
+            return false;
+        }
+
+        private boolean hasTrigger(long section) {
+            ChunkHolder holder = level.getChunkSource().getVisibleChunkIfPresent(
+                    ChunkPos.pack(SectionPos.x(section), SectionPos.z(section)));
+            ChunkAccess chunk = holder == null ? null : holder.getChunkIfPresent(ChunkStatus.FULL);
+            int index = level.getSectionIndexFromSectionY(SectionPos.y(section));
+            return chunk != null && index >= 0 && index < chunk.getSectionsCount()
+                    && chunk.getSection(index).maybeHas(MobPass::isTrigger);
+        }
+
+        /** Only the first contact changes the block. */
+        private static boolean isTrigger(BlockState state) {
+            return state.getBlock() instanceof BasePressurePlateBlock
+                    ? !state.getValueOrElse(BlockStateProperties.POWERED, false) && state.getValueOrElse(BlockStateProperties.POWER, 0) == 0
+                    : (state.is(Blocks.TRIPWIRE) || state.is(Blocks.DETECTOR_RAIL)) && !state.getValue(BlockStateProperties.POWERED);
+        }
+
+        /** A landing block stands in the way of every later mob. An anvil also hurts what it falls through. */
+        private static boolean lands(FallingBlockEntity block) {
+            BlockState state = block.getBlockState();
+            return state.is(BlockTags.ANVIL) || state.getBlock() instanceof ConcretePowderBlock
+                    || !block.level().noCollision(block, block.getBoundingBox()
+                            .expandTowards(block.getDeltaMovement().subtract(0, block.getGravity(), 0)));
+        }
+
+        private boolean vanillaTree(Entity entity) {
+            if (!entity.getClass().getName().startsWith("net.minecraft.")
+                    || !EntityType.getKey(entity.getType()).getNamespace().equals("minecraft")) return false;
+            for (Entity rider : entity.getPassengers()) if (!vanillaTree(rider)) return false;
+            return true;
+        }
+
+        @Override public MobContacts contacts() { return visits.contacts; }
+
+        private void wave() {
+            if (shared == 0) {
+                for (int i = 0; i < count; i++) visits.seqs[ranks[i]] = 0;
+                count = 0;
+                rush = 0;
+                return;
+            }
+            long begin = System.nanoTime() - others.spent;
+            if (visits.turns == null) {
+                visits.turns = new MobTurn[MobBatch.WAVE];
+                visits.contacts = new MobContacts();
+            }
+            waveIdentity = new Object();
+            try {
+                if (!visits.worker.tryReadInParts(count, 32, this::publish)) publish(0, count);
+                visits.contacts.plan(visits.turns, count);
+                visits.worker.runMobTurns(count, this);
+                long elapsed = System.nanoTime() - others.spent - begin;
+                visits.phases[ranks[0]].nanos += elapsed % count;
+                long share = elapsed / count;
+                for (int i = 0; i < count; i++) {
+                    visits.phases[ranks[i]].nanos += share;
+                    streams.advance(visits.turns[i].draws);
+                }
+            } finally {
+                for (int i = 0; i < count; i++) if (visits.turns[i] != null) visits.turns[i].clear();
+                count = shared = 0;
+                rush = 0;
+            }
+        }
+
+        private void publish(int from, int to) {
+            for (int i = from; i < to; i++) {
+                MobTurn turn = visits.turns[i];
+                if (turn == null) visits.turns[i] = turn = new MobTurn();
+                int rank = ranks[i];
+                turn.wave = waveIdentity;
+                turn.rush = rush;
+                if (visits.seqs[rank] == HELD) turn.hold(visits.entities[rank]);
+                else if (!turn.publish(visits.entities[rank], activationTick)) visits.seqs[rank] = 0;
+            }
+        }
+
+        @Override public void run(int index, Consumer<String> gate) {
+            var worker = (RegionWorkerThread) Thread.currentThread();
+            int rank = ranks[index];
+            if (visits.seqs[rank] == 0) return;
+            var phase = visits.phases[rank];
+            MobTurn turn = visits.turns[index];
+            Object causal = worker.causalStep;
+            if (causal == null) worker.causalStep = visits.worker.causalStep;
+            worker.unitRuntime = RegionizedServer.this;
+            worker.currentDomain = phase.region.domain;
+            worker.currentRegion = phase.region;
+            worker.islandDispatchInFlight = true;
+            turn.enter(worker, visits.worker, gate);
+            CrowdRandom random = worker.enterVisit(streams, rank);
+            try {
+                turn.contact.apply();
+                tickTurn(phase, visits.entities[rank], tickRate, range);
+            } finally {
+                try {
+                    turn.draws = random.leave();
+                    turn.leave(worker);
+                } finally {
+                    worker.currentRegion = null;
+                    worker.currentDomain = null;
+                    worker.unitRuntime = null;
+                    worker.islandDispatchInFlight = false;
+                    worker.causalStep = causal;
+                    if (causal == null) {
+                        worker.chunkCache.clear();
+                        worker.clearReadMemos();
+                    }
+                }
+            }
+        }
+
+        @Override public boolean settled(int index) { return !visits.turns[index].changedSection(); }
+
+        @Override public void apply(int index, String reason) {
+            MobTurn turn = visits.turns[index];
+            int rank = ranks[index];
+            others.until(rank);
+            if (reason == null && !turn.contact.blocked() && !turn.hasEffects()) return;
+            RegionScheduler.throwWorkerFailureIfAny();
+            var phase = visits.phases[rank];
+            serial.selectRegion(phase.region);
+            if (!turn.contact.blocked()) {
+                turn.apply(visits.entities[rank]);
+                return;
+            }
+            // Only now have all earlier contacts moved and pushed.
+            if (!others.owns(visits.entities[rank], phase)) return;
+            if (visits.seqs[rank] == SHARED) MobTurn.ordered("contact");
+            CrowdRandom random = visits.worker.enterVisit(streams, rank);
+            try {
+                tickTurn(phase, visits.entities[rank], tickRate, range);
+            } finally {
+                turn.draws = random.leave();
+            }
+        }
+    }
+
+    private void tickTurn(IslandEntityRegionPhase phase, Entity actor, TickRateManager tickRate, LongPredicate range) {
+        tickOne(phase.region, actor, level, tickRate, range, phase.gate);
+    }
+
     /** Ordered (entity, phase at the cut) pairs. Only the idle frame is worker-reachable. */
     static final class IslandVisits implements AutoCloseable {
         // Bound idle memory, not gameplay: an oversized cut still grows normally.
@@ -3145,6 +3480,8 @@ public final class RegionizedServer {
         private IslandEntityRegionPhase[] phases = NO_PHASES;
         /** EntityTickList numbers of {@link #entities} until {@link #sortByListOrder}. */
         private long[] seqs = LongArrays.EMPTY_ARRAY;
+        private MobTurn[] turns;
+        private MobContacts contacts;
         // Keep the last in-budget arrays while a larger cut is active.
         private Entity[] retainedEntities;
         private IslandEntityRegionPhase[] retainedPhases;
@@ -3314,10 +3651,10 @@ public final class RegionizedServer {
         }
         long packed = e.chunkPosition().pack();
         long curKey = regionizer.grid.keyFor(packed);
-        if (curKey != region.gridKey) {
+        RegionKeyed keyed = (RegionKeyed) e;
+        if (curKey != region.gridKey && keyed.fabrolia$getRegionKey() != curKey) {
             indexMove(e, region, curKey);
         }
-        RegionKeyed keyed = (RegionKeyed) e;
         if (!keyed.fabrolia$tryMarkRegionTick(region.domain.tickToken())) return;
         if (trm.isEntityFrozen(e)) return;
         if (((ParallelProcessor.TickGuard) e).fabrolia$tickLease().isArrivalPending()) return;

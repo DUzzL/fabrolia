@@ -28,6 +28,7 @@ import com.axalotl.fabrolia.common.regions.IslandCommands;
 import com.axalotl.fabrolia.common.regions.IslandFunctionHead;
 import com.axalotl.fabrolia.common.regions.IslandMainCall;
 import com.axalotl.fabrolia.common.regions.IslandScheduledTicks;
+import com.axalotl.fabrolia.common.regions.MobTurn;
 import com.axalotl.fabrolia.common.regions.NavRecompute;
 import com.axalotl.fabrolia.common.regions.NetherPortalTransfers;
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
@@ -260,6 +261,7 @@ public abstract class ServerLevelMixin extends Level implements WorldGenLevel,
         if (!guard.fabrolia$tryBeginTick()) return;
         Throwable failure = null;
         try {
+            MobTurn.enterBody();
             original.call(entity);
         } catch (Throwable thrown) {
             failure = thrown;
