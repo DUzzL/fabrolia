@@ -1416,18 +1416,20 @@ public final class IslandEntityTracking {
                 && eligibleNonPlayer(entity, owner);
     }
 
-    /** A queued tracking task can trail several MAIN_SYNC turns. Publish before physics replaces its sample. */
-    static void publishBeforeMainTick(ServerLevel level, Entity entity) {
+    /** Publish while Main still holds the turn's claim. A separate drain can trail physics by several turns. */
+    static void publishAfterMainTick(ServerLevel level, Entity entity) {
+        if (entity.level() != level || entity.isRemoved() || portalDeparturePending(entity)) return;
         RegionizedServer runtime = runtime(entity);
         if (runtime == null || !runtime.asyncActive) return;
+        IslandRegistry.PIsland owner = currentOwner(runtime, entity);
+        if (owner != null && !NavRecompute.currentThreadOwns(runtime, owner)) return;
         if (!(entity instanceof ServerPlayer) && requiresPersistentMainPublisher(entity)
                 && level.getChunkSource().chunkMap instanceof TrackedEntityMapAccess trackers
                 && trackers.fabrolia$trackerOf(entity) instanceof IslandTrackedEntityAccess tracker
                 && tracker.fabrolia$trackedEntity() == entity) {
-            // Re-enter normal routing: the rider may not share the vehicle's claim.
             tracker.fabrolia$sendIslandChanges();
         }
-        for (Entity passenger : entity.getPassengers()) publishBeforeMainTick(level, passenger);
+        for (Entity passenger : entity.getPassengers()) publishAfterMainTick(level, passenger);
     }
 
     /** Called under the exact tracker monitor immediately before original sendChanges. */

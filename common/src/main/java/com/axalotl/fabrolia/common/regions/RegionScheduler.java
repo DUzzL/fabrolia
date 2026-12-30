@@ -1568,17 +1568,17 @@ public final class RegionScheduler {
             if (((ParallelProcessor.TickGuard) entity).fabrolia$tickLease().isArrivalPending()) return;
             if (vehicle != null) {
                 if (entity.getVehicle() != vehicle) return;
-                IslandEntityTracking.publishBeforeMainTick(level, entity);
                 IslandFunctionHead.runMainSyncEntityPass(entity, mainClaimOwnerOf(entity), level.getServer());
                 ParallelProcessor.tickPassengerVanillaGuarded(level, vehicle, entity, false);
+                IslandEntityTracking.publishAfterMainTick(level, entity);
                 return;
             }
-            IslandEntityTracking.publishBeforeMainTick(level, entity);
             IslandFunctionHead.runMainSyncEntityPass(entity, mainClaimOwnerOf(entity), level.getServer());
             entity.checkDespawn();
             if (!entity.isRemoved()) {
                 if (vanillaGuarded) ParallelProcessor.tickEntityVanillaGuarded(level, entity, false);
                 else ParallelProcessor.tickEntity(level, entity, false);
+                IslandEntityTracking.publishAfterMainTick(level, entity);
             }
         }
     }
