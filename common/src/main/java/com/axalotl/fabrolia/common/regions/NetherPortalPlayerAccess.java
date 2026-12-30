@@ -516,7 +516,8 @@ public final class NetherPortalPlayerAccess {
         synchronized (current) {
             current.requireWorker();
             current.arrived.add(() -> {
-                if (!player.isRemoved()) RegionScheduler.runWithMainEntityClaim(player, operation);
+                if (!player.isRemoved())
+                    RegionScheduler.runWithMainEntityClaim(player, () -> current.runInTickOfRoot(operation));
             });
         }
         return true;
@@ -821,7 +822,19 @@ public final class NetherPortalPlayerAccess {
                     operation = outbox.get(index);
                 }
                 // Never hold the reservation monitor across a manager callback.
-                RegionScheduler.runSuccessBodyIfHealthy(operation);
+                RegionScheduler.runSuccessBodyIfHealthy(() -> runInTickOfRoot(operation));
+            }
+        }
+
+        /**
+         * In vanilla the whole crossing is part of the root's own tick: an exception of another mod costs a player the
+         * connection, not the server.
+         */
+        void runInTickOfRoot(Runnable operation) {
+            if (root instanceof ServerPlayer player) {
+                AsyncIslandPlayerTicks.runUnderConnectionLoop(player.connection, operation);
+            } else {
+                operation.run();
             }
         }
 
