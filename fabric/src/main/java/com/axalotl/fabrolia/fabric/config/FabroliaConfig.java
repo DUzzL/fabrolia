@@ -126,6 +126,12 @@ public class FabroliaConfig {
         e.add(bool("islandCrowdParallel", null,
                 "Tick vanilla mobs together using start-of-wave neighbours and per-turn randomness. On by default; requires a restart.",
                 () -> islandCrowdParallel, v -> islandCrowdParallel = v));
+        e.add(bool("islandModdedMobs", null,
+                "Experimental: tick modded mobs on their island. On by default. Requires a restart.",
+                () -> islandModdedMobs, v -> islandModdedMobs = v));
+        e.add(stringList("islandModdedMobExclusions", null,
+                "Keep a mob type (example:crab) or every type from a mod (example:*) on Main. Requires a restart.",
+                () -> new ArrayList<>(islandModdedMobExclusions), v -> islandModdedMobExclusions = Set.copyOf(v)));
         e.add(bool("fabroliaCrossDimCoupling", null,
                 "Overworld and Nether islands that overlap share one clock anchor and the lower TPS. Runtime: /fabrolia regions crossdim on|off.",
                 () -> fabroliaCrossDimCoupling, v -> fabroliaCrossDimCoupling = v));

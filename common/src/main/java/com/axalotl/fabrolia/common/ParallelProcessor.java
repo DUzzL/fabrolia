@@ -2,6 +2,7 @@ package com.axalotl.fabrolia.common;
 
 import com.axalotl.fabrolia.api.utils.FabroliaCompatible;
 import com.axalotl.fabrolia.api.utils.SyncItemPickup;
+import com.axalotl.fabrolia.common.compat.mobs.MobAdmission;
 import com.axalotl.fabrolia.common.config.FabroliaConfig;
 import com.axalotl.fabrolia.common.mixin.world.ServerLevelTickPassengerInvoker;
 import com.axalotl.fabrolia.common.parallelised.advancement.AdvancementBuffer;
@@ -28,6 +29,7 @@ import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.Leashable;
 import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.Mob;
 import net.minecraft.world.entity.MobCategory;
 import net.minecraft.world.entity.TamableAnimal;
 import net.minecraft.world.entity.animal.golem.CopperGolem;
@@ -146,6 +148,7 @@ public final class ParallelProcessor {
 
     private static final byte SYNC_CLASS_BLOCKED = 1;
     private static final byte SYNC_API_UNSUPPORTED = 2;
+    private static final byte SYNC_FLAT_ONLY = 4;
 
     /** Fixed for the entity's life; config and mutable passengers are never cached here. */
     private static byte immutableTypeFlags(Entity entity) {
@@ -159,8 +162,11 @@ public final class ParallelProcessor {
     }
 
     private static byte computeImmutableTypeFlags(Entity entity) {
-        return (byte) ((isBlocked(entity.getClass()) ? SYNC_CLASS_BLOCKED : 0)
-                | (entitySupportsFabroliaApi(entity) ? SYNC_API_UNSUPPORTED : 0));
+        byte flags = isBlocked(entity.getClass()) ? SYNC_CLASS_BLOCKED : 0;
+        if (!entitySupportsFabroliaApi(entity)) return flags;
+        // A whole turn on the island owner does not prove that the flat pool may share it.
+        boolean island = entity instanceof Mob && MobAdmission.current().admits(entity.getClass(), EntityType.getKey(entity.getType()));
+        return (byte) (flags | (island ? SYNC_FLAT_ONLY : SYNC_API_UNSUPPORTED));
     }
 
     public static void setServer(MinecraftServer server) {

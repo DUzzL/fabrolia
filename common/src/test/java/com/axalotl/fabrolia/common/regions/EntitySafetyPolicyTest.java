@@ -63,10 +63,13 @@ class EntitySafetyPolicyTest {
 
             passengers(middle, unsupported);
             assertTrue(ParallelProcessor.requiresMainThread(root));
+            assertTrue(ParallelProcessor.requiresMainThreadBesidesPlayers(root),
+                    "a player mount must not bypass an unsupported passenger");
             assertTrue(ParallelProcessor.shouldTickSynchronously(root));
 
             passengers(middle, compatible);
             assertFalse(ParallelProcessor.requiresMainThread(root));
+            assertFalse(ParallelProcessor.requiresMainThreadBesidesPlayers(root));
             assertFalse(ParallelProcessor.shouldTickSynchronously(root));
 
             passengers(middle);

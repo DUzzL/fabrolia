@@ -2,9 +2,12 @@ package com.axalotl.fabrolia.common.compat.mobs;
 
 import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.tree.ClassNode;
+import org.objectweb.asm.tree.FieldInsnNode;
+import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.FieldNode;
 import org.objectweb.asm.tree.MethodNode;
 
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.file.Files;
@@ -12,68 +15,144 @@ import java.nio.file.Path;
 import java.security.DigestInputStream;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.HexFormat;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.UnaryOperator;
 import java.util.jar.JarFile;
 import java.util.zip.ZipFile;
+import java.util.zip.ZipInputStream;
 
-import static org.objectweb.asm.ClassReader.SKIP_CODE;
-import static org.objectweb.asm.ClassReader.SKIP_DEBUG;
-import static org.objectweb.asm.ClassReader.SKIP_FRAMES;
-import static org.objectweb.asm.Opcodes.ACC_ABSTRACT;
-import static org.objectweb.asm.Opcodes.ACC_INTERFACE;
+import static org.objectweb.asm.ClassReader.*;
+import static org.objectweb.asm.Opcodes.*;
 
-/** One jar is the closed part of the call graph. Never resolve a mod class through the VM. */
+/** Whole-pack hierarchy, jar-local call graphs. No game or mod classes are resolved by the VM. */
 public final class MobAnalysis {
     public enum Kind { CLEAN, SCRATCH_ONLY, COLLECTIONS, COUNTERS, CHECK_THEN_ACT, UNKNOWN, NEEDS_MAIN }
     public record Finding(Kind kind, String source, String reason) {}
     public record Verdict(Kind kind, List<Finding> findings) {}
     public record Report(String hash, Map<String, Verdict> mobs) {}
 
-    // Only keep results. Neither the jar nor the instruction trees survive the scan.
-    private static final Map<String, Report> CACHE = new ConcurrentHashMap<>();
+    // Dependencies affect dispatch too. Store results, never the open jars or instruction trees.
+    private static final Map<List<String>, Map<String, Report>> CACHE = new ConcurrentHashMap<>();
     private static final Map<String, ClassNode> VANILLA = new ConcurrentHashMap<>();
     static final String MINECRAFT = "net/minecraft/";
     static final String ENTITY = MINECRAFT + "world/entity/Entity";
     static final String MOB = MINECRAFT + "world/entity/Mob";
-    private final Map<String, ClassNode> classes;
+    static final String SAVED = MINECRAFT + "world/level/saveddata/SavedData";
+    private final Map<String, ClassNode> classes = new HashMap<>();
+    private final Map<String, byte[]> bytes = new HashMap<>();
+    private final Map<String, String> owners = new HashMap<>();
+    private final Map<String, List<String>> children = new HashMap<>();
     private final Map<Finding, Finding> sharedFindings = new HashMap<>();
+    private final Map<String, List<String>> mixins = new HashMap<>();
+    private static final Map<String, Set<String>> ACTIVE_MIXINS = new ConcurrentHashMap<>();
+    private final UnaryOperator<String> intermediary;
 
-    MobAnalysis(Map<String, ClassNode> classes) {
-        this.classes = classes;
+    private MobAnalysis(UnaryOperator<String> intermediary) {
+        this.intermediary = intermediary;
+    }
+
+    public static void observeTargets(List<String> targets, String mixin) {
+        for (String target : targets) {
+            if (target.startsWith("net.minecraft.")) continue;
+            ACTIVE_MIXINS.computeIfAbsent(target.replace('.', '/'), k -> ConcurrentHashMap.newKeySet()).add(mixin.replace('.', '/'));
+        }
     }
 
     public static Report scan(Path jar) throws IOException {
-        String hash = hash(jar);
-        Report hit = CACHE.get(hash);
-        if (hit != null) return hit;
-        Map<String, ClassNode> classes = new HashMap<>();
-        try (var file = new JarFile(jar.toFile(), false, ZipFile.OPEN_READ, Runtime.version())) {
+        return scanPack(List.of(jar), UnaryOperator.identity()).get(jar);
+    }
+
+    public static Map<Path, Report> scanPack(List<Path> paths, UnaryOperator<String> intermediary) throws IOException {
+        Map<Path, String> hashes = new LinkedHashMap<>();
+        for (Path path : paths) hashes.put(path, hash(path));
+        var key = List.copyOf(hashes.values());
+        var reports = CACHE.get(key);
+        if (reports == null) {
+            var pack = new MobAnalysis(intermediary);
+            for (var entry : hashes.entrySet()) pack.read(entry.getKey(), entry.getValue());
+            reports = pack.analyse(key);
+            CACHE.put(key, reports);
+        }
+        Map<Path, Report> result = new LinkedHashMap<>();
+        for (var entry : hashes.entrySet()) result.put(entry.getKey(), reports.get(entry.getValue()));
+        return result;
+    }
+
+    private void read(Path path, String hash) throws IOException {
+        try (var file = new JarFile(path.toFile(), false, ZipFile.OPEN_READ, Runtime.version())) {
             var entries = file.versionedStream().iterator();
             while (entries.hasNext()) {
                 var entry = entries.next();
-                if (!entry.getName().endsWith(".class") || entry.getName().startsWith("META-INF/")) continue;
+                if (!relevant(entry.getName())) continue;
                 try (var in = file.getInputStream(entry)) {
-                    var reader = new ClassReader(in);
-                    var node = new ClassNode();
-                    reader.accept(node, SKIP_DEBUG | SKIP_FRAMES);
-                    if (classes.put(node.name, node) != null) throw new IOException("Duplicate class " + node.name);
+                    accept(entry.getName(), in.readAllBytes(), hash);
                 }
             }
         }
-        var analysis = new MobAnalysis(classes);
-        Map<String, Verdict> mobs = new HashMap<>();
-        for (ClassNode node : classes.values()) {
-            if ((node.access & (ACC_ABSTRACT | ACC_INTERFACE)) == 0 && analysis.is(node.name, MOB)) {
-                mobs.put(node.name.replace('/', '.'), new MobClosure(analysis).inspect(node));
+    }
+
+    private static boolean relevant(String name) {
+        return name.endsWith(".class") && !name.startsWith("META-INF/") && !name.equals("module-info.class")
+                || name.endsWith(".jar") && (name.startsWith("META-INF/jars/") || name.startsWith("META-INF/jarjar/"));
+    }
+
+    private void accept(String name, byte[] data, String hash) throws IOException {
+        if (name.endsWith(".jar")) {
+            try (var zip = new ZipInputStream(new ByteArrayInputStream(data))) {
+                for (var entry = zip.getNextEntry(); entry != null; entry = zip.getNextEntry()) {
+                    if (relevant(entry.getName())) accept(entry.getName(), zip.readAllBytes(), hash);
+                }
+            }
+            return;
+        }
+        var reader = new ClassReader(data);
+        String type = reader.getClassName();
+        if (type.startsWith(MINECRAFT) || owners.putIfAbsent(type, hash) != null) return;
+        var header = new ClassNode();
+        reader.accept(header, SKIP_DEBUG | SKIP_FRAMES | SKIP_CODE);
+        header.superName = mapped(header.superName);
+        classes.put(type, header);
+        bytes.put(type, data);
+        children.computeIfAbsent(header.superName, k -> new ArrayList<>()).add(type);
+        for (String iface : header.interfaces) children.computeIfAbsent(iface, k -> new ArrayList<>()).add(type);
+        if (header.invisibleAnnotations == null) return;
+        for (var annotation : header.invisibleAnnotations) {
+            if (!annotation.desc.equals("Lorg/spongepowered/asm/mixin/Mixin;") || annotation.values == null) continue;
+            for (int i = 0; i < annotation.values.size(); i += 2) {
+                if (!(annotation.values.get(i + 1) instanceof List<?> targets)) continue;
+                for (Object target : targets) {
+                    String owner = target instanceof org.objectweb.asm.Type t ? t.getInternalName() : target.toString().replace('.', '/');
+                    if (!owner.startsWith(MINECRAFT)) mixins.computeIfAbsent(owner, k -> new ArrayList<>()).add(type);
+                }
             }
         }
-        Report report = new Report(hash, Map.copyOf(mobs));
-        Report previous = CACHE.putIfAbsent(hash, report);
-        return previous == null ? report : previous;
+    }
+
+    String mapped(String name) {
+        return name != null && name.startsWith("net/minecraft/class_") ? intermediary.apply(name) : name;
+    }
+
+    private Map<String, Report> analyse(List<String> hashes) throws IOException {
+        Map<String, Map<String, Verdict>> mobs = new HashMap<>();
+        for (String hash : hashes) mobs.put(hash, new HashMap<>());
+        for (String name : owners.keySet()) {
+            if ((classes.get(name).access & (ACC_ABSTRACT | ACC_INTERFACE)) == 0 && is(name, MOB)) {
+                var verdict = new MobClosure(this).inspect(own(name));
+                mobs.get(owners.get(name)).put(name.replace('/', '.'), verdict);
+            }
+        }
+        Map<String, Report> result = new HashMap<>();
+        mobs.forEach((hash, types) -> result.put(hash, new Report(hash, Map.copyOf(types))));
+        return Map.copyOf(result);
     }
 
     private static String hash(Path path) throws IOException {
@@ -89,18 +168,52 @@ public final class MobAnalysis {
         return HexFormat.of().formatHex(digest.digest());
     }
 
-    // Packs can have hundreds of subclasses with the same AI, logging and network code.
     Finding finding(Kind kind, String source, String reason) {
         var finding = new Finding(kind, source, reason);
         return sharedFindings.computeIfAbsent(finding, key -> key);
     }
 
     ClassNode own(String name) {
+        byte[] data = bytes.remove(name);
+        if (data != null) {
+            var node = new ClassNode();
+            new ClassReader(data).accept(node, SKIP_DEBUG | SKIP_FRAMES);
+            node.superName = mapped(node.superName);
+            classes.put(name, node);
+        }
         return classes.get(name);
     }
 
+    /** A Map declaration alone says nothing about the atomicity of computeIfAbsent. */
+    boolean concurrentCache(FieldInsnNode read) {
+        ClassNode type = own(read.owner);
+        if (type == null || type.fields.stream().noneMatch(f -> f.name.equals(read.name) && f.desc.equals(read.desc)
+                && (f.access & (ACC_FINAL | ACC_STATIC)) == (ACC_FINAL | ACC_STATIC))) return false;
+        var init = method(type, "<clinit>", "()V");
+        if (init == null) return false;
+        boolean assigned = false;
+        for (var op : init.instructions) {
+            if (!(op instanceof FieldInsnNode store) || store.getOpcode() != PUTSTATIC
+                    || !store.owner.equals(read.owner) || !store.name.equals(read.name)) continue;
+            if (!(store.getPrevious() instanceof MethodInsnNode call) || call.getOpcode() != INVOKESPECIAL
+                    || !call.name.equals("<init>") || !call.owner.equals("java/util/concurrent/ConcurrentHashMap")) return false;
+            assigned = true;
+        }
+        return assigned;
+    }
+
+    boolean sameJar(String left, String right) {
+        return owners.get(left) != null && owners.get(left).equals(owners.get(right));
+    }
+
+    Iterable<String> mixins(String name) {
+        var active = ACTIVE_MIXINS.get(name);
+        return active != null ? active : mixins.getOrDefault(name, List.of());
+    }
+
     ClassNode lookup(String name) throws IOException {
-        if (name == null || !name.startsWith(MINECRAFT)) return own(name);
+        name = mapped(name);
+        if (name == null || !name.startsWith(MINECRAFT)) return classes.get(name);
         ClassNode header = VANILLA.get(name);
         if (header != null) return header;
         try (var in = MobAnalysis.class.getResourceAsStream("/" + name + ".class")) {
@@ -136,6 +249,23 @@ public final class MobAnalysis {
             name = type.superName;
         }
         return null;
+    }
+
+    List<ClassNode> implementations(String name, String member, String descriptor) throws IOException {
+        var queue = new ArrayDeque<String>();
+        var visited = new HashSet<String>();
+        var targets = new ArrayList<ClassNode>();
+        queue.add(name);
+        while (!queue.isEmpty() && targets.size() <= 20) {
+            String next = queue.removeFirst();
+            if (!visited.add(next)) continue;
+            queue.addAll(children.getOrDefault(next, List.of()));
+            var type = classes.get(next);
+            if (type == null) continue;
+            var body = method(type, member, descriptor);
+            if (body != null && (body.access & ACC_ABSTRACT) == 0) targets.add(own(next));
+        }
+        return targets;
     }
 
     static MethodNode method(ClassNode owner, String name, String descriptor) {

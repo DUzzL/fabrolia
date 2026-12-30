@@ -3,6 +3,7 @@ package com.axalotl.fabrolia.neoforge;
 import com.axalotl.fabrolia.common.FabroliaCommon;
 import com.axalotl.fabrolia.common.ParallelProcessor;
 import com.axalotl.fabrolia.common.commands.FabroliaCommand;
+import com.axalotl.fabrolia.common.compat.mobs.MobAdmission;
 import com.axalotl.fabrolia.common.config.OptimizationStatuses;
 import com.axalotl.fabrolia.common.regions.FreshBlockEntities;
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
@@ -13,6 +14,7 @@ import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.neoforged.bus.api.SubscribeEvent;
+import net.neoforged.fml.ModList;
 import net.neoforged.fml.common.Mod;
 import net.neoforged.fml.config.ModConfig;
 import net.neoforged.fml.javafmlmod.FMLModContainer;
@@ -52,6 +54,9 @@ public class FabroliaNeoForge extends FabroliaCommon {
     public void onServerAboutToStart(ServerAboutToStartEvent event) {
         LOGGER.info("Fabrolia Setting up thread-pool...");
         loadConfig();
+        MobAdmission.start(ModList.get().getModFiles().stream()
+                .filter(info -> info.getMods().stream().noneMatch(mod -> mod.getModId().equals("minecraft")))
+                .map(info -> info.getFile().getFilePath()), name -> name);
         ParallelProcessor.setServer(event.getServer());
         ParallelProcessor.setupThreadPool(getParallelism());
         RegionScheduler.start(event.getServer());

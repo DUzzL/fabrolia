@@ -43,6 +43,8 @@ public class FabroliaConfig {
     public static final boolean DEFAULT_ISLAND_CROWD_PARALLEL = true;
     /** Requested at the next process start; mixins cannot be installed by a config reload. */
     public static volatile boolean islandCrowdParallel = DEFAULT_ISLAND_CROWD_PARALLEL;
+    public static volatile boolean islandModdedMobs = true;
+    public static volatile Set<String> islandModdedMobExclusions = Set.of();
     /** Couples linked Overworld/Nether islands to one deadline anchor and lower-TPS-wins cadence. */
     public static volatile boolean fabroliaCrossDimCoupling = true;
     /**

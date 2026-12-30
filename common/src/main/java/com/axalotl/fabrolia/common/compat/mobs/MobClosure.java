@@ -3,17 +3,7 @@ package com.axalotl.fabrolia.common.compat.mobs;
 import org.objectweb.asm.ConstantDynamic;
 import org.objectweb.asm.Handle;
 import org.objectweb.asm.Type;
-import org.objectweb.asm.tree.AbstractInsnNode;
-import org.objectweb.asm.tree.ClassNode;
-import org.objectweb.asm.tree.FieldInsnNode;
-import org.objectweb.asm.tree.FieldNode;
-import org.objectweb.asm.tree.InsnNode;
-import org.objectweb.asm.tree.InvokeDynamicInsnNode;
-import org.objectweb.asm.tree.JumpInsnNode;
-import org.objectweb.asm.tree.LdcInsnNode;
-import org.objectweb.asm.tree.MethodInsnNode;
-import org.objectweb.asm.tree.MethodNode;
-import org.objectweb.asm.tree.TypeInsnNode;
+import org.objectweb.asm.tree.*;
 import org.objectweb.asm.tree.analysis.Analyzer;
 import org.objectweb.asm.tree.analysis.AnalyzerException;
 import org.objectweb.asm.tree.analysis.Frame;
@@ -22,56 +12,45 @@ import org.objectweb.asm.tree.analysis.SourceValue;
 
 import java.io.IOException;
 import java.util.ArrayDeque;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 import static com.axalotl.fabrolia.common.compat.mobs.MobAnalysis.*;
 import static com.axalotl.fabrolia.common.compat.mobs.MobAnalysis.Kind.*;
 import static org.objectweb.asm.Opcodes.*;
 
-/** Follows local calls and callbacks installed by the mob, not the internals of the game or libraries. */
+/** Follow foreign code. Calls into the engine use the same island hooks as a vanilla mob. */
 final class MobClosure {
     private static final Set<String> ROOTS = Set.of("tick", "aiStep", "customServerAiStep", "serverAiStep",
             "baseTick", "rideTick", "registerGoals", "makeBrain", "brainProvider", "getBrain", "doTick",
             "createNavigation", "hurt", "hurtServer", "push", "doPush", "defineSynchedData", "onSyncedDataUpdated",
             "checkDespawn", "startSeenByPlayer", "stopSeenByPlayer", "canUse", "canContinueToUse", "start", "stop");
-    private static final Set<String> CONSTANTS = Set.of("Ljava/lang/String;", "Ljava/lang/Class;", "Ljava/lang/Integer;",
-            "Ljava/lang/Float;", "Ljava/lang/Double;", "Ljava/lang/Boolean;", "Ljava/lang/Long;", "Ljava/util/UUID;",
-            "Lnet/minecraft/network/syncher/EntityDataAccessor;", "Lnet/minecraft/resources/Identifier;",
-            "Lnet/minecraft/resources/ResourceKey;", "Lnet/minecraft/tags/TagKey;", "Lnet/minecraft/sounds/SoundEvent;",
-            "Lnet/minecraft/world/entity/EntityType;", "Lnet/minecraft/world/phys/Vec3;", "Lnet/minecraft/world/item/Item;",
-            "Lnet/minecraft/world/level/block/Block;", "Lnet/minecraft/core/particles/SimpleParticleType;");
-    private static final Set<String> COLLECTION_TYPES = Set.of("Map", "HashMap", "Set", "HashSet", "List", "ArrayList",
-            "Collection", "LinkedHashMap", "LinkedHashSet", "TreeMap", "TreeSet", "ArrayDeque", "Queue", "Deque");
     private static final Set<String> CHECK = Set.of("get", "contains", "containsKey", "containsValue", "getOrDefault",
             "isEmpty", "size", "peek", "indexOf");
     private static final Set<String> CHANGE = Set.of("put", "putAll", "remove", "add", "addAll", "clear", "set",
-            "replace", "putIfAbsent", "compute", "computeIfAbsent", "merge", "offer", "poll", "push", "pop");
-    private static final Set<String> MAIN_CALLS = Set.of("performCommand", "performPrefixedCommand", "executeCommand",
-            "getCommands", "getChunk", "getChunkSource", "getChunkAt", "getChunkFuture", "getChunkForLighting",
-            "getLevel", "getAllLevels", "getServer", "getPlayerList", "getDataStorage", "getSavedData",
-            "sendToAll", "sendToAllPlayers", "broadcastAll", "broadcastSystemMessage", "getPlayers", "saveEverything",
-            "saveAllChunks", "teleport", "teleportTo", "changeDimension", "addFreshEntity", "addFreshEntityWithPassengers");
-    private static final Set<String> MUTATIONS = Set.of("heal", "hurt", "hurtServer", "kill", "discard", "push", "move",
-            "knockback", "startRiding", "stopRiding", "ejectPassengers", "igniteForSeconds", "spawnAtLocation", "die",
-            "doHurtTarget", "playSound", "playLocalSound", "sendParticles", "explode", "broadcastEntityEvent");
+            "replace", "putIfAbsent", "compute", "computeIfAbsent", "merge", "offer", "poll", "push", "pop",
+            "removeIf", "removeAll", "replaceAll", "retainAll", "sort", "addTo", "removeInt", "removeLong");
     private record Work(ClassNode owner, MethodNode method) {}
     private final MobAnalysis jar;
     private final ArrayDeque<Work> pending = new ArrayDeque<>();
-    private final Set<MethodNode> seen = new HashSet<>();
+    private final Map<MethodNode, SourceValue[]> inputs = new HashMap<>();
     private final Set<String> callbacks = new HashSet<>();
     private final Set<Finding> findings = new LinkedHashSet<>();
-    private final java.util.Map<String, String> checked = new java.util.LinkedHashMap<>();
+    private final Map<String, String> checked = new LinkedHashMap<>();
     private final Set<String> changed = new HashSet<>();
     private String source;
+    private String caller;
+    private String actor;
 
-    MobClosure(MobAnalysis jar) {
-        this.jar = jar;
-    }
+    MobClosure(MobAnalysis jar) { this.jar = jar; }
 
     Verdict inspect(ClassNode mob) throws IOException {
+        actor = mob.name;
         roots(mob);
         while (!pending.isEmpty()) trace(pending.removeFirst());
         checked.forEach((field, site) -> {
@@ -87,33 +66,51 @@ final class MobClosure {
         return new Verdict(kind, List.copyOf(findings));
     }
 
-    private void add(Kind kind, String reason) {
-        findings.add(jar.finding(kind, source, reason));
-    }
+    private void add(Kind kind, String reason) { findings.add(jar.finding(kind, source, reason)); }
 
-    private void visit(ClassNode node, MethodNode method) {
-        if (seen.add(method)) pending.add(new Work(node, method));
+    // A method can first be reached with a nearby argument and later with a global or UUID-derived one.
+    private void visit(ClassNode owner, MethodNode method, Frame<SourceValue> frame, int captured) {
+        var args = inputs.get(method);
+        boolean enqueue = args == null;
+        if (enqueue) {
+            args = new SourceValue[method.maxLocals];
+            inputs.put(method, args);
+        }
+        int slot = 0;
+        for (int i = 0; i < captured && slot < args.length; i++) {
+            var value = top(frame, captured - 1 - i);
+            if (Origins.shared(value) || value.insns.contains(Origins.REMOTE)) {
+                var previous = args[slot];
+                var merged = previous == null ? value : Origins.MERGER.merge(previous, value);
+                if (!merged.equals(previous)) {
+                    args[slot] = merged;
+                    enqueue = true;
+                }
+            }
+            slot += value.size;
+        }
+        if (enqueue) pending.add(new Work(owner, method));
     }
 
     private void roots(ClassNode node) throws IOException {
         while (node != null && callbacks.add(node.name)) {
-            source = node.name;
-            for (MethodNode method : node.methods) {
+            for (var method : node.methods) {
                 if ((method.access & (ACC_ABSTRACT | ACC_STATIC)) != 0) continue;
-                // Bucket pickup is an interaction, not a turn. Explicit calls still follow this method.
-                if (method.name.equals("getBucketItemStack") && method.desc.equals("()Lnet/minecraft/world/item/ItemStack;")) continue;
-                // Vanilla can dispatch back into overrides, including navigation, tracking and brain callbacks.
-                if (ROOTS.contains(method.name) || method.name.equals("<init>")
-                        || jar.declaring(node.superName, method.name, method.desc, true) != null) visit(node, method);
+                if (ROOTS.contains(method.name) || method.name.startsWith("method_") || method.name.equals("<init>")
+                        || jar.declaring(node.superName, method.name, method.desc, true) != null) visit(node, method, null, 0);
             }
             for (String iface : node.interfaces) {
-                ClassNode local = jar.own(iface);
-                if (local != null) {
-                    for (MethodNode method : local.methods) {
-                        if ((method.access & (ACC_STATIC | ACC_ABSTRACT)) == 0) visit(local, method);
-                    }
-                } else if (!iface.startsWith(MINECRAFT) && !iface.startsWith("java/")) {
-                    add(UNKNOWN, "external interface " + iface);
+                if (jar.sameJar(node.name, iface)) roots(jar.own(iface));
+            }
+            for (String mixin : jar.mixins(node.name)) {
+                var contributor = jar.own(mixin);
+                if (contributor == null) {
+                    findings.add(jar.finding(UNKNOWN, node.name, "missing mixin " + mixin));
+                    continue;
+                }
+                for (var method : contributor.methods) {
+                    if ((method.access & ACC_ABSTRACT) == 0 && (method.visibleAnnotations != null
+                            || method.invisibleAnnotations != null || ROOTS.contains(method.name))) visit(contributor, method, null, 0);
                 }
             }
             node = jar.own(node.superName);
@@ -122,13 +119,15 @@ final class MobClosure {
 
     private void trace(Work work) throws IOException {
         MethodNode method = work.method();
-        source = work.owner().name + "." + method.name + method.desc;
-        if ((method.access & (ACC_SYNCHRONIZED | ACC_NATIVE | ACC_ABSTRACT)) != 0) {
-            add(UNKNOWN, "synchronised or unresolved body " + method.name);
+        caller = work.owner().name;
+        source = caller + "." + method.name + method.desc;
+        if ((method.access & ACC_NATIVE) != 0) {
+            add(UNKNOWN, "native body " + source);
+            return;
         }
         Frame<SourceValue>[] frames;
         try {
-            frames = new Analyzer<>(new Origins()).analyze(work.owner().name, method);
+            frames = new Analyzer<>(new Origins(inputs.get(method))).analyze(caller, method);
         } catch (AnalyzerException invalid) {
             add(UNKNOWN, "unresolved stack: " + invalid.getMessage());
             return;
@@ -141,143 +140,195 @@ final class MobClosure {
             if (insn instanceof FieldInsnNode f) {
                 field(f, frame);
             } else if (insn instanceof MethodInsnNode call) {
-                invoke(call, frame);
+                int args = Type.getArgumentCount(call.desc) + (call.getOpcode() == INVOKESTATIC ? 0 : 1);
+                invoke(call.owner, call.name, call.desc, call.getOpcode(), frame, args);
             } else if (insn instanceof InvokeDynamicInsnNode dynamic) {
-                add(UNKNOWN, "invokedynamic " + dynamic.bsm.getOwner() + "." + dynamic.name);
-                for (Object arg : dynamic.bsmArgs) {
-                    if (arg instanceof Handle h && jar.own(h.getOwner()) != null) {
-                        ClassNode owner = jar.own(h.getOwner());
-                        MethodNode target = method(owner, h.getName(), h.getDesc());
-                        if (target != null) visit(owner, target);
-                    }
-                }
-            } else if (insn instanceof TypeInsnNode t && t.getOpcode() == NEW && jar.own(t.desc) != null) {
-                String caller = source;
+                dynamic(dynamic, frame);
+            } else if (insn instanceof TypeInsnNode t && t.getOpcode() == NEW && jar.sameJar(caller, t.desc)) {
                 roots(jar.own(t.desc));
-                source = caller;
-            } else if (insn.getOpcode() == MONITORENTER || insn instanceof LdcInsnNode ldc
-                    && (ldc.cst instanceof Handle || ldc.cst instanceof ConstantDynamic)) {
-                add(UNKNOWN, "monitor or dynamic constant");
+            } else if (insn instanceof LdcInsnNode ldc && (ldc.cst instanceof Handle || ldc.cst instanceof ConstantDynamic)) {
+                add(UNKNOWN, "dynamic handle or constant");
             } else if (insn instanceof JumpInsnNode && insn.getOpcode() != GOTO && frame.getStackSize() > 0) {
                 for (var origin : top(frame, 0).insns) {
                     if (origin instanceof FieldInsnNode f && f.getOpcode() == GETSTATIC) checked.putIfAbsent(id(f), source);
                 }
+            } else if (insn.getOpcode() >= IASTORE && insn.getOpcode() <= SASTORE) {
+                sharedWrite(top(frame, 2), "array store");
             }
         }
     }
 
-    private static String id(FieldInsnNode field) {
-        return field.owner + "." + field.name;
+    private void dynamic(InvokeDynamicInsnNode dynamic, Frame<SourceValue> frame) throws IOException {
+        String bootstrap = dynamic.bsm.getOwner();
+        if (bootstrap.equals("java/lang/invoke/StringConcatFactory")) return;
+        if (!bootstrap.equals("java/lang/invoke/LambdaMetafactory") && !bootstrap.equals("java/lang/runtime/ObjectMethods")) {
+            add(UNKNOWN, "dynamic bootstrap " + bootstrap);
+            return;
+        }
+        int captured = Type.getArgumentCount(dynamic.desc);
+        for (Object arg : dynamic.bsmArgs) {
+            if (!(arg instanceof Handle h)) continue;
+            int opcode = switch (h.getTag()) {
+                case H_INVOKESTATIC -> INVOKESTATIC;
+                case H_INVOKEINTERFACE -> INVOKEINTERFACE;
+                case H_INVOKEVIRTUAL -> INVOKEVIRTUAL;
+                case H_INVOKESPECIAL, H_NEWINVOKESPECIAL -> INVOKESPECIAL;
+                default -> 0; // record component field handles are reads
+            };
+            if (opcode != 0) invoke(h.getOwner(), h.getName(), h.getDesc(), opcode, frame, captured);
+        }
     }
+
+    private static String id(FieldInsnNode field) { return field.owner + "." + field.name; }
 
     private void field(FieldInsnNode f, Frame<SourceValue> frame) throws IOException {
-        if (f.getOpcode() == GETFIELD) return;
-        if (f.getOpcode() == PUTFIELD) {
-            if (!self(top(frame, 1))) add(jar.is(f.owner, ENTITY) || level(f.owner) ? NEEDS_MAIN : UNKNOWN,
-                    "write through foreign receiver " + id(f));
-            return;
-        }
-        String key = id(f);
-        if (f.getOpcode() == PUTSTATIC) {
-            changed.add(key);
-            add(f.desc.equals("I") || f.desc.equals("J") ? COUNTERS : UNKNOWN, "write " + key);
-            return;
-        }
+        if (f.owner.startsWith(MINECRAFT) || f.getOpcode() == GETFIELD) return;
         ClassNode owner = jar.declaring(f.owner, f.name, f.desc, false);
-        if (level(f.desc) || f.desc.contains("MinecraftServer;") || f.desc.contains("SavedData;")
-                || f.desc.startsWith("L") && jar.is(Type.getType(f.desc).getInternalName(), MINECRAFT + "world/level/saveddata/SavedData")) {
-            add(NEEDS_MAIN, "shared world state " + key);
-        } else if (owner == null) {
-            add(UNKNOWN, "unresolved static " + key);
-        } else if (!owner.name.startsWith(MINECRAFT)) {
-            FieldNode field = owner.fields.stream().filter(x -> x.name.equals(f.name) && x.desc.equals(f.desc)).findFirst().orElseThrow();
-            if ((field.access & ACC_FINAL) != 0 && (f.desc.length() == 1 || CONSTANTS.contains(f.desc))) return;
-            if (collection(f.desc)) add(COLLECTIONS, "shared collection " + key);
-            else if (f.desc.contains("MutableBlockPos;") || f.desc.startsWith("Lorg/joml/Vector")) {
-                add(SCRATCH_ONLY, "mutable scratch " + key);
-            } else if (f.desc.equals("I") || f.desc.equals("J")) add(COUNTERS, "shared number " + key);
-            else add(UNKNOWN, "mutable static or singleton " + key);
+        if (owner == null || owner.name.startsWith(MINECRAFT)) return;
+        String key = id(f);
+        if (f.getOpcode() == PUTFIELD) {
+            var receiver = top(frame, 1);
+            sharedWrite(receiver, "field " + key);
+            if (jar.is(owner.name, ENTITY) && (Origins.shared(receiver) || receiver.insns.contains(Origins.REMOTE))) {
+                add(NEEDS_MAIN, "remote entity field " + key);
+            }
+        } else if (f.getOpcode() == PUTSTATIC) {
+            changed.add(key);
+            add(f.desc.equals("I") || f.desc.equals("J") ? COUNTERS : CHECK_THEN_ACT, "write " + key);
+        } else if (f.desc.startsWith("L")) {
+            String type = Type.getType(f.desc).getInternalName();
+            if (jar.is(type, MINECRAFT + "world/level/Level") || jar.is(type, MINECRAFT + "server/MinecraftServer")
+                    || jar.is(type, SAVED)) add(NEEDS_MAIN, "shared world state " + key);
         }
     }
 
-    private static boolean level(String name) {
-        return name.contains("/level/Level;") || name.endsWith("/level/Level") || name.contains("/level/ServerLevel");
+    private void sharedWrite(SourceValue receiver, String operation) {
+        for (var origin : receiver.insns) {
+            if (!(origin instanceof FieldInsnNode f) || f.getOpcode() != GETSTATIC || f.owner.startsWith(MINECRAFT)) continue;
+            String field = id(f);
+            changed.add(field);
+            if (operation.equals("java/util/Map.computeIfAbsent") && jar.concurrentCache(f)) continue;
+            Kind kind = f.desc.contains("MutableBlockPos;") || f.desc.startsWith("Lorg/joml/Vector") ? SCRATCH_ONLY
+                    : f.desc.startsWith("Ljava/util/") || f.desc.startsWith("Lit/unimi/dsi/fastutil/") ? COLLECTIONS : CHECK_THEN_ACT;
+            add(kind, field + " via " + operation);
+        }
     }
 
-    private static boolean collection(String descriptor) {
-        return descriptor.startsWith("Lit/unimi/dsi/fastutil/") || descriptor.startsWith("Ljava/util/")
-                && COLLECTION_TYPES.contains(descriptor.substring(11, descriptor.length() - 1));
-    }
-
-    private void invoke(MethodInsnNode call, Frame<SourceValue> frame) throws IOException {
-        String owner = call.owner, name = call.name;
+    private void invoke(String owner, String name, String desc, int opcode, Frame<SourceValue> frame, int captured) throws IOException {
         String id = owner + "." + name;
-        boolean instance = call.getOpcode() != INVOKESTATIC;
-        SourceValue receiver = instance ? top(frame, Type.getArgumentTypes(call.desc).length) : null;
-        if (instance) {
-            for (var origin : receiver.insns) {
-                if (origin instanceof FieldInsnNode f && f.getOpcode() == GETSTATIC && collection(f.desc)) {
-                    if (CHECK.contains(name)) checked.putIfAbsent(id(f), source);
-                    if (CHANGE.contains(name)) changed.add(id(f));
+        boolean instance = opcode != INVOKESTATIC;
+        SourceValue receiver = instance && captured > 0 ? top(frame, captured - 1) : null;
+        if (receiver != null) {
+            if (CHECK.contains(name)) {
+                for (var origin : receiver.insns) {
+                    if (origin instanceof FieldInsnNode f && f.getOpcode() == GETSTATIC) checked.putIfAbsent(id(f), source);
                 }
             }
+            if (owner.startsWith("java/util/") || owner.startsWith("it/unimi/dsi/fastutil/")
+                    || owner.startsWith("org/joml/") || owner.contains("MutableBlockPos") || owner.endsWith("RandomSource")) {
+                if (CHANGE.contains(name) || name.startsWith("set") || name.startsWith("compute")
+                        || name.startsWith("next") && owner.contains("Random")
+                        || name.startsWith("increment") || name.startsWith("decrement")) sharedWrite(receiver, id);
+            }
         }
-        if (MAIN_CALLS.contains(name) || owner.startsWith(MINECRAFT + "commands/") || owner.contains("SavedData")
-                || owner.contains("ServerPlayNetworking") || owner.contains("PacketDistributor")
-                || owner.equals(MINECRAFT + "server/MinecraftServer")) add(NEEDS_MAIN, id);
-        if (owner.startsWith("java/lang/reflect/") || owner.startsWith("java/lang/invoke/") || owner.equals("java/lang/Class")
-                || owner.startsWith("java/lang/Thread") || owner.startsWith("java/util/concurrent/")
-                || owner.equals("java/util/Timer") || name.equals("parallelStream") || name.equals("wait")) {
-            add(UNKNOWN, "reflection, thread or executor " + id);
-        }
-        if (instance && !self(receiver) && !name.equals("<init>") && (jar.is(owner, ENTITY) || level(owner))
-                && (MUTATIONS.contains(name) || name.startsWith("set") || name.startsWith("add") || name.startsWith("remove")
-                    || name.startsWith("destroy") || name.startsWith("change") || name.startsWith("hurt"))) {
-            add(NEEDS_MAIN, "possible foreign write " + id);
-        }
-        if (call.getOpcode() == INVOKEINTERFACE && (owner.startsWith("java/util/function/") || owner.equals("java/lang/Runnable"))) {
-            add(UNKNOWN, "unresolved virtual call " + id);
-        }
-        if (owner.startsWith(MINECRAFT) || owner.startsWith("java/") || owner.startsWith("[")
-                || owner.startsWith("com/google/common/") || owner.startsWith("org/joml/")
-                || owner.startsWith("it/unimi/dsi/fastutil/") || owner.startsWith("com/mojang/")) return;
-        ClassNode target = jar.declaring(owner, name, call.desc, true);
-        if (target == null) {
-            add(UNKNOWN, "unresolved call " + id);
+        if (owner.startsWith(MINECRAFT)) {
+            // Server lifecycle, command dispatch and registry mutation are not ordinary world effects.
+            if (name.equals("performCommand") || name.equals("performPrefixedCommand") || name.equals("executeCommand")
+                    || name.equals("saveEverything") || name.equals("saveAllChunks") || name.equals("halt") || name.equals("stopServer")
+                    || owner.contains("Registry") && name.startsWith("register")
+                    || owner.contains("MinecraftServer") && (name.startsWith("submit") || name.startsWith("execute"))) add(NEEDS_MAIN, id);
             return;
         }
-        if (target.name.startsWith(MINECRAFT)) return;
-        MethodNode body = method(target, name, call.desc);
-        if (instance && call.getOpcode() != INVOKESPECIAL && !self(receiver)
-                && (body.access & (ACC_FINAL | ACC_PRIVATE)) == 0 && (target.access & ACC_FINAL) == 0) {
-            add(UNKNOWN, "unresolved virtual call " + id);
+        if (owner.startsWith("java/lang/reflect/") || owner.startsWith("java/lang/invoke/")
+                || owner.equals("java/lang/Class") && (name.equals("forName") || name.startsWith("getDeclared")
+                    || name.startsWith("getMethod") || name.startsWith("getField") || name.equals("newInstance"))
+                || owner.startsWith("javax/script/") || owner.startsWith("org/graalvm/polyglot/")) {
+            add(UNKNOWN, "reflection, handle or script " + id);
+            return;
         }
-        visit(target, body);
+        if (owner.startsWith("java/lang/Thread") && (name.equals("<init>") || name.equals("start") || name.equals("join"))
+                || owner.startsWith("java/util/concurrent/") && (owner.contains("Executor") || owner.contains("ForkJoin")
+                    || owner.contains("Future") && (name.equals("get") || name.equals("join") || name.endsWith("Async")))
+                || owner.equals("java/util/Timer") || name.equals("parallelStream") || name.equals("wait")) {
+            add(NEEDS_MAIN, "thread, executor or wait " + id);
+            return;
+        }
+        if (owner.startsWith("java/") || owner.startsWith("[") || owner.startsWith("com/mojang/")
+                || owner.startsWith("kotlin/") || owner.startsWith("kotlinx/")) return;
+        if (jar.is(owner, SAVED)) add(NEEDS_MAIN, "mod SavedData " + id);
+        if (!jar.sameJar(caller, owner) && !callbacks.contains(owner)) {
+            if (jar.lookup(owner) == null && owner.startsWith(caller.substring(0, caller.lastIndexOf('/') + 1))) {
+                add(UNKNOWN, "missing helper " + id);
+            }
+            return;
+        }
+        boolean virtual = opcode == INVOKEVIRTUAL || opcode == INVOKEINTERFACE;
+        boolean exact = virtual && receiver != null && receiver.insns.size() == 1 && receiver.insns.contains(Origins.THIS)
+                && jar.is(actor, caller) && jar.is(actor, owner);
+        var target = jar.declaring(exact ? actor : owner, name, desc, true);
+        if (target != null && target.name.startsWith(MINECRAFT)) return;
+        if (target != null) {
+            target = jar.own(target.name);
+            var method = method(target, name, desc);
+            if ((method.access & ACC_ABSTRACT) == 0) visit(target, method, frame, captured);
+            if (exact || !virtual || (method.access & (ACC_FINAL | ACC_PRIVATE)) != 0 || (target.access & ACC_FINAL) != 0) return;
+        }
+        if (virtual) {
+            var implementations = jar.implementations(owner, name, desc);
+            if (implementations.size() > 20) {
+                add(UNKNOWN, "more than 20 virtual targets " + id);
+            } else {
+                for (var impl : implementations) visit(impl, method(impl, name, desc), frame, captured);
+            }
+        }
     }
 
     private static SourceValue top(Frame<SourceValue> frame, int below) {
         return frame.getStack(frame.getStackSize() - below - 1);
     }
 
-    private static boolean self(SourceValue value) {
-        return value.insns.size() == 1 && value.insns.contains(Origins.THIS);
-    }
-
-    /** Distinguish this from a parameter even after a cast, temporary, DUP or control-flow merge. */
+    /** Tags survive temporaries, casts, captured arguments and control-flow joins. */
     private static final class Origins extends SourceInterpreter {
         static final InsnNode THIS = new InsnNode(NOP);
-        static final InsnNode OTHER = new InsnNode(NOP);
+        static final InsnNode REMOTE = new InsnNode(NOP);
+        static final SourceInterpreter MERGER = new SourceInterpreter();
+        final SourceValue[] args;
 
-        Origins() { super(ASM9); }
+        Origins(SourceValue[] args) { super(ASM9); this.args = args; }
+
+        static boolean shared(SourceValue value) {
+            for (var origin : value.insns) if (origin.getOpcode() == GETSTATIC) return true;
+            return false;
+        }
 
         @Override public SourceValue newParameterValue(boolean instance, int local, Type type) {
-            return new SourceValue(type.getSize(), instance && local == 0 ? THIS : OTHER);
+            if (args[local] != null) return args[local];
+            return instance && local == 0 ? new SourceValue(1, THIS) : new SourceValue(type.getSize());
         }
 
         @Override public SourceValue copyOperation(AbstractInsnNode insn, SourceValue value) { return value; }
 
         @Override public SourceValue unaryOperation(AbstractInsnNode insn, SourceValue value) {
-            return insn.getOpcode() == CHECKCAST ? value : super.unaryOperation(insn, value);
+            if (insn.getOpcode() == CHECKCAST) return value;
+            if (insn instanceof FieldInsnNode field && field.getOpcode() == GETFIELD && field.desc.startsWith("L")
+                    && (shared(value) || value.insns.contains(REMOTE))) return value;
+            return super.unaryOperation(insn, value);
+        }
+
+        @Override public SourceValue naryOperation(AbstractInsnNode insn, List<? extends SourceValue> values) {
+            if (insn instanceof MethodInsnNode call && Type.getReturnType(call.desc).getSort() == Type.OBJECT) {
+                if (call.desc.contains("Ljava/util/UUID;") || call.name.equals("getEntity") && call.owner.endsWith("Level")
+                        || call.name.equals("getOwner") || call.name.equals("getPlayerByUUID") || call.owner.contains("SavedData")) {
+                    return new SourceValue(1, REMOTE);
+                }
+                // A view can carry a global receiver. A factory (EntityType.create, Block.defaultBlockState)
+                // returns a different object, not an alias of the global registration.
+                if (call.getOpcode() != INVOKESTATIC && !values.isEmpty() && (call.name.equals("get")
+                        || call.name.equals("next") || call.name.equals("iterator") || call.name.equals("values")
+                        || call.name.equals("entrySet") || call.name.equals("keySet") || call.name.equals("orElse"))
+                        && (shared(values.getFirst()) || values.getFirst().insns.contains(REMOTE))) return values.getFirst();
+            }
+            return super.naryOperation(insn, values);
         }
     }
 }

@@ -41,6 +41,8 @@ public class FabroliaConfig {
 
     private static final ModConfigSpec.BooleanValue islandEntityParallel;
     private static final ModConfigSpec.BooleanValue islandCrowdParallel;
+    private static final ModConfigSpec.BooleanValue islandModdedMobs;
+    private static final ModConfigSpec.ConfigValue<List<? extends String>> islandModdedMobExclusions;
     private static final ModConfigSpec.BooleanValue fabroliaCrossDimCoupling;
 
     static {
@@ -84,6 +86,10 @@ public class FabroliaConfig {
                 .define("islandEntityParallel", com.axalotl.fabrolia.common.config.FabroliaConfig.islandEntityParallel);
         islandCrowdParallel = BUILDER.comment("Tick vanilla mobs together using start-of-wave neighbours and per-turn randomness. On by default; requires a restart.")
                 .define("islandCrowdParallel", com.axalotl.fabrolia.common.config.FabroliaConfig.islandCrowdParallel);
+        islandModdedMobs = BUILDER.comment("Experimental: tick modded mobs on their island. On by default. Requires a restart.")
+                .define("islandModdedMobs", com.axalotl.fabrolia.common.config.FabroliaConfig.islandModdedMobs);
+        islandModdedMobExclusions = BUILDER.comment("Keep a mob type (example:crab) or every type from a mod (example:*) on Main. Requires a restart.")
+                .defineListAllowEmpty("islandModdedMobExclusions", List::of, () -> "", obj -> obj instanceof String);
         fabroliaCrossDimCoupling = BUILDER.comment("Overworld and Nether islands that overlap share one clock anchor and the lower TPS. Runtime: /fabrolia regions crossdim on|off.")
                 .define("fabroliaCrossDimCoupling", com.axalotl.fabrolia.common.config.FabroliaConfig.fabroliaCrossDimCoupling);
         BUILDER.pop();
@@ -107,6 +113,8 @@ public class FabroliaConfig {
 
         com.axalotl.fabrolia.common.config.FabroliaConfig.islandEntityParallel = islandEntityParallel.get();
         com.axalotl.fabrolia.common.config.FabroliaConfig.islandCrowdParallel = islandCrowdParallel.get();
+        com.axalotl.fabrolia.common.config.FabroliaConfig.islandModdedMobs = islandModdedMobs.get();
+        com.axalotl.fabrolia.common.config.FabroliaConfig.islandModdedMobExclusions = Set.copyOf(islandModdedMobExclusions.get());
         com.axalotl.fabrolia.common.config.FabroliaConfig.fabroliaCrossDimCoupling = fabroliaCrossDimCoupling.get();
 
         List<? extends String> entries = synchronizedEntities.get();
@@ -159,6 +167,8 @@ public class FabroliaConfig {
 
         islandEntityParallel.set(com.axalotl.fabrolia.common.config.FabroliaConfig.islandEntityParallel);
         islandCrowdParallel.set(com.axalotl.fabrolia.common.config.FabroliaConfig.islandCrowdParallel);
+        islandModdedMobs.set(com.axalotl.fabrolia.common.config.FabroliaConfig.islandModdedMobs);
+        islandModdedMobExclusions.set(new ArrayList<>(com.axalotl.fabrolia.common.config.FabroliaConfig.islandModdedMobExclusions));
         fabroliaCrossDimCoupling.set(com.axalotl.fabrolia.common.config.FabroliaConfig.fabroliaCrossDimCoupling);
 
         synchronizedEntities.set(new ArrayList<>(com.axalotl.fabrolia.common.config.FabroliaConfig.synchronizedEntities));

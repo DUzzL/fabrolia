@@ -1,6 +1,7 @@
 package com.axalotl.fabrolia.common.commands;
 
 import com.axalotl.fabrolia.common.ParallelProcessor;
+import com.axalotl.fabrolia.common.compat.mobs.MobAdmission;
 import com.axalotl.fabrolia.common.config.OptimizationStatus;
 import com.axalotl.fabrolia.common.config.OptimizationStatuses.Feature;
 import com.axalotl.fabrolia.common.config.OptimizationStatuses.Group;
@@ -57,6 +58,10 @@ final class StatusCommand {
                 }
             }
         }
+        MobAdmission admission = MobAdmission.current();
+        out.section("Mod mobs on islands");
+        out.line("Admission", InfoText.text(admission.status(), ChatFormatting.WHITE));
+        admission.byMod().forEach((mod, reason) -> out.line(mod, InfoText.text(reason, ChatFormatting.GRAY)));
         source.sendSystemMessage(out.build());
         return 1;
     }
