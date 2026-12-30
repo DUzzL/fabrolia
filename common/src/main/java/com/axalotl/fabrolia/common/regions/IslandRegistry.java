@@ -507,6 +507,7 @@ public final class IslandRegistry {
         /** Coordinator is parked waiting on a routed command. Command fences treat the island as quiescent;
          *  topology/save spins must drain the routed batch so that the unit can finish. */
         public volatile boolean waitingOnRoutedCommand;
+        RegionWorkerThread turnLender;
         /** {@code nanoTime} at the end of the last routed mod call (coordinator-only). */
         long modCallEnd;
         /** True while unit block-event capture is open; read by Main while coordinator is parked for a routed body. */

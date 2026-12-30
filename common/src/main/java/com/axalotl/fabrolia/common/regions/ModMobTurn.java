@@ -12,6 +12,7 @@ import java.lang.invoke.MethodHandle;
 import java.util.Arrays;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.concurrent.locks.LockSupport;
 
 /** All opaque callers can reach each other through scripts and commands, so they have a single turn. */
 public final class ModMobTurn {
@@ -77,18 +78,94 @@ public final class ModMobTurn {
     private static boolean acquire(RegionizedServer runtime, IslandRegistry.PIsland owner, RegionWorkerThread worker, Work work) {
         if (!HOLDER.compareAndSet(null, worker)) {
             IslandCommands.endLeaseAtUnitEnd(runtime, owner);
-            while (true) {
-                var result = IslandCommands.parkUnitUntil(runtime, owner, () -> HOLDER.compareAndSet(null, worker),
-                        System.nanoTime() + 25_000_000L, LOANS, null, false, null, null);
-                if (result == IslandCommands.UnitPark.DONE) break;
-                RegionScheduler.throwWorkerFailureIfAny();
-                if (!RegionScheduler.poolRunning()) throw new IllegalStateException("Stopped while waiting for a mod turn");
-                checkStall();
-                if (MobAdmission.current().quarantined(work.id())) return false;
+            var park = worker.turnPark;
+            park.open.set(owner);
+            boolean acquired = false;
+            try {
+                while (!acquired) {
+                    var result = IslandCommands.parkUnitUntil(runtime, owner, () -> park.take(owner, worker),
+                            System.nanoTime() + 25_000_000L, LOANS, null, false, null, null);
+                    acquired = result == IslandCommands.UnitPark.DONE;
+                    if (acquired) break;
+                    RegionScheduler.throwWorkerFailureIfAny();
+                    if (!RegionScheduler.poolRunning()) throw new IllegalStateException("Stopped while waiting for a mod turn");
+                    checkStall();
+                    if (MobAdmission.current().quarantined(work.id())) return false;
+                }
+            } finally {
+                if (!acquired) {
+                    while (!park.open.compareAndSet(owner, null)) LockSupport.parkNanos(20_000L);
+                }
             }
         }
         progress = System.nanoTime();
         return true;
+    }
+
+    /** Before the first write either the coordinator closes the offer to try the turn, or Main borrows it. */
+    static final class Park {
+        private final AtomicReference<IslandRegistry.PIsland> open = new AtomicReference<>();
+        private IslandRegistry.PIsland borrowed;
+        private Thread borrower;
+        private int depth;
+
+        private boolean take(IslandRegistry.PIsland owner, RegionWorkerThread worker) {
+            if (HOLDER.get() != null || !open.compareAndSet(owner, null)) return false;
+            if (HOLDER.compareAndSet(null, worker)) return true;
+            open.set(owner);
+            return false;
+        }
+    }
+
+    private static IslandRegistry.PIsland source(IslandRegistry.PIsland island) {
+        var source = island.containerClaimSource;
+        return source == null ? island : source;
+    }
+
+    static boolean waiting(IslandRegistry.PIsland island) {
+        return island.claimHolder instanceof RegionWorkerThread worker && worker.turnPark.open.get() == source(island);
+    }
+
+    /** A loan stops the coordinator of the whole copper window, not just the requested cell. */
+    static boolean lentToMain(IslandRegistry.PIsland island) {
+        Thread holder = island.turnLender == null ? island.claimHolder : island.turnLender;
+        if (!(holder instanceof RegionWorkerThread worker) || worker.turnPark.borrower != Thread.currentThread()) return false;
+        var source = source(island);
+        return worker.turnPark.borrowed == source && worker.currentDomain == source.domain
+                && (source.claimHolder == worker || source.turnLender == worker)
+                && source.unitClaim.get() && island.unitClaim.get();
+    }
+
+    static boolean borrowClaim(IslandRegistry.PIsland island) {
+        if (!(island.claimHolder instanceof RegionWorkerThread worker)) return false;
+        var park = worker.turnPark;
+        var source = source(island);
+        if (park.borrowed != source) {
+            if (!park.open.compareAndSet(source, null)) return false;
+            if (island.claimHolder != worker || source(island) != source) {
+                park.open.set(source);
+                return false;
+            }
+            park.borrowed = source;
+            park.borrower = Thread.currentThread();
+        }
+        park.depth++;
+        island.turnLender = worker;
+        island.claimHolder = Thread.currentThread();
+        return true;
+    }
+
+    static void returnClaim(IslandRegistry.PIsland island) {
+        var worker = island.turnLender;
+        island.turnLender = null;
+        island.claimHolder = worker;
+        var park = worker.turnPark;
+        if (--park.depth == 0) {
+            var source = park.borrowed;
+            park.borrowed = null;
+            park.borrower = null;
+            park.open.set(source);
+        }
     }
 
     static void checkStall() {
@@ -100,6 +177,7 @@ public final class ModMobTurn {
         var waiting = Thread.currentThread();
         LoggerFactory.getLogger(ModMobTurn.class).error("Mod turn stalled for {}. Main until restart. Holder {}: {} Waiter {}: {}",
                 work.id(), owner.getName(), Arrays.toString(owner.getStackTrace()), waiting.getName(), Arrays.toString(waiting.getStackTrace()));
+        IslandCommands.wakeTurnRequest(owner);
     }
 
     static void request() {

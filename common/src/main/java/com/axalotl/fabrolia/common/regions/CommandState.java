@@ -348,7 +348,7 @@ public final class CommandState {
         try {
             while (true) {
                 // It waits for Main (a routed command), or it is gone: the fence path handles both.
-                if (island.retired || island.hasRoutedWaiter()) {
+                if (island.retired || island.hasRoutedWaiter() || ModMobTurn.waiting(island)) {
                     CLAIM_TIMEOUTS.increment();
                     return false;
                 }

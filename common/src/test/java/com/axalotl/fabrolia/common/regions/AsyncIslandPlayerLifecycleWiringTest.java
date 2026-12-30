@@ -674,6 +674,68 @@ final class AsyncIslandPlayerLifecycleWiringTest {
         }
     }
 
+    @Test
+    void aDisconnectDuringATurnLoanStillWaitsForTheLateSlot() throws Exception {
+        try (Fixture f = new Fixture(2)) {
+            var channel = new EmbeddedChannel();
+            try {
+                f.withIngressMain(() -> withTestClock(() -> {
+                    MainClock.publishForTest(100L, 0L, 50_000_000L);
+                    Connection wire = f.bindWire(channel);
+                    var listener = (TestListener) f.player.connection;
+                    var effects = new ArrayList<String>();
+                    listener.tickBody = () -> effects.add("listener");
+                    listener.disconnectBody = () -> effects.add("disconnect");
+                    assertTrue(AsyncIslandPlayerTicks.connectedForConnectionTick(wire, true, true));
+                    var work = new com.axalotl.fabrolia.common.compat.mobs.MobAdmission.Work(
+                            net.minecraft.resources.Identifier.parse("test:loan"),
+                            com.axalotl.fabrolia.common.compat.mobs.MobAdmission.Way.COOPERATIVE, "");
+                    var early = new java.util.concurrent.CountDownLatch(1);
+                    var entered = new java.util.concurrent.CountDownLatch(1);
+                    var release = new java.util.concurrent.CountDownLatch(1);
+                    var holder = f.submitWorker(worker -> ModMobTurn.run(f.runtime,
+                            new IslandRegistry.PIsland(99, 0), work, () -> {
+                                entered.countDown();
+                                RegionPreparationRoutedCommandTest.await(release, "no disconnect");
+                            }));
+                    assertTrue(entered.await(5, TimeUnit.SECONDS));
+                    var unit = f.submitWorker(worker -> f.withCoordinatorClaim(worker, () -> {
+                        f.publishEarly(100L);
+                        f.moveOffSource();
+                        early.countDown();
+                        ModMobTurn.run(f.runtime, f.island, work, () -> effects.add("mob"));
+                        AsyncIslandPlayerTicks.runLate(f.island);
+                    }));
+                    try {
+                        assertTrue(early.await(5, TimeUnit.SECONDS));
+                        assertTrue(f.pool.enqueueGlobalMainOnly(new TicketsOnTheWay().handOver(73L, () -> {
+                            IslandCommands.mainClaim(f.island);
+                            try {
+                                assertTrue(ModMobTurn.lentToMain(f.island));
+                                wire.disconnect(new DisconnectionDetails(Component.literal("closed")));
+                                wire.handleDisconnection();
+                                assertTrue(f.player.state.mainDisconnectPending);
+                                assertTrue(effects.isEmpty());
+                            } finally {
+                                IslandCommands.mainRelease(f.island);
+                            }
+                        })));
+                        IslandCommands.drainMainChunkServices();
+                    } finally {
+                        release.countDown();
+                    }
+                    holder.get(5, TimeUnit.SECONDS);
+                    unit.get(5, TimeUnit.SECONDS);
+                    f.drainPlayerWork();
+                    assertEquals(List.of("mob", "listener", "disconnect"), effects);
+                    assertEquals(IslandPlayerTurnSession.Phase.DISCONNECTED, f.player.state.session.phase());
+                }));
+            } finally {
+                channel.finishAndReleaseAll();
+            }
+        }
+    }
+
     /**
      * The player mounts between the halves of its turn, whose listener tick then goes to Main. The vehicle ticks it
      * once more in the same tick, as in vanilla, and brings no second listener tick.
@@ -3271,14 +3333,18 @@ final class AsyncIslandPlayerLifecycleWiringTest {
         final Object previousActive = get(RegionScheduler.class, null, "active");
         final boolean previousThreading = FabroliaConfig.enableRegionThreading;
 
-        @SuppressWarnings("unchecked")
         Fixture() throws Exception {
+            this(1);
+        }
+
+        @SuppressWarnings("unchecked")
+        Fixture(int workers) throws Exception {
             assertNull(previousPool);
             MinecraftServer server = (MinecraftServer) unsafe().allocateInstance(com.axalotl.fabrolia.common.regions.TestDedicatedServer.class);
             set(MinecraftServer.class, server, "serverThread", Thread.currentThread());
             set(MinecraftServer.class, server, "levels", Map.of());
             set(net.minecraft.util.thread.BlockableEventLoop.class, server, "pendingRunnables", mainTasks);
-            pool = new RegionWorkerPool(1);
+            pool = new RegionWorkerPool(workers);
             level = (TestLevel) unsafe().allocateInstance(TestLevel.class);
             level.server = server;
             runtime = new RegionizedServer(level, new RegionGrid(3));

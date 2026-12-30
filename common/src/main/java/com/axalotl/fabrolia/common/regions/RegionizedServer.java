@@ -747,7 +747,7 @@ public final class RegionizedServer {
                 // Fence all islands first so in-flight tails drain in parallel instead of chaining serially.
                 intentIslands = publishAllIslandClaimIntents(islandRegistry.islands());
                 for (IslandRegistry.PIsland p : intentIslands.islands) {
-                    if (IslandCommands.mainHolds(p)) continue;
+                    if (IslandCommands.mainHolds(p) || ModMobTurn.lentToMain(p)) continue;
                     current = p;
                     currentClaimed = false;
                     long spinStart = System.nanoTime();
@@ -769,7 +769,7 @@ public final class RegionizedServer {
                         // A unit parked on a routed command keeps its claim until Main runs the batch: release ours,
                         // run it, and retry, since topology and save need the unit to finish, not only to park.
                         if (p.hasRoutedWaiter()
-                                || (orderPark != null && IslandCommands.hasRoutedPending())) {
+                                || (orderPark != null || ModMobTurn.waiting(p)) && IslandCommands.hasRoutedPending()) {
                             Throwable retryFailure = clearAllIslandClaimIntents(intentIslands, null);
                             intentIslands = null;
                             retryFailure = releaseAllIslands(retryFailure);
@@ -3201,7 +3201,7 @@ public final class RegionizedServer {
 
     /** The tick-list order array is scratch after sorting. It then holds the marks of the turns up to the current one. */
     private final class MobPass implements MobBatch.Turns {
-        private static final long SHARED = 1, HELD = 2, ALONE = 3;
+        private static final long SHARED = 1, HELD = 2, ALONE = 3, COOPERATIVE = 4;
         private final IslandVisits visits;
         private final IslandEntityPhaseScope serial;
         private final SerialTurns others;
@@ -3229,6 +3229,19 @@ public final class RegionizedServer {
             for (int i = 0; i < visits.size; i++) {
                 Entity actor = visits.entities[i];
                 long mark = mark(actor);
+                if (mark == COOPERATIVE) {
+                    if (count > 0) wave();
+                    visits.seqs[i] = 0;
+                    others.until(i);
+                    CrowdRandom random = visits.worker.enterVisit(streams, i);
+                    try {
+                        others.until(i + 1);
+                    } finally {
+                        streams.advance(random.leave());
+                        triggers.clear();
+                    }
+                    continue;
+                }
                 if (mark == ALONE) {
                     if (count > 0) wave();
                     mark = 0;
@@ -3269,9 +3282,17 @@ public final class RegionizedServer {
 
         /** 0 is a turn of the owner that no mob notices, ALONE one that no later mob may run ahead of. */
         private long mark(Entity root) {
-            if (root.isPassenger() || root instanceof ServerPlayer) return 0;
             boolean tree = root.isVehicle();
             boolean mob = root instanceof Mob || tree && root.getSelfAndPassengers().anyMatch(Mob.class::isInstance);
+            boolean vanilla = mob && vanillaTree(root);
+            if (mob && !vanilla) {
+                var work = ModMobTurn.work(root);
+                if (work != null && work.way() == MobAdmission.Way.COOPERATIVE) {
+                    MobTurn.ordered("modded");
+                    return COOPERATIVE;
+                }
+            }
+            if (root.isPassenger() || root instanceof ServerPlayer) return 0;
             if (tree && ParallelProcessor.containsServerPlayerTick(root)) {
                 if (mob) MobTurn.ordered("player");
                 return ALONE;
@@ -3280,7 +3301,7 @@ public final class RegionizedServer {
                 if (mob) MobTurn.ordered("alone");
                 return ALONE;
             }
-            if (mob && vanillaTree(root)) return SHARED;
+            if (vanilla) return SHARED;
             if (mob) MobTurn.ordered("modded");
             // Vehicles, armor stands and mannequins push mobs or are pushed by them, so they keep their place among them.
             return mob || root instanceof VehicleEntity
@@ -3594,8 +3615,15 @@ public final class RegionizedServer {
                 var work = ModMobTurn.work(e);
                 if (work != null && IslandCommands.exclusiveCoordinatorIsland(lvl) == region.domain.owner
                         && region.domain.owner != null) {
-                    ModMobTurn.run(this, region.domain.owner, work,
-                            () -> tickOneAdmitted(region, e, lvl, trm, readTickingRange, gate));
+                    ModMobTurn.run(this, region.domain.owner, work, () -> {
+                        if (work.way() == MobAdmission.Way.COOPERATIVE) {
+                            if (e.level() != lvl || e.isRemoved()) return;
+                            long key = ((RegionKeyed) e).fabrolia$getRegionKey();
+                            if (key != region.gridKey && (key == RegionKeyed.NO_REGION
+                                    || islandOwnerOfCell(key) != region.domain.owner)) return;
+                        }
+                        tickOneAdmitted(region, e, lvl, trm, readTickingRange, gate);
+                    });
                     return;
                 }
             }

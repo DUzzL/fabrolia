@@ -228,6 +228,279 @@ class ModMobTurnTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void mainWaitingOnTheFirstIslandServesTheTurnHeldOnTheSecond(boolean rebuild) throws Exception {
+        try (Fixture f = new Fixture(ServerLevel.class, 2, new long[]{1L << 20})) {
+            TestUnsafe.set(RegionizedServer.class, f.runtime, "quiescedIslands", new java.util.ArrayList<>());
+            var waiting = f.runtime.islandRegistry.islands().iterator().next();
+            var holding = waiting == f.island ? f.extra.getFirst() : f.island;
+            var entered = new CountDownLatch(1);
+            var competing = new CountDownLatch(1);
+            var events = new CopyOnWriteArrayList<String>();
+            Runnable holder = () -> ModMobTurn.run(f.runtime, holding, first, () -> {
+                entered.countDown();
+                await(competing, "other island absent");
+                assertTrue(IslandMainCall.exact("shared state", () -> {
+                    assertSame(f.main, Thread.currentThread());
+                    assertSame(first, ModMobTurn.current());
+                    return events.add("request");
+                }));
+            });
+            Runnable waiter = () -> {
+                await(entered, "no turn holder");
+                competing.countDown();
+                ModMobTurn.run(f.runtime, waiting, second, () -> events.add("waiter"));
+            };
+            f.pool.start();
+            IslandMainCallTest.runUnits(f, waiting == f.island ? List.of(waiter, holder) : List.of(holder, waiter), () -> {
+                if (events.contains("snapshot")) return;
+                await(f.published, "no Main request");
+                if (rebuild) assertTrue(f.runtime.quiesceAllIslands());
+                else IslandCommands.mainClaim(waiting);
+                try {
+                    events.add("snapshot");
+                } finally {
+                    if (rebuild) f.runtime.releaseAllIslands();
+                    else IslandCommands.mainRelease(waiting);
+                }
+            });
+            assertEquals(List.of("request", "waiter", "snapshot"), events);
+            assertFalse(MobAdmission.current().hasQuarantine());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void aChunkCallbackCanBorrowTheWaitingUnitWithoutOpeningANestedFence(boolean global) throws Exception {
+        try (Fixture f = new Fixture(ServerLevel.class, 3, new long[]{1L << 20, 2L << 20})) {
+            TestUnsafe.set(RegionizedServer.class, f.runtime, "quiescedIslands", new java.util.ArrayList<>());
+            var order = List.copyOf(f.runtime.islandRegistry.islands());
+            var waiting = order.get(1);
+            var holding = order.get(2);
+            var started = new CountDownLatch(1);
+            var contest = new CountDownLatch(1);
+            var request = new CountDownLatch(1);
+            var events = new CopyOnWriteArrayList<String>();
+            Runnable waiter = () -> {
+                await(started, "absent holder");
+                contest.countDown();
+                ModMobTurn.run(f.runtime, waiting, second, () -> {
+                    assertSame(Thread.currentThread(), waiting.claimHolder);
+                    assertEquals(9_000L, IslandClock.contextTime());
+                    events.add("second");
+                });
+            };
+            Runnable holder = () -> ModMobTurn.run(f.runtime, holding, first, () -> {
+                started.countDown();
+                await(request, "missing chunk load");
+                assertTrue(IslandMainCall.exact("command", () -> events.add("first")));
+            });
+            Runnable idle = () -> {};
+            var bodies = List.of(f.island, f.extra.get(0), f.extra.get(1)).stream()
+                    .map(i -> i == waiting ? waiter : i == holding ? holder : idle).toList();
+            f.pool.start();
+            IslandMainCallTest.runUnits(f, bodies, () -> {
+                if (!events.isEmpty()) return;
+                await(contest, "no contest");
+                assertTrue(f.pool.enqueueGlobalMainOnly(new TicketsOnTheWay().handOver(73L, () -> {
+                    request.countDown();
+                    await(f.published, "no parked request");
+                    boolean took = IslandCommands.mainClaimScoped(waiting);
+                    try {
+                        assertTrue(IslandCommands.mainHolds(waiting) || IslandCommands.mainFenceOwns(waiting));
+                        assertFalse(IslandCommands.fenceWindowHeld());
+                        assertTrue(events.isEmpty());
+                        events.add("load");
+                    } finally {
+                        if (took) IslandCommands.mainRelease(waiting);
+                    }
+                })));
+                if (global) {
+                    assertTrue(IslandCommands.quiesceAllExcept(null));
+                    IslandCommands.releaseAllExcept();
+                } else {
+                    assertTrue(f.runtime.quiesceAllIslands());
+                    f.runtime.releaseAllIslands();
+                }
+            });
+            assertEquals(List.of("load", "first", "second"), events);
+            assertFalse(MobAdmission.current().hasQuarantine());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void aHolderRequestCannotHideTheMonitorOfMain(boolean global) throws Exception {
+        try (Fixture f = new Fixture(ServerLevel.class, 2, new long[]{1L << 20})) {
+            var holding = f.runtime.islandRegistry.identitySnapshot().getFirst();
+            var blocked = holding == f.island ? f.extra.getFirst() : f.island;
+            var monitor = new java.util.concurrent.locks.ReentrantLock();
+            var contending = new CountDownLatch(1);
+            var completed = new AtomicInteger();
+            Runnable holder = () -> ModMobTurn.run(f.runtime, holding, first, () ->
+                    assertEquals(1, IslandMainCall.exact("command", completed::incrementAndGet).intValue()));
+            Runnable waiter = () -> {
+                contending.countDown();
+                monitor.lock();
+                monitor.unlock();
+            };
+            f.pool.start();
+            monitor.lock();
+            try {
+                IslandMainCallTest.runUnits(f, holding == f.island ? List.of(holder, waiter) : List.of(waiter, holder), () -> {
+                    if (monitor.isHeldByCurrentThread()) {
+                        await(f.published, "no Main request");
+                        await(contending, "no monitor contender");
+                        try {
+                            if (global) assertFalse(IslandCommands.quiesceAllExcept(null, 20_000_000L));
+                            else assertFalse(IslandCommands.mainClaim(blocked, "foreign", new LockCircle.Watch()));
+                            assertEquals(0, completed.get());
+                            assertFalse(f.runtime.mainClaimsFenceActive());
+                        } finally {
+                            monitor.unlock();
+                        }
+                    }
+                    IslandCommands.drainRoutedBatch();
+                });
+            } finally {
+                if (monitor.isHeldByCurrentThread()) monitor.unlock();
+            }
+            assertEquals(1, completed.get());
+            assertFalse(MobAdmission.current().hasQuarantine());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void aSaveInsideTheLoanCanStillFenceTheCopperWindow(boolean borrowExtra) throws Exception {
+        try (Fixture f = new Fixture(ServerLevel.class, 2, new long[]{1L << 20, 2L << 20})) {
+            TestUnsafe.set(RegionizedServer.class, f.runtime, "quiescedIslands", new java.util.ArrayList<>());
+            var chest = f.extra.get(1);
+            var requested = borrowExtra ? chest : f.island;
+            var other = borrowExtra ? f.island : chest;
+            var holding = f.extra.getFirst();
+            var granted = new CountDownLatch(1);
+            var release = new CountDownLatch(1);
+            var observing = new CountDownLatch(1);
+            var snapshots = new AtomicInteger();
+            f.pool.start();
+            IslandMainCallTest.runUnits(f, List.of(() -> {
+                await(granted, "missing holder");
+                try (var window = new CopperIslandClaims.Window(f.island, false)) {
+                    assertTrue(window.test(chest));
+                    observing.countDown();
+                    ModMobTurn.run(f.runtime, f.island, second, () -> {
+                        assertTrue(CopperIslandClaims.ownsExtra(chest, f.island));
+                        assertEquals(2, snapshots.get());
+                    });
+                }
+            }, () -> ModMobTurn.run(f.runtime, holding, first, () -> {
+                granted.countDown();
+                await(release, "loan not granted");
+            })), () -> {
+                await(observing, "no window");
+                if (snapshots.get() != 0) return;
+                assertTrue(f.pool.enqueueGlobalMainOnly(new TicketsOnTheWay().handOver(73L, () -> {
+                    IslandCommands.mainClaim(requested);
+                    try {
+                        assertTrue(ModMobTurn.lentToMain(other));
+                        release.countDown();
+                        assertTrue(f.runtime.quiesceAllIslands());
+                        try {
+                            assertTrue(f.runtime.currentThreadHoldsAllClaims());
+                            snapshots.incrementAndGet();
+                        } finally {
+                            f.runtime.releaseAllIslands();
+                        }
+                        assertTrue(IslandCommands.quiesceAllExcept(null));
+                        try {
+                            assertTrue(IslandCommands.mainHolds(requested));
+                            assertTrue(IslandCommands.mainFenceOwns(other));
+                            snapshots.incrementAndGet();
+                        } finally {
+                            IslandCommands.releaseAllExcept();
+                        }
+                    } finally {
+                        IslandCommands.mainRelease(requested);
+                    }
+                })));
+                IslandCommands.drainMainChunkServices();
+            });
+            assertEquals(2, snapshots.get());
+            assertFalse(chest.unitClaim.get());
+        }
+    }
+
+    @Test void theWatchdogCannotRunAMutationBeforeTheRebaseTransactionCloses() throws Exception {
+        var original = MobAdmission.current();
+        try (Fixture f = new Fixture()) {
+            MobAdmission.start(java.util.stream.Stream.empty(), name -> name);
+            var region = new Region(f.level, 0);
+            synchronized (region.admissionLock) {
+                assertTrue(region.tryOpenMainSafeBodyTransaction(null, 0));
+                assertTrue(region.tryCloseClaimTransactionsForDomainRebase());
+            }
+            var inventory = new AtomicInteger(1);
+            f.pool.start();
+            IslandMainCallTest.runUnits(f, List.of(() -> ModMobTurn.run(f.runtime, f.island, first, () -> {
+                int left = IslandMainCall.exact("pickup", () -> inventory.getAndSet(0));
+                assertEquals(0, left);
+            })), () -> {
+                await(f.published, "no Main request");
+                if (region.claimTransactionsDrainedForDomainRebase()) return;
+                f.tasks.clear();
+                TestUnsafe.setUnchecked(ModMobTurn.class, null, "progress", System.nanoTime() - 3_000_000_000L);
+                assertTrue(f.pool.enqueueGlobalMainOnly(new TicketsOnTheWay().handOver(73L, () -> {
+                    assertEquals(1, inventory.getAndSet(0));
+                    region.finishClaimTransaction();
+                })));
+                RegionizedServer.awaitClaimTransactionsForDomainRebase(region);
+                assertTrue(MobAdmission.current().quarantined(first.id()));
+                assertTrue(IslandCommands.hasRoutedPending());
+                f.tasks.remove().run();
+                assertFalse(IslandCommands.hasRoutedPending());
+            });
+        } finally {
+            TestUnsafe.setStatic(MobAdmission.class, "active", original);
+        }
+    }
+
+    @Test void theWatchdogPreservesTheLandingClockAndPlayerDeadline() throws Exception {
+        var original = MobAdmission.current();
+        var env = new LandingGate.ServerEnv(new OrderSlotClock());
+        var gate = new LandingGate(env);
+        var previous = LandingGate.active();
+        try (Fixture f = new Fixture()) {
+            MobAdmission.start(java.util.stream.Stream.empty(), name -> name);
+            LandingGate.install(gate);
+            gate.beginMainFrame(true, 50_000_000L, 70L, System.nanoTime() + 50_000_000L);
+            gate.beginTimerTick();
+            assertTrue(gate.headTimeBase());
+            var calls = new AtomicInteger();
+            f.pool.start();
+            IslandMainCallTest.runUnits(f, List.of(() -> ModMobTurn.run(f.runtime, f.island, first, () -> {
+                assertFalse(IslandMainCall.exact("timer", () -> {
+                    calls.incrementAndGet();
+                    return gate.headTimeBase();
+                }));
+            })), () -> {
+                await(f.published, "no Main request");
+                if (calls.get() != 0) return;
+                TestUnsafe.setUnchecked(ModMobTurn.class, null, "progress", System.nanoTime() - 3_000_000_000L);
+                env.waitStep(System.nanoTime() - 1L);
+                assertTrue(MobAdmission.current().quarantined(first.id()));
+                assertEquals(0, calls.get());
+                env.waitStep(System.nanoTime() + 1_000_000_000L);
+                assertTrue(gate.headTimeBase());
+                assertEquals(1, calls.get());
+            });
+        } finally {
+            LandingGate.install(previous);
+            TestUnsafe.setStatic(MobAdmission.class, "active", original);
+        }
+    }
+
     @Test void saveServicesChunkRequestAndRoutedOperationBeforeTakingTheSnapshot() throws Exception {
         try (Fixture f = new Fixture()) {
             f.pool.start();

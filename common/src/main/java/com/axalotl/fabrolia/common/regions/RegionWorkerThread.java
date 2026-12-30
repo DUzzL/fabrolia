@@ -89,6 +89,7 @@ public final class RegionWorkerThread extends Thread {
     /** Only set while running the parallel prefix of a mob turn. */
     MobTurn mobTurn;
     volatile MobAdmission.Work modMob;
+    final ModMobTurn.Park turnPark = new ModMobTurn.Park();
     CrowdRandom crowdRandom;
 
     CrowdRandom enterVisit(CrowdRandom.Phase phase, int rank) {

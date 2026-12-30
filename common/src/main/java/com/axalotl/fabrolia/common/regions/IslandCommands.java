@@ -721,8 +721,9 @@ public final class IslandCommands {
             GlobalFenceFrame frame) {
         IslandRegistry.PIsland source = owner.containerClaimSource;
         if (source == null) source = owner;
-        if (rs == null || !rs.globalFenceIntentMatches(frame)
-                || !(source.claimHolder instanceof RegionWorkerThread coordinator)
+        if (rs == null || !rs.globalFenceIntentMatches(frame)) return false;
+        if (ModMobTurn.lentToMain(owner)) return true;
+        if (!(source.claimHolder instanceof RegionWorkerThread coordinator)
                 || coordinator.currentDomain != source.domain || owner.claimHolder != coordinator
                 || !source.unitClaim.get() || !owner.unitClaim.get()) {
             return false;
@@ -864,6 +865,18 @@ public final class IslandCommands {
 
     public static boolean hasRoutedPending() {
         return !ROUTED.isEmpty();
+    }
+
+    static void wakeTurnRequest(Thread holder) {
+        var server = RegionScheduler.getServer();
+        if (server == null) return;
+        for (RoutedCmd request : ROUTED) {
+            if (request.waiter == holder) {
+                scheduleRoutedDrain(server, request.fut, false);
+                LockSupport.unpark(server.getRunningThread());
+                return;
+            }
+        }
     }
 
     /** Routed bodies executed so far. */
@@ -1990,6 +2003,8 @@ public final class IslandCommands {
         return MAIN_SCHEDULED_FUNCTION_CALLBACK.get();
     }
 
+    private static boolean pumpingChunks;
+
     /** Per-call ceilings of the claim-spin chunk pump ({@link #drainMainChunkServices}). */
     static final int FENCE_PUMP_MAX_TASKS = 256;
     static final long FENCE_PUMP_MAX_NANOS = 2_000_000L;
@@ -2009,9 +2024,12 @@ public final class IslandCommands {
         SharedTurn.giveWay();
         ModMobTurn.checkStall();
         Object wait = ForeignMainWork.enterWait();
+        boolean outer = pumpingChunks;
+        pumpingChunks = true;
         try {
             return pumpChunkExecutors(server.getAllLevels(), System.nanoTime());
         } finally {
+            pumpingChunks = outer;
             ForeignMainWork.exit(wait);
         }
     }
@@ -2115,10 +2133,13 @@ public final class IslandCommands {
                     waitStart = spinStart;
                     contended = true;
                 }
+                boolean nested = pumpingChunks || ACTIVE_FENCE != null;
+                if (nested && ModMobTurn.borrowClaim(owner)) break;
                 if (hasRoutedPending() && (owner.hasRoutedWaiter() || owner.playerOrderPark() != null
-                        || RemoteLinks.linked(owner))
+                        || RemoteLinks.linked(owner) || !nested && ModMobTurn.waiting(owner))
                         && runnableRoutedQueued(System.nanoTime())) {
-                    drainRoutedBatch();
+                    if (locks == null) drainRoutedBatch();
+                    else drainRoutedBatchUntil(System.nanoTime() + LockCircle.Watch.FIRST_NANOS);
                 }
                 if (!RegionScheduler.poolRunning()) {
                     RegionScheduler.throwWorkerFailureIfAny();
@@ -2152,7 +2173,7 @@ public final class IslandCommands {
         // Release on throw before returning so the caller's try/finally arming cannot leak the claim.
         try {
             RegionScheduler.commitSuccessIfHealthy(() -> {
-                owner.noteClaim(site);
+                if (owner.turnLender == null) owner.noteClaim(site);
                 MAIN_HELD.add(owner);
             });
         } catch (Throwable t) {
@@ -2395,12 +2416,22 @@ public final class IslandCommands {
                             continue retry;
                         }
                         if (drainRoutedFirst) {
-                            long drainStarted = System.nanoTime();
                             GlobalFenceFrame released = frame;
                             frame = null;
                             Throwable cleanup = releaseGlobalFenceFrame(released, null);
                             if (cleanup != null) FailStops.<RuntimeException>rethrow(cleanup);
                             RegionScheduler.commitSuccessIfHealthy(() -> {});
+                            if (deadline != Long.MAX_VALUE) {
+                                drainRoutedBatchUntil(deadline);
+                                if (fenceBudgetExpired(deadline)) {
+                                    String circle = LockCircle.throughCurrentThread();
+                                    if (circle != null && circle.equals(seenCircle)) return false;
+                                    seenCircle = circle;
+                                    deadline = System.nanoTime() + (circle != null ? CIRCLE_CONFIRM_NANOS
+                                            : Math.max(spinBudgetNanos, CIRCLE_CONFIRM_NANOS));
+                                }
+                                continue retry;
+                            }
                             drainRoutedBatch();
                             // Deferred bodies stay queued across one drain; keep draining while
                             // this frame is released so the islands they wait on can advance.
@@ -2412,7 +2443,6 @@ public final class IslandCommands {
                                 drainRoutedBatch();
                             }
                             MainFallbackStats.FENCES.increment("retry after a parked routed body");
-                            if (deadline != Long.MAX_VALUE) deadline += System.nanoTime() - drainStarted;
                             continue retry;
                         }
                         if (claimed) {
@@ -2560,6 +2590,10 @@ public final class IslandCommands {
             MAIN_HELD.remove(owner);
         } catch (Throwable cleanup) {
             failure = publishFatalPreserving(FailStops.mergeFailure(failure, cleanup));
+        }
+        if (owner.turnLender != null) {
+            ModMobTurn.returnClaim(owner);
+            return failure;
         }
         try {
             owner.clearClaim();

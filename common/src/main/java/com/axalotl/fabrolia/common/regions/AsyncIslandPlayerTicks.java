@@ -3541,6 +3541,7 @@ public final class AsyncIslandPlayerTicks {
                                 || state.session.isRunningRealLate(pending.permit))
                             && (source.claimHolder instanceof RegionWorkerThread
                                 && IslandCommands.mainFenceOwns(source)
+                                || ModMobTurn.lentToMain(source)
                                 || source.riddenLend instanceof AtomicInteger lend
                                 && lend.get() == IslandCommands.LEND_LENT && IslandCommands.mainHolds(source));
                     boolean transferred = !entered && pending.mainListenerMarker != null
