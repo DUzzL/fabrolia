@@ -21,6 +21,7 @@ dependencies {
     implementation(annotationProcessor("com.github.bawnorton.mixinsquared:mixinsquared-common:${mixinsquared_version}"))
     implementation("org.ow2.asm:asm:9.10.1")
     implementation("org.ow2.asm:asm-tree:9.10.1")
+    implementation("org.ow2.asm:asm-analysis:9.10.1")
     implementation "maven.modrinth:lithium:${lithium_version}-neoforge"
     compileOnly("maven.modrinth:vmp-fabric:${vmp_version}") { transitive = false }
     implementation project(":api")
