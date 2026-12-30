@@ -3,6 +3,8 @@ package com.axalotl.fabrolia.common.regions;
 import com.axalotl.fabrolia.api.utils.SyncItemPickup;
 import com.axalotl.fabrolia.common.ParallelProcessor;
 import com.axalotl.fabrolia.common.api.FabroliaIslandApi;
+import com.axalotl.fabrolia.common.mixin.entity.EntityLevelCallbackAccessor;
+import com.axalotl.fabrolia.common.mixin.entity.EntityMixin;
 import com.google.common.collect.ImmutableList;
 import it.unimi.dsi.fastutil.longs.LongArrayList;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
@@ -532,6 +534,45 @@ class NetherTransferAdmissionTest {
         }
     }
 
+    /** A mount refused at arrival keeps NO_REGION and NULL callback; it must not block unfenced drains or force a fence. */
+    @Test
+    void aRefusedArrivalCopyDrainsUnfencedWithoutBlockingLaterCrossings() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            fixture.pool.start();
+            try {
+                List<String> steps = new java.util.ArrayList<>();
+                var first = fixture.queueMainPart(() -> steps.add("first"), 4 << 3);
+                Object transfer = field(NetherPortalPlayerAccess.Reservation.class, "request").get(first);
+                TestEntity refused = fixture.newEntity(UUID.randomUUID());
+                assertFalse(refused.isRemoved());
+                assertEquals(RegionKeyed.NO_REGION, ((RegionKeyed) refused).fabrolia$getRegionKey());
+                assertSame(EntityInLevelCallback.NULL, ((EntityLevelCallbackAccessor) refused).fabrolia$getLevelCallback());
+                @SuppressWarnings("unchecked")
+                var arrivals = (java.util.Map<Entity, Object>) field(fixture.transferType, "arrivals").get(transfer);
+                arrivals.put(refused, Boolean.TRUE);
+                field(NetherPortalPlayerAccess.Reservation.class, "sourceReferences").set(first, List.of());
+                fixture.transferMethod("captureMetadataLocations").invoke(transfer);
+
+                // A live non-NULL callback without a ticking region must still refuse an unfenced drain.
+                refused.setLevelCallback(new EntityInLevelCallback() {
+                    @Override public void onMove() {}
+                    @Override public void onRemove(Entity.RemovalReason reason) {}
+                });
+                assertFalse((boolean) fixture.transferMethod("addFootprint", List.class, boolean.class)
+                        .invoke(transfer, new java.util.ArrayList<>(), false));
+
+                // Back to NULL (refused by PersistentEntitySectionManager.addEntity): unfenced drain completes both crossings.
+                refused.setLevelCallback(EntityInLevelCallback.NULL);
+                fixture.queueMainPart(() -> steps.add("second"), 4 << 3);
+                NetherPortalPlayerAccess.drainMetadata();
+                assertEquals(List.of("first", "second"), steps);
+                assertEquals(0L, fixture.fences());
+            } finally {
+                fixture.pool.stop();
+            }
+        }
+    }
+
     private static void await(CountDownLatch latch) {
         try {
             assertTrue(latch.await(5, TimeUnit.SECONDS), "Main did not publish the fence");
@@ -606,6 +647,7 @@ class NetherTransferAdmissionTest {
             TestEntity source = (TestEntity) unsafe.allocateInstance(TestEntity.class);
             source.guard = new SyncItemPickup.Guard();
             source.location = BlockPos.ZERO;
+            source.regionKey = RegionKeyed.NO_REGION;
             source.setUUID(uuid);
             source.setLevelCallback(EntityInLevelCallback.NULL);
             field(Entity.class, "level").set(source, level);
@@ -748,7 +790,8 @@ class NetherTransferAdmissionTest {
         }
     }
 
-    private static final class TestEntity extends ItemEntity implements SyncItemPickup.Guarded, ParallelProcessor.TickGuard {
+    private static final class TestEntity extends ItemEntity
+            implements SyncItemPickup.Guarded, ParallelProcessor.TickGuard, RegionKeyed, EntityLevelCallbackAccessor {
         Runnable beforeSecondPositionRead;
         RuntimeException levelFailure;
         @Override public Level level() {
@@ -759,6 +802,8 @@ class NetherTransferAdmissionTest {
         int positionReads;
         SyncItemPickup.Guard guard;
         volatile boolean pending;
+        long regionKey;
+        EntityInLevelCallback levelCallback;
         @Override public SyncItemPickup.Guard fabrolia$consumptionGuard() { return guard; }
         @Override public Vec3 position() { return Vec3.atLowerCornerOf(location); }
         @Override public Vec3 getDeltaMovement() { return Vec3.ZERO; }
@@ -768,6 +813,15 @@ class NetherTransferAdmissionTest {
         @Override public EntityTickLease fabrolia$tickLease() { throw new AssertionError("not ticking"); }
         @Override public byte fabrolia$getSyncCache() { return 0; }
         @Override public void fabrolia$setSyncCache(byte value) {}
+        @Override public long fabrolia$getRegionKey() { return regionKey; }
+        @Override public void fabrolia$setRegionKey(long key) { regionKey = key; }
+        @Override public boolean fabrolia$tryMarkRegionTick(long token) { return false; }
+        @Override public boolean fabrolia$carryRegionTickMark(long expectedFrom, long newToken) { return false; }
+        @Override public EntityInLevelCallback fabrolia$getLevelCallback() { return levelCallback; }
+        @Override public void setLevelCallback(EntityInLevelCallback callback) {
+            levelCallback = callback;
+            super.setLevelCallback(callback);
+        }
         private TestEntity() { super(null, 0, 0, 0, null); }
         @Override public BlockPos blockPosition() {
             if (++positionReads == 2 && beforeSecondPositionRead != null) beforeSecondPositionRead.run();

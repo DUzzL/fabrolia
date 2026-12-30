@@ -867,9 +867,10 @@ public final class NetherPortalTransfers {
                 }
                 BlockPos indexedPosition;
                 if (region == null) {
-                    // No ticking index may still mean a live FULL resident. Only references really removed after
-                    // the body can be left out.
-                    if (state.get() == BODY_DONE && key == RegionKeyed.NO_REGION && entity.isRemoved()) continue;
+                    // No ticking index may still mean a live FULL resident. After the body only references that
+                    // no level holds can be left out: removed, or refused at the arrival.
+                    if (state.get() == BODY_DONE && key == RegionKeyed.NO_REGION
+                            && (entity.isRemoved() || callback == EntityInLevelCallback.NULL)) continue;
                     if (residentSection != EntityResidencyAccess.NO_SECTION) {
                         preparation.requireArrival(level, ChunkPos.pack(
                                 SectionPos.x(residentSection), SectionPos.z(residentSection)));
