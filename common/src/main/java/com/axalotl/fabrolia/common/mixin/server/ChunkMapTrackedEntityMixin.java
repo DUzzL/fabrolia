@@ -80,6 +80,7 @@ public abstract class ChunkMapTrackedEntityMixin
     @Unique private long fabrolia$pendingBulkPairingRefresh;
     @Unique private long fabrolia$pairingSequence;
     @Unique private int fabrolia$lastMainTrackingServerTick;
+    @Unique private int fabrolia$lastMainTrackingEntityTick;
     @Unique private long fabrolia$islandTrackingPublicationGeneration;
 
     /** One obligation per listener; a respawn changes the wanted viewer, not the pending removal. */
@@ -118,6 +119,7 @@ public abstract class ChunkMapTrackedEntityMixin
     private void fabrolia$initializeIslandTrackingState(CallbackInfo ci) {
         this.fabrolia$islandTrackingState = IslandTrackedEntityAccess.TRACKING_ACTIVE;
         this.fabrolia$lastMainTrackingServerTick = Integer.MIN_VALUE;
+        this.fabrolia$lastMainTrackingEntityTick = Integer.MIN_VALUE;
         this.fabrolia$pendingIslandPairings = new IslandPairingQueue<>(2);
         this.fabrolia$identityKey = new ConcurrentIdentitySet.IdentityKey<>(this);
         ((ServerEntityTrackerAccess) this.serverEntity).fabrolia$bindTracker(this);
@@ -434,8 +436,17 @@ public abstract class ChunkMapTrackedEntityMixin
 
     @Override
     public synchronized boolean fabrolia$tryBeginMainTrackingPublication(int serverTick) {
-        if (this.fabrolia$lastMainTrackingServerTick == serverTick) return false;
+        // Main can drain several island turns together, or drain their tracking task a tick late.
+        // An entity that takes no turns, as in a chunk that is only loaded, keeps the server clock.
+        if (this.entity instanceof ServerPlayer || !this.entity.level().tickRateManager().runsNormally()
+                || !(this.entity.level() instanceof ServerLevel level && level.getChunkSource().chunkMap
+                        .getDistanceManager().inEntityTickingRange(this.entity.chunkPosition().pack()))) {
+            if (this.fabrolia$lastMainTrackingServerTick == serverTick) return false;
+        } else if (this.fabrolia$lastMainTrackingEntityTick == this.entity.tickCount) {
+            return false;
+        }
         this.fabrolia$lastMainTrackingServerTick = serverTick;
+        this.fabrolia$lastMainTrackingEntityTick = this.entity.tickCount;
         return true;
     }
 

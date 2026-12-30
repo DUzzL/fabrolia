@@ -111,11 +111,16 @@ final class TrackingPacketFixture implements AutoCloseable {
     }
 
     void enableCadence() throws Exception {
+        enableCadence(level);
+    }
+
+    static TickingDistance enableCadence(ServerLevel level) throws Exception {
         var source = allocate(ServerChunkCache.class);
         var map = allocate(TickingChunkMap.class);
         map.distance = allocate(TickingDistance.class);
         set(ServerChunkCache.class, source, "chunkMap", map);
         set(ServerLevel.class, level, "chunkSource", source);
+        return map.distance;
     }
 
     void ownerTrackingPass(IslandRegistry.PIsland island) {
@@ -141,9 +146,10 @@ final class TrackingPacketFixture implements AutoCloseable {
         @Override public net.minecraft.server.level.DistanceManager getDistanceManager() { return distance; }
     }
 
-    private static final class TickingDistance extends DistanceManager {
+    static final class TickingDistance extends DistanceManager {
+        boolean onlyLoaded;
         private TickingDistance() { super(null, Runnable::run, Runnable::run); }
-        @Override public boolean inEntityTickingRange(long key) { return true; }
+        @Override public boolean inEntityTickingRange(long key) { return !onlyLoaded; }
         @Override protected boolean isChunkToRemove(long key) { throw new AssertionError(); }
         @Override protected ChunkHolder getChunk(long key) { throw new AssertionError(); }
         @Override protected ChunkHolder updateChunkScheduling(long key, int level, ChunkHolder chunk, int oldLevel) {

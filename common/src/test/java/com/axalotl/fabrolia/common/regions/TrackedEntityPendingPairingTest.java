@@ -6,10 +6,12 @@ import com.google.common.collect.ImmutableList;
 import net.minecraft.SharedConstants;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.ServerTickRateManager;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.network.ServerGamePacketListenerImpl;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.entity.decoration.ItemFrame;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -46,6 +48,30 @@ class TrackedEntityPendingPairingTest {
     static void bootstrap() {
         SharedConstants.tryDetectVersion();
         Bootstrap.bootStrap();
+    }
+
+    @Test
+    void twoEntityTurnsInOneMainTickEachAdvanceTrackingOnce() throws Exception {
+        try (Fixture f = new Fixture()) {
+            var clock = new ServerTickRateManager(f.server);
+            field(MinecraftServer.class, "tickRateManager").set(f.server, clock);
+            clock.tick();
+            field(Entity.class, "chunkPosition").set(f.entity, new ChunkPos(0, 0));
+            var distance = TrackingPacketFixture.enableCadence(f.level);
+            assertTrue(f.tracker.fabrolia$tryBeginMainTrackingPublication(7));
+            f.entity.tickCount++;
+            assertTrue(f.tracker.fabrolia$tryBeginMainTrackingPublication(7),
+                    "a second claimed turn has a new position even on the same server tick");
+            assertFalse(f.tracker.fabrolia$tryBeginMainTrackingPublication(8),
+                    "a late tracking task must not advance interpolation again for that position");
+            f.entity.tickCount++;
+            assertTrue(f.tracker.fabrolia$tryBeginMainTrackingPublication(8));
+
+            distance.onlyLoaded = true;
+            assertTrue(f.tracker.fabrolia$tryBeginMainTrackingPublication(9),
+                    "a command can still change an entity that takes no turns");
+            assertFalse(f.tracker.fabrolia$tryBeginMainTrackingPublication(9));
+        }
     }
 
     @Test

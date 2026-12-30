@@ -294,6 +294,8 @@ public final class IslandRegistry {
 
         /** Raised/lowered only by the entity-status tick-head drain on repeated deferrals. */
         public volatile boolean statusClaimWanted;
+        /** Set by the unit's entity pass and consumed before releasing its claim. */
+        volatile boolean queuedMainSync;
         /** Standing MAIN_SYNC service request raised/lowered only by Main's MAIN_SYNC drain. */
         public volatile boolean mainSyncWanted;
         /** Main-confined timestamp when {@link #mainSyncWanted} was raised. */
