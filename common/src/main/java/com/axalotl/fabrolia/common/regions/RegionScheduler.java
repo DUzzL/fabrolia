@@ -1743,6 +1743,9 @@ public final class RegionScheduler {
                         vanillaGuarded, allIslandsFenced, joinLevel, System.nanoTime())))) {
             throw new IllegalStateException("MAIN_SYNC publication rejected by worker-pool lifecycle");
         }
+        if (allIslandsFenced || joinLevel != null) return; // the idle drain cannot run these
+        IslandRegistry.PIsland island = IslandMainCall.runningIsland();
+        if (island != null && !island.queuedMainSync) island.queuedMainSync = true;
     }
 
     /** Run one physical-Main entity body while its current island is quiescent. */
@@ -2364,7 +2367,7 @@ public final class RegionScheduler {
 
     private static final AtomicBoolean MAIN_SYNC_WAKE_POSTED = new AtomicBoolean();
 
-    /** Post one idle-wait wake on Main after an island stopped for a service request releases its claim. */
+    /** Post one idle-wait wake after an island with work for Main releases its claim. */
     public static void requestMainSyncService() {
         MinecraftServer current = server;
         if (current == null || !active) return;

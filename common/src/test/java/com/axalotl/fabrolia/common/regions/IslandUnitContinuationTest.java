@@ -2,6 +2,7 @@ package com.axalotl.fabrolia.common.regions;
 
 import com.axalotl.fabrolia.common.ParallelProcessor;
 import com.axalotl.fabrolia.common.config.FabroliaConfig;
+import com.axalotl.fabrolia.common.mixin.server.ReentrantBlockableEventLoopAccessor;
 import com.google.common.collect.ImmutableList;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
@@ -10,13 +11,17 @@ import net.minecraft.SharedConstants;
 import net.minecraft.core.BlockPos;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.Bootstrap;
+import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.ServerTickRateManager;
+import net.minecraft.server.TickTask;
+import net.minecraft.server.dedicated.DedicatedServer;
 import net.minecraft.server.level.ChunkHolder;
 import net.minecraft.server.level.ChunkMap;
 import net.minecraft.server.level.DistanceManager;
 import net.minecraft.server.level.ServerChunkCache;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ThreadedLevelLightEngine;
+import net.minecraft.util.thread.BlockableEventLoop;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.EntityTypes;
@@ -50,6 +55,7 @@ import java.util.function.LongPredicate;
 
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.junit.jupiter.api.Assertions.*;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.allocate;
 import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.field;
 
 /** Exercises autonomous island units across a queue join and resume on real pool workers. */
@@ -65,6 +71,43 @@ final class IslandUnitContinuationTest {
     static void bootstrap() {
         SharedConstants.tryDetectVersion();
         Bootstrap.bootStrap();
+    }
+
+    @Test
+    void waitingMainTicksTheReleasedIslandBeforeItsNextTurn() throws Exception {
+        try (Fixture f = new Fixture(1, false)) {
+            var server = allocate(WaitingServer.class);
+            var tasks = new ConcurrentLinkedQueue<TickTask>();
+            field(BlockableEventLoop.class, "pendingRunnables").set(server, tasks);
+            field(MinecraftServer.class, "serverThread").set(server, Thread.currentThread());
+            field(MinecraftServer.class, "tickRateManager").set(server, f.level.rate);
+            field(MinecraftServer.class, "levels").set(server, Map.of(Level.OVERWORLD, f.level));
+            field(ServerLevel.class, "server").set(f.level, server);
+            var item = f.item(1, FIRST_CHUNK);
+            List<Thread> ticks = new ArrayList<>();
+            item.mainTick = () -> ticks.add(Thread.currentThread());
+            f.memberSuccess = () -> RegionScheduler.queueMainSyncTick(item);
+            MinecraftServer previous = RegionScheduler.getServer();
+            field(RegionScheduler.class, "server").set(null, server);
+            try {
+                f.releaseMember.countDown();
+                f.awaitDone(f.submit(f.island));
+                RconCommandFenceScopeTest.runTopLevelMainWait(server, () -> tasks.forEach(TickTask::run));
+                assertEquals(List.of(Thread.currentThread()), ticks,
+                        "waiting for the overdue drain would batch this turn with the next one");
+            } finally {
+                try {
+                    RegionScheduler.drainMainSyncTicks();
+                } finally {
+                    field(RegionScheduler.class, "server").set(null, previous);
+                }
+            }
+        }
+    }
+
+    private static final class WaitingServer extends DedicatedServer implements ReentrantBlockableEventLoopAccessor {
+        private WaitingServer() { super(null, null, null, null, null, null, null, null, null, null); }
+        @Override public int fabrolia$getReentrantCount() { return 1; }
     }
 
     @ParameterizedTest(name = "parallel entity calculations: {0}")
@@ -606,8 +649,13 @@ final class IslandUnitContinuationTest {
         byte syncCache;
         long regionKey;
         long tickToken;
+        Runnable mainTick;
         TickItem() { super(null, null); }
         @Override public void tick() {
+            if (mainTick != null) {
+                mainTick.run();
+                return;
+            }
             var worker = (RegionWorkerThread) Thread.currentThread();
             Region region = worker.currentRegion;
             assertSame(worker, region.currentWorker());
