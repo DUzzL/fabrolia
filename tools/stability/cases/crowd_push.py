@@ -45,10 +45,17 @@ def run(s):
     # The boat picks up a pig that has already had its turn. The pig still gets its rider tick.
     add('pig', 'mounted', 4.0, 80, 44)
     add('oak_boat', 'taker', 4.6, 80, 44, 'NoGravity:1b')
+    add('item', 'last_chance', 9, 80, 36, 'NoGravity:1b,Age:5998s,PickupDelay:0s,'
+        'Motion:[4.0d,0.0d,0.0d],Item:{id:"minecraft:iron_sword",count:1}')
+    add('husk', 'catcher', 13, 80, 36, 'NoGravity:1b,NoAI:1b,PersistenceRequired:1b,CanPickUpLoot:1b')
     s.step()
 
     for tag in ('first', 'second', 'beside', 'behind', 'golem', 'upper', 'lower', 'hit', 'stopped', 'mounted'):
         s.observe(f'{tag}-position', seen(tag, 'Pos'))
         s.observe(f'{tag}-motion', seen(tag, 'Motion'))
     s.observe('mounted-height', seen('mounted', 'Pos', 1))
+    s.step()
+    s.observe('no-second-copy-of-moving-item', s.count('type=item,tag=last_chance'), 0)
+    s.observe('pick-up-moving-item-before-it-expires',
+              s.test('if items entity @e[tag=catcher,limit=1] weapon.mainhand minecraft:iron_sword'), True)
     s.cmd('tick unfreeze')
