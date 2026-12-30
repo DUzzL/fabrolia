@@ -5,6 +5,7 @@ import com.axalotl.fabrolia.common.config.FabroliaConfig;
 import com.axalotl.fabrolia.common.parallelised.advancement.AdvancementBuffer;
 import com.axalotl.fabrolia.common.parallelised.utils.ParallelSpawnHelper;
 import com.axalotl.fabrolia.common.parallelised.utils.TickingChunksAccess;
+import it.unimi.dsi.fastutil.objects.ReferenceLinkedOpenHashSet;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.TickTask;
@@ -1566,11 +1567,12 @@ public final class RegionScheduler {
                 throw new IllegalStateException("MAIN_SYNC entity left its claimed server level");
             }
             if (((ParallelProcessor.TickGuard) entity).fabrolia$tickLease().isArrivalPending()) return;
+            if (turnsToSend != null && turnsToSend.contains(entity)) sendTurns(); // its next turn starts
             if (vehicle != null) {
                 if (entity.getVehicle() != vehicle) return;
                 IslandFunctionHead.runMainSyncEntityPass(entity, mainClaimOwnerOf(entity), level.getServer());
                 ParallelProcessor.tickPassengerVanillaGuarded(level, vehicle, entity, false);
-                IslandEntityTracking.publishAfterMainTick(level, entity);
+                turnTaken(level, entity);
                 return;
             }
             IslandFunctionHead.runMainSyncEntityPass(entity, mainClaimOwnerOf(entity), level.getServer());
@@ -1578,7 +1580,7 @@ public final class RegionScheduler {
             if (!entity.isRemoved()) {
                 if (vanillaGuarded) ParallelProcessor.tickEntityVanillaGuarded(level, entity, false);
                 else ParallelProcessor.tickEntity(level, entity, false);
-                IslandEntityTracking.publishAfterMainTick(level, entity);
+                turnTaken(level, entity);
             }
         }
     }
@@ -2004,8 +2006,10 @@ public final class RegionScheduler {
         try {
             AsyncIslandPlayerTicks.runFencedMainMutation("globally fenced MAIN_SYNC entity tick", () -> {
                 started[0] = true;
-                runOneMainSync(first);
-                while (nextSharesFence()) runOneMainSync(MAIN_SYNC.poll());
+                runTurns(() -> {
+                    runOneMainSync(first);
+                    while (nextSharesFence()) runOneMainSync(MAIN_SYNC.poll());
+                });
             });
         } catch (Throwable thrown) {
             failure = publishFatalAndSelectWinner(thrown);
@@ -2100,6 +2104,33 @@ public final class RegionScheduler {
     }
 
     /** Main thread only: drain every queued MAIN_SYNC entity, grouped by island. */
+    /** Main-confined: entities that took a turn under the current claim. Vanilla sends after all turns of a tick. */
+    private static ReferenceLinkedOpenHashSet<Entity> turnsToSend;
+
+    private static void turnTaken(ServerLevel level, Entity entity) {
+        if (turnsToSend != null) turnsToSend.add(entity);
+        else IslandEntityTracking.publishAfterMainTick(level, entity);
+    }
+
+    private static void sendTurns() {
+        for (Entity entity : turnsToSend) {
+            if (entity.level() instanceof ServerLevel level) IslandEntityTracking.publishAfterMainTick(level, entity);
+        }
+        turnsToSend.clear();
+    }
+
+    /** Runs several turns of one claim, then sends them while the claim still holds. */
+    private static void runTurns(Runnable turns) {
+        ReferenceLinkedOpenHashSet<Entity> outer = turnsToSend;
+        turnsToSend = new ReferenceLinkedOpenHashSet<>();
+        try {
+            turns.run();
+            sendTurns();
+        } finally {
+            turnsToSend = outer;
+        }
+    }
+
     public static boolean drainMainSyncTicks() {
         return drainMainSyncTicks(DrainMode.COMPLETE);
     }
@@ -2718,13 +2749,16 @@ public final class RegionScheduler {
         }
 
         private boolean runQueue(ArrayDeque<T> queue) {
-            T item;
-            while ((item = queue.peek()) != null) {
-                if (postpone != null && postpone.test(item)) return false;
-                queue.poll();
-                body.accept(item);
-            }
-            return true;
+            if (queue.isEmpty()) return true;
+            runTurns(() -> {
+                T item;
+                while ((item = queue.peek()) != null) {
+                    if (postpone != null && postpone.test(item)) return;
+                    queue.poll();
+                    body.accept(item);
+                }
+            });
+            return queue.isEmpty();
         }
     }
 

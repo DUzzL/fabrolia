@@ -1416,7 +1416,7 @@ public final class IslandEntityTracking {
                 && eligibleNonPlayer(entity, owner);
     }
 
-    /** Publish while Main still holds the turn's claim. A separate drain can trail physics by several turns. */
+    /** Publish while Main still holds the claim of the turns. A separate drain can trail physics by several turns. */
     static void publishAfterMainTick(ServerLevel level, Entity entity) {
         if (entity.level() != level || entity.isRemoved() || portalDeparturePending(entity)) return;
         RegionizedServer runtime = runtime(entity);

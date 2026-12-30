@@ -11,6 +11,7 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.network.ServerGamePacketListenerImpl;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.entity.decoration.ItemFrame;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -55,6 +56,8 @@ class TrackedEntityPendingPairingTest {
             var clock = new ServerTickRateManager(f.server);
             field(MinecraftServer.class, "tickRateManager").set(f.server, clock);
             clock.tick();
+            field(Entity.class, "chunkPosition").set(f.entity, new ChunkPos(0, 0));
+            var distance = TrackingPacketFixture.enableCadence(f.level);
             assertTrue(f.tracker.fabrolia$tryBeginMainTrackingPublication(7));
             f.entity.tickCount++;
             assertTrue(f.tracker.fabrolia$tryBeginMainTrackingPublication(7),
@@ -63,6 +66,11 @@ class TrackedEntityPendingPairingTest {
                     "a late tracking task must not advance interpolation again for that position");
             f.entity.tickCount++;
             assertTrue(f.tracker.fabrolia$tryBeginMainTrackingPublication(8));
+
+            distance.onlyLoaded = true;
+            assertTrue(f.tracker.fabrolia$tryBeginMainTrackingPublication(9),
+                    "a command can still change an entity that takes no turns");
+            assertFalse(f.tracker.fabrolia$tryBeginMainTrackingPublication(9));
         }
     }
 

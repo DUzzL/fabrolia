@@ -437,7 +437,10 @@ public abstract class ChunkMapTrackedEntityMixin
     @Override
     public synchronized boolean fabrolia$tryBeginMainTrackingPublication(int serverTick) {
         // Main can drain several island turns together, or drain their tracking task a tick late.
-        if (this.entity instanceof ServerPlayer || !this.entity.level().tickRateManager().runsNormally()) {
+        // An entity that takes no turns, as in a chunk that is only loaded, keeps the server clock.
+        if (this.entity instanceof ServerPlayer || !this.entity.level().tickRateManager().runsNormally()
+                || !(this.entity.level() instanceof ServerLevel level && level.getChunkSource().chunkMap
+                        .getDistanceManager().inEntityTickingRange(this.entity.chunkPosition().pack()))) {
             if (this.fabrolia$lastMainTrackingServerTick == serverTick) return false;
         } else if (this.fabrolia$lastMainTrackingEntityTick == this.entity.tickCount) {
             return false;

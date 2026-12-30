@@ -53,7 +53,7 @@ public interface IslandTrackedEntityAccess {
 
     void fabrolia$finishMainTrackingSchedule(long token);
 
-    /** Deduplicates Main publications by entity turn, or server tick for players and frozen worlds. */
+    /** Deduplicates Main publications by entity turn, or by server tick for players and entities that take no turns. */
     boolean fabrolia$tryBeginMainTrackingPublication(int serverTick);
 
     /** Monotonic proof that the wrapped ServerEntity original ran. */
