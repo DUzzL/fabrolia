@@ -438,6 +438,25 @@ class NetherTransferAdmissionTest {
         }
     }
 
+    /** The same goes for a command of Main itself: from the console, a player or a function. */
+    @Test
+    void aCommandOfMainRunsAfterTheCrossing() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            fixture.pool.start();
+            try {
+                List<String> steps = new java.util.ArrayList<>();
+                fixture.queueMainPart(() -> steps.add("packets"), 4 << 3);
+                AsyncIslandPlayerTicks.runFencedMainMutation("console", () -> {
+                    IslandCommands.settleHandedOver();
+                    steps.add("command");
+                });
+                assertEquals(List.of("packets", "command"), steps);
+            } finally {
+                fixture.pool.stop();
+            }
+        }
+    }
+
     /** A command that a mod runs there needs all islands, and one of them waits for its own command first. */
     @Test
     void theMainPartOfACrossingMayWaitForTheCommandOfAnotherIsland() throws Exception {

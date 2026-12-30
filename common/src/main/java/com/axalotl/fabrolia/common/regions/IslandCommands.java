@@ -2504,12 +2504,13 @@ public final class IslandCommands {
     }
 
     /**
-     * Applies island-deferred Main work (pearl landings, stats, advancements, chunk tickets)
+     * Applies island-deferred Main work (Nether crossings, pearl landings, stats, advancements, chunk tickets)
      * before a fenced console command or function at a clean Main point.
      */
     public static void settleHandedOver() {
         requireMain("settleHandedOver");
         if (!fenceWindowHeld()) return;
+        NetherPortalPlayerAccess.drainMetadata();
         RegionScheduler.runSuccessBodyIfHealthy(RegionScheduler::drainMainSafeNow);
         AdvancementBuffer.applyDeferred();
         // A routed command can borrow a claim from a unit that precedes Main's chunk phase.
