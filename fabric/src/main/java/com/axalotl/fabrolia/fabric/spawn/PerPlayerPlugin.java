@@ -1,5 +1,6 @@
 package com.axalotl.fabrolia.fabric.spawn;
 
+import com.axalotl.fabrolia.fabric.compat.FabricMobCompiler;
 import com.bawnorton.mixinsquared.api.MixinCanceller;
 import net.fabricmc.loader.api.FabricLoader;
 import org.objectweb.asm.tree.ClassNode;
@@ -38,11 +39,14 @@ public final class PerPlayerPlugin implements IMixinConfigPlugin, MixinCanceller
     @Override public void acceptTargets(Set<String> mine, Set<String> others) {}
 
     @Override public List<String> getMixins() {
-        if (!ENABLED) return List.of();
+        var selectors = FabricMobCompiler.selectors();
+        if (!ENABLED) return selectors;
         selected = true;
-        return List.of("perplayer.ChunkSourceMixin", "perplayer.LevelCapsMixin", "perplayer.SpawnStateMixin",
+        var result = new java.util.ArrayList<>(selectors);
+        result.addAll(List.of("perplayer.ChunkSourceMixin", "perplayer.LevelCapsMixin", "perplayer.SpawnStateMixin",
                 "perplayer.LocalCapAccess", "perplayer.PlayerCoverageMixin", "perplayer.PlayerSectionMixin",
-                "perplayer.SpawnAdmissionMixin", "perplayer.DistanceMapMixin", "perplayer.PlayerSetAccess");
+                "perplayer.SpawnAdmissionMixin", "perplayer.DistanceMapMixin", "perplayer.PlayerSetAccess"));
+        return result;
     }
 
     @Override public boolean shouldCancel(List<String> targets, String mixin) {
@@ -67,5 +71,7 @@ public final class PerPlayerPlugin implements IMixinConfigPlugin, MixinCanceller
         }
     }
 
-    @Override public void postApply(String target, ClassNode node, String mixin, IMixinInfo info) {}
+    @Override public void postApply(String target, ClassNode node, String mixin, IMixinInfo info) {
+        FabricMobCompiler.apply(target, node, mixin);
+    }
 }

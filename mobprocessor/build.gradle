@@ -1,0 +1,21 @@
+plugins {
+    id 'java-library'
+}
+
+java.toolchain.languageVersion = JavaLanguageVersion.of(project.java_version)
+base.archivesName = 'fabrolia-mobprocessor'
+
+repositories {
+    maven { url = 'https://maven.neoforged.net/releases/' }
+    mavenCentral()
+}
+
+dependencies {
+    compileOnly('net.neoforged.fancymodloader:loader:13.0.0') { transitive = false }
+    compileOnly 'org.ow2.asm:asm-tree:9.10.1'
+}
+
+// FML discovers class processors on the plugin layer, before the game layer exists.
+jar {
+    manifest.attributes('Automatic-Module-Name': 'com.axalotl.fabrolia.mobprocessor', 'FMLModType': 'LIBRARY')
+}

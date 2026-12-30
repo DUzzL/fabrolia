@@ -35,6 +35,11 @@ final class MobClosure {
     private static final Set<String> CHANGE = Set.of("put", "putAll", "remove", "add", "addAll", "clear", "set",
             "replace", "putIfAbsent", "compute", "computeIfAbsent", "merge", "offer", "poll", "push", "pop",
             "removeIf", "removeAll", "replaceAll", "retainAll", "sort", "addTo", "removeInt", "removeLong");
+    private static final Set<String> TICK = Set.of("tick", "aiStep", "customServerAiStep", "serverAiStep",
+            "baseTick", "rideTick", "doTick", "checkDespawn", "canUse", "canContinueToUse", "start", "stop");
+    private final Set<MethodNode> ticking = new HashSet<>();
+    private final MobSavedData data = new MobSavedData();
+    private boolean fromTick;
     private record Work(ClassNode owner, MethodNode method) {}
     private final MobAnalysis jar;
     private final ArrayDeque<Work> pending = new ArrayDeque<>();
@@ -43,6 +48,7 @@ final class MobClosure {
     private final Set<Finding> findings = new LinkedHashSet<>();
     private final Map<String, String> checked = new LinkedHashMap<>();
     private final Set<String> changed = new HashSet<>();
+    private final Set<String> atomic = new HashSet<>();
     private String source;
     private String caller;
     private String actor;
@@ -54,7 +60,10 @@ final class MobClosure {
         roots(mob);
         while (!pending.isEmpty()) trace(pending.removeFirst());
         checked.forEach((field, site) -> {
-            if (changed.contains(field)) findings.add(jar.finding(CHECK_THEN_ACT, site, field + " read and changed"));
+            if (changed.contains(field) || atomic.contains(field)) {
+                changed.add(field);
+                findings.add(jar.finding(CHECK_THEN_ACT, site, field + " read and changed"));
+            }
         });
         Kind kind = CLEAN;
         for (Finding finding : findings) {
@@ -63,7 +72,7 @@ final class MobClosure {
                     && next.ordinal() < CHECK_THEN_ACT.ordinal()) kind = CHECK_THEN_ACT;
             if (next.ordinal() > kind.ordinal()) kind = next;
         }
-        return new Verdict(kind, List.copyOf(findings));
+        return jar.verdict(mob, kind, List.copyOf(findings), changed, data.finish(jar));
     }
 
     private void add(Kind kind, String reason) { findings.add(jar.finding(kind, source, reason)); }
@@ -72,7 +81,9 @@ final class MobClosure {
     private void visit(ClassNode owner, MethodNode method, Frame<SourceValue> frame, int captured) {
         var args = inputs.get(method);
         boolean enqueue = args == null;
-        if (enqueue) {
+        if ((frame == null ? TICK.contains(method.name) || fromTick && method.name.equals("<init>") : fromTick)
+                && ticking.add(method)) enqueue = true;
+        if (args == null) {
             args = new SourceValue[method.maxLocals];
             inputs.put(method, args);
         }
@@ -96,7 +107,9 @@ final class MobClosure {
         while (node != null && callbacks.add(node.name)) {
             for (var method : node.methods) {
                 if ((method.access & (ACC_ABSTRACT | ACC_STATIC)) != 0) continue;
-                if (ROOTS.contains(method.name) || method.name.startsWith("method_") || method.name.equals("<init>")
+                // A tracker or loader can call a default implementation without a corresponding class method.
+                if ((node.access & ACC_INTERFACE) != 0 || ROOTS.contains(method.name)
+                        || method.name.startsWith("method_") || method.name.equals("<init>")
                         || jar.declaring(node.superName, method.name, method.desc, true) != null) visit(node, method, null, 0);
             }
             for (String iface : node.interfaces) {
@@ -119,6 +132,7 @@ final class MobClosure {
 
     private void trace(Work work) throws IOException {
         MethodNode method = work.method();
+        fromTick = ticking.contains(method);
         caller = work.owner().name;
         source = caller + "." + method.name + method.desc;
         if ((method.access & ACC_NATIVE) != 0) {
@@ -140,6 +154,11 @@ final class MobClosure {
             if (insn instanceof FieldInsnNode f) {
                 field(f, frame);
             } else if (insn instanceof MethodInsnNode call) {
+                if (MobSavedData.lookup(call) && call.getNext() instanceof TypeInsnNode cast
+                        && cast.getOpcode() == CHECKCAST && jar.saved(cast.desc)) {
+                    data.storage(cast.desc, call);
+                    saved(cast.desc, MobSavedData.READ, false);
+                }
                 int args = Type.getArgumentCount(call.desc) + (call.getOpcode() == INVOKESTATIC ? 0 : 1);
                 invoke(call.owner, call.name, call.desc, call.getOpcode(), frame, args);
             } else if (insn instanceof InvokeDynamicInsnNode dynamic) {
@@ -182,13 +201,16 @@ final class MobClosure {
     private static String id(FieldInsnNode field) { return field.owner + "." + field.name; }
 
     private void field(FieldInsnNode f, Frame<SourceValue> frame) throws IOException {
+        if (jar.saved(f.owner) && (f.getOpcode() == GETFIELD || f.getOpcode() == PUTFIELD)) {
+            saved(f.owner, f.getOpcode() == PUTFIELD ? MobSavedData.WRITE : MobSavedData.READ, false);
+        }
+        if (f.getOpcode() == PUTFIELD) sharedWrite(top(frame, 1), "field " + id(f));
         if (f.owner.startsWith(MINECRAFT) || f.getOpcode() == GETFIELD) return;
         ClassNode owner = jar.declaring(f.owner, f.name, f.desc, false);
         if (owner == null || owner.name.startsWith(MINECRAFT)) return;
         String key = id(f);
         if (f.getOpcode() == PUTFIELD) {
             var receiver = top(frame, 1);
-            sharedWrite(receiver, "field " + key);
             if (jar.is(owner.name, ENTITY) && (Origins.shared(receiver) || receiver.insns.contains(Origins.REMOTE))) {
                 add(NEEDS_MAIN, "remote entity field " + key);
             }
@@ -204,14 +226,25 @@ final class MobClosure {
 
     private void sharedWrite(SourceValue receiver, String operation) {
         for (var origin : receiver.insns) {
-            if (!(origin instanceof FieldInsnNode f) || f.getOpcode() != GETSTATIC || f.owner.startsWith(MINECRAFT)) continue;
+            if (!(origin instanceof FieldInsnNode f) || f.owner.startsWith(MINECRAFT)) continue;
+            if (f.getOpcode() == GETFIELD && jar.saved(f.owner)) saved(f.owner, MobSavedData.WRITE, false);
+            if (f.getOpcode() != GETSTATIC) continue;
             String field = id(f);
+            if (operation.equals("java/util/Map.computeIfAbsent") && jar.concurrentContainer(f, "java/util/concurrent/ConcurrentHashMap")
+                    || operation.equals("java/util/Queue.add") && jar.concurrentContainer(f, "java/util/concurrent/ConcurrentLinkedQueue")) {
+                atomic.add(field);
+                continue;
+            }
             changed.add(field);
-            if (operation.equals("java/util/Map.computeIfAbsent") && jar.concurrentCache(f)) continue;
             Kind kind = f.desc.contains("MutableBlockPos;") || f.desc.startsWith("Lorg/joml/Vector") ? SCRATCH_ONLY
                     : f.desc.startsWith("Ljava/util/") || f.desc.startsWith("Lit/unimi/dsi/fastutil/") ? COLLECTIONS : CHECK_THEN_ACT;
             add(kind, field + " via " + operation);
         }
+    }
+
+    private void saved(String owner, int access, boolean externalDirty) {
+        data.note(owner, access, fromTick, externalDirty);
+        add(NEEDS_MAIN, "mod SavedData " + owner);
     }
 
     private void invoke(String owner, String name, String desc, int opcode, Frame<SourceValue> frame, int captured) throws IOException {
@@ -226,10 +259,17 @@ final class MobClosure {
             }
             if (owner.startsWith("java/util/") || owner.startsWith("it/unimi/dsi/fastutil/")
                     || owner.startsWith("org/joml/") || owner.contains("MutableBlockPos") || owner.endsWith("RandomSource")) {
-                if (CHANGE.contains(name) || name.startsWith("set") || name.startsWith("compute")
+                // WeakHashMap reads also expunge dead entries and mutate the table.
+                if (owner.equals("java/util/WeakHashMap") || CHANGE.contains(name)
+                        || name.startsWith("set") || name.startsWith("compute")
                         || name.startsWith("next") && owner.contains("Random")
                         || name.startsWith("increment") || name.startsWith("decrement")) sharedWrite(receiver, id);
             }
+        }
+        String dataOwner = owner.equals(SAVED) && jar.saved(caller) ? caller : owner;
+        if (jar.saved(dataOwner)) {
+            boolean dirty = name.equals("setDirty");
+            saved(dataOwner, dirty ? MobSavedData.DIRTY : MobSavedData.READ, dirty && !caller.equals(dataOwner));
         }
         if (owner.startsWith(MINECRAFT)) {
             // Server lifecycle, command dispatch and registry mutation are not ordinary world effects.
@@ -254,8 +294,8 @@ final class MobClosure {
             return;
         }
         if (owner.startsWith("java/") || owner.startsWith("[") || owner.startsWith("com/mojang/")
-                || owner.startsWith("kotlin/") || owner.startsWith("kotlinx/")) return;
-        if (jar.is(owner, SAVED)) add(NEEDS_MAIN, "mod SavedData " + id);
+                || owner.startsWith("kotlin/") || owner.startsWith("kotlinx/")
+                || owner.startsWith("org/slf4j/") || owner.startsWith("org/apache/logging/")) return;
         if (!jar.sameJar(caller, owner) && !callbacks.contains(owner)) {
             if (jar.lookup(owner) == null && owner.startsWith(caller.substring(0, caller.lastIndexOf('/') + 1))) {
                 add(UNKNOWN, "missing helper " + id);
@@ -288,7 +328,7 @@ final class MobClosure {
     }
 
     /** Tags survive temporaries, casts, captured arguments and control-flow joins. */
-    private static final class Origins extends SourceInterpreter {
+    private final class Origins extends SourceInterpreter {
         static final InsnNode THIS = new InsnNode(NOP);
         static final InsnNode REMOTE = new InsnNode(NOP);
         static final SourceInterpreter MERGER = new SourceInterpreter();
@@ -310,6 +350,10 @@ final class MobClosure {
 
         @Override public SourceValue unaryOperation(AbstractInsnNode insn, SourceValue value) {
             if (insn.getOpcode() == CHECKCAST) return value;
+            if (insn instanceof FieldInsnNode data && data.getOpcode() == GETFIELD && jar.saved(data.owner)) {
+                var origin = super.unaryOperation(insn, value);
+                return value.insns.contains(REMOTE) && origin.getSize() == 1 ? MERGER.merge(origin, value) : origin;
+            }
             if (insn instanceof FieldInsnNode field && field.getOpcode() == GETFIELD && field.desc.startsWith("L")
                     && (shared(value) || value.insns.contains(REMOTE))) return value;
             return super.unaryOperation(insn, value);
@@ -317,6 +361,19 @@ final class MobClosure {
 
         @Override public SourceValue naryOperation(AbstractInsnNode insn, List<? extends SourceValue> values) {
             if (insn instanceof MethodInsnNode call && Type.getReturnType(call.desc).getSort() == Type.OBJECT) {
+                if (jar.sameJar(caller, call.owner)) {
+                    var getter = method(jar.own(call.owner), call.name, call.desc);
+                    if (getter != null) {
+                        SourceValue returned = null;
+                        for (var op : getter.instructions) {
+                            if (op.getOpcode() != ARETURN || !(op.getPrevious() instanceof FieldInsnNode field)
+                                    || field.getOpcode() != GETSTATIC) continue;
+                            var alias = new SourceValue(1, field);
+                            returned = returned == null ? alias : MERGER.merge(returned, alias);
+                        }
+                        if (returned != null) return returned;
+                    }
+                }
                 if (call.desc.contains("Ljava/util/UUID;") || call.name.equals("getEntity") && call.owner.endsWith("Level")
                         || call.name.equals("getOwner") || call.name.equals("getPlayerByUUID") || call.owner.contains("SavedData")) {
                     return new SourceValue(1, REMOTE);

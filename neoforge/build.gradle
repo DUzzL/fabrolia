@@ -57,6 +57,7 @@ dependencies {
     compileOnly("maven.modrinth:vmp-fabric:${vmp_version}") { transitive = false }
     implementation(jarJar(project(':api')))
     implementation(jarJar(project(':scheduler')))
+    implementation(jarJar(project(':mobprocessor')))
 
     testImplementation "org.junit.jupiter:junit-jupiter:5.9.1"
     testRuntimeOnly "org.junit.platform:junit-platform-launcher"

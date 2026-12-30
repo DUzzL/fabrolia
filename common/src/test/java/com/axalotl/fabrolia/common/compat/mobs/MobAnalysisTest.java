@@ -16,6 +16,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.jar.JarEntry;
 import java.util.jar.JarOutputStream;
@@ -80,6 +81,41 @@ class MobAnalysisTest {
         @Override public void tick() { lengths.computeIfAbsent(getId(), n -> n + 1); }
     }
 
+    private static final class Aliases extends Local {
+        private static final Map<Integer, Integer> values = new HashMap<>();
+        private static final Vector3f position = new Vector3f();
+        private static Map<Integer, Integer> cache() { return values; }
+        @Override public void tick() {
+            cache().put(1, 1);
+            position.x = 3;
+        }
+    }
+
+    @Test void tracesGetterAliasesAndDirectLibraryFieldWrites(@TempDir Path temp) throws IOException {
+        var jar = temp.resolve("aliases.jar");
+        writeJar(jar, Local.class, Aliases.class);
+        var verdict = MobAnalysis.scan(jar).mobs().get(Aliases.class.getName());
+        assertEquals(CHECK_THEN_ACT, verdict.kind());
+        assertEquals(Set.of(COLLECTIONS, SCRATCH_ONLY), verdict.findings().stream()
+                .map(MobAnalysis.Finding::kind).collect(Collectors.toSet()));
+        assertTrue(verdict.changes().isEmpty(), "an escaped map reference cannot be transparently wrapped");
+    }
+
+    private interface Tracker {
+        WeakHashMap<Object, String> labels = new WeakHashMap<>();
+        default String trackedLabel() { return labels.get(this); }
+    }
+
+    private static final class Tracked extends Local implements Tracker {}
+
+    @Test void inheritedTrackerCallbacksCanWriteEvenOnLookup(@TempDir Path temp) throws IOException {
+        var jar = temp.resolve("tracker.jar");
+        writeJar(jar, Local.class, Tracker.class, Tracked.class);
+        var verdict = MobAnalysis.scan(jar).mobs().get(Tracked.class.getName());
+        assertEquals(CHECK_THEN_ACT, verdict.kind());
+        assertTrue(verdict.findings().stream().anyMatch(f -> f.reason().contains("Tracker.labels")));
+    }
+
     private static final class Commands extends Local {
         @Override public void aiStep() { level().getServer().halt(false); }
     }
@@ -118,6 +154,25 @@ class MobAnalysisTest {
         assertEquals(COLLECTIONS, report.mobs().get(Plain.class.getName()).kind());
     }
 
+    @Test void extractionDoesNotTurnNestedModCodeIntoATrustedLibrary(@TempDir Path temp) throws IOException {
+        var child = temp.resolve("extracted.jar");
+        var outer = temp.resolve("parent.jar");
+        writeJar(child, UnsafeGoal.class, Shared.class);
+        try (var jar = new JarOutputStream(Files.newOutputStream(outer))) {
+            jar.putNextEntry(new JarEntry("META-INF/jars/inner.jar"));
+            Files.copy(child, jar);
+            for (var type : List.of(Local.class, UnsafeMob.class)) {
+                var resource = type.getName().replace('.', '/') + ".class";
+                jar.putNextEntry(new JarEntry(resource));
+                try (var input = type.getResourceAsStream("/" + resource)) {
+                    input.transferTo(jar);
+                }
+            }
+        }
+        var reports = MobAnalysis.scanPack(List.of(child, outer), name -> name);
+        assertEquals(CHECK_THEN_ACT, reports.get(outer).mobs().get(UnsafeMob.class.getName()).kind());
+    }
+
     @Test void admissionRequiresTheScannedOriginAndHonoursNamespaceAndTypeVetoes(@TempDir Path temp) throws IOException {
         var jar = temp.resolve("creatures.jar");
         writeJar(jar, Local.class, Commands.class);
@@ -129,7 +184,9 @@ class MobAnalysisTest {
         assertTrue(policy.admits(Local.class, id));
         assertFalse(policy.admits(Local.class, other));
         assertFalse(policy.admits(Commands.class, Identifier.parse("pond:piranha")));
-        assertTrue(policy.byMod().get("pond").startsWith("1/3"));
+        String status = policy.byMod().get("pond");
+        assertTrue(status.contains("1/3 islands") && status.contains("2 Main"));
+        assertTrue(status.contains("1 excluded") && status.contains("1 server task or wait"));
         assertFalse(new MobAdmission(false, Set.of(), Map.of(origin, report)).admits(Local.class, id));
         assertFalse(new MobAdmission(true, Set.of("pond:*"), Map.of(origin, report)).admits(Local.class, id));
         assertFalse(new MobAdmission(true, Set.of(), Map.of("file:/shadow.jar", report)).admits(Local.class, id));

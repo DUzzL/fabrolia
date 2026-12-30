@@ -6,6 +6,7 @@ import org.objectweb.asm.tree.FieldInsnNode;
 import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.FieldNode;
 import org.objectweb.asm.tree.MethodNode;
+import org.objectweb.asm.tree.VarInsnNode;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
@@ -37,7 +38,11 @@ import static org.objectweb.asm.Opcodes.*;
 public final class MobAnalysis {
     public enum Kind { CLEAN, SCRATCH_ONLY, COLLECTIONS, COUNTERS, CHECK_THEN_ACT, UNKNOWN, NEEDS_MAIN }
     public record Finding(Kind kind, String source, String reason) {}
-    public record Verdict(Kind kind, List<Finding> findings) {}
+    public enum Mode { REWRITE, LOCK, INTERFACE_LOCK, SAVED_DATA }
+    public enum Scope { UNKNOWN, DIMENSION, GLOBAL, MIXED }
+    public record DataUse(String owner, Scope scope, String access, String tick, String refusal) {}
+    public record Transform(String target, String origin, String hash, Mode mode, List<String> fields) {}
+    public record Verdict(Kind kind, List<Finding> findings, List<Transform> changes, String refusal, List<DataUse> data) {}
     public record Report(String hash, Map<String, Verdict> mobs) {}
 
     // Dependencies affect dispatch too. Store results, never the open jars or instruction trees.
@@ -50,9 +55,12 @@ public final class MobAnalysis {
     private final Map<String, ClassNode> classes = new HashMap<>();
     private final Map<String, byte[]> bytes = new HashMap<>();
     private final Map<String, String> owners = new HashMap<>();
+    private final Map<String, Set<String>> containers = new HashMap<>();
     private final Map<String, List<String>> children = new HashMap<>();
+    private final Set<String> dataTypes = new HashSet<>();
     private final Map<Finding, Finding> sharedFindings = new HashMap<>();
     private final Map<String, List<String>> mixins = new HashMap<>();
+    private final Map<Transform, String> refusals = new HashMap<>();
     private static final Map<String, Set<String>> ACTIVE_MIXINS = new ConcurrentHashMap<>();
     private final UnaryOperator<String> intermediary;
 
@@ -107,6 +115,9 @@ public final class MobAnalysis {
 
     private void accept(String name, byte[] data, String hash) throws IOException {
         if (name.endsWith(".jar")) {
+            // The loader may also expose the extracted jar as a separate code source.
+            String child = HexFormat.of().formatHex(sha256().digest(data));
+            containers.computeIfAbsent(child, k -> new HashSet<>()).add(hash);
             try (var zip = new ZipInputStream(new ByteArrayInputStream(data))) {
                 for (var entry = zip.getNextEntry(); entry != null; entry = zip.getNextEntry()) {
                     if (relevant(entry.getName())) accept(entry.getName(), zip.readAllBytes(), hash);
@@ -144,6 +155,11 @@ public final class MobAnalysis {
     private Map<String, Report> analyse(List<String> hashes) throws IOException {
         Map<String, Map<String, Verdict>> mobs = new HashMap<>();
         for (String hash : hashes) mobs.put(hash, new HashMap<>());
+        var data = new ArrayDeque<>(children.getOrDefault(SAVED, List.of()));
+        while (!data.isEmpty()) {
+            String name = data.removeFirst();
+            if (dataTypes.add(name)) data.addAll(children.getOrDefault(name, List.of()));
+        }
         for (String name : owners.keySet()) {
             if ((classes.get(name).access & (ACC_ABSTRACT | ACC_INTERFACE)) == 0 && is(name, MOB)) {
                 var verdict = new MobClosure(this).inspect(own(name));
@@ -155,13 +171,139 @@ public final class MobAnalysis {
         return Map.copyOf(result);
     }
 
-    private static String hash(Path path) throws IOException {
-        MessageDigest digest;
+    private Transform transform(String name, Mode mode, List<String> fields) {
+        String origin = owners.get(name);
+        var parents = containers.getOrDefault(origin, Set.of());
+        String state = parents.size() == 1 ? parents.iterator().next() : origin;
+        return new Transform(name.replace('/', '.'), origin, state, mode, fields);
+    }
+
+    boolean saved(String owner) { return dataTypes.contains(owner); }
+
+    boolean splitDataAccess(ClassNode data) {
+        var names = new HashSet<String>();
+        for (var method : data.methods) if ((method.access & ACC_STATIC) == 0 && !method.name.equals("<init>")) names.add(method.name);
+        names.add("setDirty");
+        for (String name : owners.keySet()) {
+            if (!sameJar(name, data.name) || !mentions(name, names)) continue;
+            for (var method : own(name).methods) {
+                boolean seen = false;
+                for (var op : method.instructions) {
+                    if (!(op instanceof MethodInsnNode call) || !call.owner.equals(data.name) || !names.contains(call.name)) continue;
+                    if (call.name.equals("setDirty") && name.equals(data.name)) continue;
+                    if (seen || call.name.equals("setDirty")) return true;
+                    seen = true;
+                }
+            }
+        }
+        return false;
+    }
+
+    Verdict verdict(ClassNode actor, Kind kind, List<Finding> findings, Set<String> changed, List<DataUse> data) throws IOException {
+        if (kind == Kind.CLEAN || findings.stream().anyMatch(f -> f.kind == Kind.UNKNOWN
+                || f.kind == Kind.NEEDS_MAIN && !f.reason.startsWith("mod SavedData "))) {
+            return new Verdict(kind, findings, List.of(), null, data);
+        }
+        var changes = new ArrayList<Transform>();
+        for (var use : data) {
+            if (use.refusal != null || !sameJar(actor.name, use.owner) || mixins(use.owner).iterator().hasNext()) {
+                return new Verdict(kind, findings, List.of(), use.refusal == null ? "foreign data or mixin" : use.refusal, data);
+            }
+            changes.add(transform(use.owner, Mode.SAVED_DATA, List.of()));
+        }
+        var grouped = new LinkedHashMap<String, List<String>>();
+        for (String key : changed.stream().sorted().toList()) {
+            int dot = key.lastIndexOf('.');
+            grouped.computeIfAbsent(key.substring(0, dot), k -> new ArrayList<>()).add(key.substring(dot + 1));
+        }
+        for (var entry : grouped.entrySet()) {
+            var owner = own(entry.getKey());
+            if (owner == null || !sameJar(actor.name, owner.name) || mixins(owner.name).iterator().hasNext()) {
+                return new Verdict(kind, findings, List.of(), "foreign state or mixin", data);
+            }
+            var fields = List.copyOf(entry.getValue());
+            var mode = owner == actor && MobRewrite.canApply(owner, fields) ? Mode.REWRITE
+                    : (owner.access & ACC_INTERFACE) != 0 ? Mode.INTERFACE_LOCK : Mode.LOCK;
+            var change = transform(owner.name, mode, fields);
+            if (mode != Mode.REWRITE) {
+                if (!refusals.containsKey(change)) {
+                    var proof = MobStateLock.prove(owner, fields);
+                    String refusal = proof.refusal();
+                    if (refusal == null && !closedKeys(owner, fields, proof)) refusal = "external map access or key callback";
+                    refusals.put(change, refusal);
+                }
+                String refusal = refusals.get(change);
+                if (refusal != null) return new Verdict(kind, findings, List.of(), refusal + ": " + fields.getFirst(), data);
+            }
+            changes.add(change);
+        }
+        return new Verdict(kind, findings, List.copyOf(changes), null, data);
+    }
+ 
+    // A WeakHashMap calls equals/hashCode, even on get. Entity's implementations read only getId.
+    private boolean closedKeys(ClassNode owner, List<String> fields, MobStateLock.Proof proof) throws IOException {
+        boolean tracker = (owner.access & ACC_INTERFACE) != 0;
+        String base = tracker ? owner.name : MINECRAFT + "world/entity/player/Player";
+        var candidates = new ArrayDeque<String>();
+        var keys = new HashSet<String>();
+        candidates.add(base);
+        if (!tracker) candidates.add(MINECRAFT + "server/level/ServerPlayer");
+        while (!candidates.isEmpty()) {
+            String key = candidates.removeFirst();
+            if (!keys.add(key)) continue;
+            candidates.addAll(children.getOrDefault(key, List.of()));
+            if (key.equals(base)) continue;
+            var type = classes.get(key);
+            if (tracker && !is(key, ENTITY)) return false;
+            for (; type != null && !type.name.startsWith(MINECRAFT); type = classes.get(type.superName)) {
+                if (method(type, "hashCode", "()I") != null || method(type, "equals", "(Ljava/lang/Object;)Z") != null
+                        || method(type, "getId", "()I") != null) return false;
+            }
+        }
+        if (!tracker) return true;
+        var names = new HashSet<>(fields);
+        for (var section : proof.sections()) {
+            if (section.method().desc.contains("Lnet/minecraft/world/entity/LivingEntity;")) names.add(section.method().name);
+        }
+        for (String name : owners.keySet()) {
+            if (name.equals(owner.name) || !mentions(name, names)) continue;
+            for (var method : own(name).methods) {
+                for (var op : method.instructions) {
+                    if (op instanceof FieldInsnNode f && fields.contains(f.name) && keys.contains(f.owner)) return false;
+                    if (op instanceof MethodInsnNode call && keys.contains(call.owner) && names.contains(call.name)) {
+                        if (!keys.contains(name) || !method.name.equals("<init>") || !call.desc.equals("(Lnet/minecraft/world/entity/LivingEntity;)V")
+                                || !(op.getPrevious() instanceof VarInsnNode arg) || arg.getOpcode() != ALOAD || arg.var != 0) return false;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+ 
+    private boolean mentions(String name, Set<String> names) {
+        var data = bytes.get(name);
+        if (data == null) return true;
+        var reader = new ClassReader(data);
+        char[] buffer = null;
+        for (int i = 1; i < reader.getItemCount(); i++) {
+            int offset = reader.getItem(i);
+            if (offset == 0 || reader.readByte(offset - 1) != 12) continue;
+            if (buffer == null) buffer = new char[reader.getMaxStringLength()];
+            if (names.contains(reader.readUTF8(offset, buffer))) return true;
+        }
+        return false;
+    }
+ 
+    private static MessageDigest sha256() {
         try {
-            digest = MessageDigest.getInstance("SHA-256");
+            return MessageDigest.getInstance("SHA-256");
         } catch (NoSuchAlgorithmException impossible) {
             throw new AssertionError(impossible);
         }
+    }
+
+    private static String hash(Path path) throws IOException {
+        MessageDigest digest = sha256();
         try (var input = new DigestInputStream(Files.newInputStream(path), digest)) {
             input.transferTo(OutputStream.nullOutputStream());
         }
@@ -185,7 +327,7 @@ public final class MobAnalysis {
     }
 
     /** A Map declaration alone says nothing about the atomicity of computeIfAbsent. */
-    boolean concurrentCache(FieldInsnNode read) {
+    boolean concurrentContainer(FieldInsnNode read, String implementation) {
         ClassNode type = own(read.owner);
         if (type == null || type.fields.stream().noneMatch(f -> f.name.equals(read.name) && f.desc.equals(read.desc)
                 && (f.access & (ACC_FINAL | ACC_STATIC)) == (ACC_FINAL | ACC_STATIC))) return false;
@@ -196,14 +338,19 @@ public final class MobAnalysis {
             if (!(op instanceof FieldInsnNode store) || store.getOpcode() != PUTSTATIC
                     || !store.owner.equals(read.owner) || !store.name.equals(read.name)) continue;
             if (!(store.getPrevious() instanceof MethodInsnNode call) || call.getOpcode() != INVOKESPECIAL
-                    || !call.name.equals("<init>") || !call.owner.equals("java/util/concurrent/ConcurrentHashMap")) return false;
+                    || !call.name.equals("<init>") || !call.owner.equals(implementation)) return false;
             assigned = true;
         }
         return assigned;
     }
 
     boolean sameJar(String left, String right) {
-        return owners.get(left) != null && owners.get(left).equals(owners.get(right));
+        String a = owners.get(left), b = owners.get(right);
+        if (a == null || b == null) return false;
+        if (a.equals(b)) return true;
+        var first = containers.getOrDefault(a, Set.of());
+        var second = containers.getOrDefault(b, Set.of());
+        return first.contains(b) || second.contains(a) || !java.util.Collections.disjoint(first, second);
     }
 
     Iterable<String> mixins(String name) {

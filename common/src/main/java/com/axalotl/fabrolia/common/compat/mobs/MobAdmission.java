@@ -9,6 +9,7 @@ import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.HashMap;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
@@ -23,6 +24,7 @@ public final class MobAdmission {
     private final Set<String> exclusions;
     private final Map<String, MobAnalysis.Report> origins;
     private final Map<Identifier, String> reasons = new ConcurrentHashMap<>();
+    private final Set<MobAnalysis.Transform> verified = ConcurrentHashMap.newKeySet();
 
     MobAdmission(boolean enabled, Set<String> exclusions, Map<String, MobAnalysis.Report> origins) {
         this.enabled = enabled;
@@ -38,9 +40,7 @@ public final class MobAdmission {
                     && Files.isRegularFile(path) && path.getFileName().toString().endsWith(".jar")).toList();
             try {
                 for (var entry : MobAnalysis.scanPack(paths, intermediary).entrySet()) {
-                    if (!entry.getValue().mobs().isEmpty()) {
-                        reports.put(entry.getKey().toUri().toURL().toExternalForm(), entry.getValue());
-                    }
+                    reports.put(entry.getKey().toUri().toURL().toExternalForm(), entry.getValue());
                 }
             } catch (IOException | IllegalArgumentException failure) {
                 LoggerFactory.getLogger(MobAdmission.class).warn("Cannot analyse the mod hierarchy; keeping its mobs on Main", failure);
@@ -56,7 +56,7 @@ public final class MobAdmission {
     public boolean admits(Class<?> type, Identifier id) {
         String reason = reason(type, id);
         reasons.putIfAbsent(id, reason);
-        return reason.equals("clean");
+        return reason.equals("clean") || reason.equals("rewritten") || reason.equals("locked");
     }
 
     private String reason(Class<?> type, Identifier id) {
@@ -71,10 +71,49 @@ public final class MobAdmission {
         var verdict = report.mobs().get(type.getName());
         if (verdict == null) return "unknown hierarchy";
         if (verdict.kind() == MobAnalysis.Kind.CLEAN) return "clean";
-        for (var finding : verdict.findings()) {
-            if (finding.kind() == verdict.kind()) return verdict.kind() + ": " + finding.reason();
+        if (!verdict.changes().isEmpty()) {
+            for (var change : verdict.changes()) {
+                if (verified.contains(change)) continue;
+                try {
+                    var helper = Class.forName(change.target(), false, type.getClassLoader());
+                    var code = helper.getProtectionDomain().getCodeSource();
+                    if (code == null || code.getLocation() == null) return "unknown helper source";
+                    var origin = origins.get(code.getLocation().toExternalForm());
+                    if (origin == null || !origin.hash().equals(change.origin())) return "helper origin mismatch";
+                } catch (ClassNotFoundException absent) {
+                    return "missing helper";
+                }
+                if (!MobRewrite.applied(change)) return "transform not applied";
+                verified.add(change);
+            }
+            for (var change : verdict.changes()) if (change.mode() != MobAnalysis.Mode.REWRITE) return "locked";
+            return "rewritten";
         }
-        return "mixed shared state";
+        return mainReason(verdict);
+    }
+
+    private static String mainReason(MobAnalysis.Verdict verdict) {
+        boolean command = false, world = false, remote = false, other = false;
+        for (var finding : verdict.findings()) {
+            if (finding.kind() != MobAnalysis.Kind.NEEDS_MAIN) continue;
+            var reason = finding.reason();
+            if (reason.contains("Command")) command = true;
+            else if (reason.startsWith("shared world")) world = true;
+            else if (reason.startsWith("remote entity")) remote = true;
+            else if (!reason.startsWith("mod SavedData ")) other = true;
+        }
+        if (command) return "command" + (world ? " + world static" : "") + (verdict.data().isEmpty() ? "" : " + SavedData");
+        if (remote) return "remote write";
+        if (world) return "world static";
+        if (other) return "server task or wait";
+        if (!verdict.data().isEmpty()) {
+            var data = verdict.data().getFirst();
+            String cause = verdict.refusal() == null ? "unresolved calls" : verdict.refusal();
+            String activity = data.tick().equals("none") ? "callback " + data.access() : "tick " + data.tick();
+            return data.scope().name().toLowerCase(Locale.ROOT) + " SavedData (" + activity + "; " + cause + ")";
+        }
+        if (verdict.refusal() != null) return verdict.refusal();
+        return verdict.kind().name().toLowerCase(Locale.ROOT).replace('_', ' ');
     }
 
     public String status() {
@@ -83,15 +122,20 @@ public final class MobAdmission {
     }
 
     public Map<String, String> byMod() {
-        Map<String, Map<String, Integer>> grouped = new TreeMap<>();
+        Map<String, TreeMap<String, Integer>> grouped = new TreeMap<>();
         reasons.forEach((id, reason) -> grouped.computeIfAbsent(id.getNamespace(), k -> new TreeMap<>()).merge(reason, 1, Integer::sum));
         Map<String, String> lines = new TreeMap<>();
         grouped.forEach((mod, counts) -> {
-            int admitted = counts.getOrDefault("clean", 0);
+            int locked = counts.getOrDefault("locked", 0);
+            int admitted = counts.getOrDefault("clean", 0) + counts.getOrDefault("rewritten", 0) + locked;
             int total = counts.values().stream().mapToInt(Integer::intValue).sum();
             counts.remove("clean");
-            String example = counts.isEmpty() ? "" : "; Main: " + counts.keySet().iterator().next();
-            lines.put(mod, admitted + "/" + total + " observed types eligible" + example);
+            counts.remove("rewritten");
+            counts.remove("locked");
+            var line = new StringBuilder().append(admitted).append('/').append(total).append(" islands, ")
+                    .append(locked).append(" locked, ").append(total - admitted).append(" Main");
+            counts.forEach((reason, n) -> line.append("; ").append(n).append(' ').append(reason));
+            lines.put(mod, line.toString());
         });
         return lines;
     }
