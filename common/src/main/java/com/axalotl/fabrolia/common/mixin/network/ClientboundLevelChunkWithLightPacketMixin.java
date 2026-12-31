@@ -106,7 +106,7 @@ public abstract class ClientboundLevelChunkWithLightPacketMixin {
                 failure = FailStops.publishMergedFailure(failure, cleanupFailure);
             }
             try {
-                owner.unitClaim.set(false);
+                owner.releaseClaim();
             } catch (Throwable cleanupFailure) {
                 failure = FailStops.publishMergedFailure(failure, cleanupFailure);
             }

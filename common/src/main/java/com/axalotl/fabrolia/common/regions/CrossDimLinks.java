@@ -409,7 +409,7 @@ public final class CrossDimLinks {
             }
             try {
                 // Release permit independently so ledger-cleanup failure never retains the physical claim.
-                member.unitClaim.set(false);
+                member.releaseClaim();
             } catch (Throwable cleanup) {
                 failure = RegionScheduler.publishFatalAndSelectWinner(FailStops.mergeFailure(failure, cleanup));
             }

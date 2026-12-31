@@ -459,13 +459,13 @@ class RemoteLinksTest {
         String commands = fabroliaSource("common/regions/IslandCommands.java");
         assertTrue(section(commands,
                 "static boolean mainClaim(IslandRegistry.PIsland owner, String site, LockCircle.Watch locks) {", "\n    }\n")
-                .contains("while (!claimWithLinked(owner, true)) {"));
-        assertTrue(section(commands, "public static boolean tryMainClaim(IslandRegistry.PIsland owner, String site) {",
-                "\n    }\n").contains("!claimWithLinked(owner, false)"));
-        String claim = section(commands, "private static boolean claimWithLinked(", "\n    }\n");
+                .contains("while (claimWithLinked(owner, true, false) != null) {"));
+        assertTrue(section(commands, "static boolean tryMainClaim(IslandRegistry.PIsland owner, String site,",
+                "\n    }\n").contains("claimWithLinked(owner, false,"));
+        String claim = section(commands, "private static IslandRegistry.PIsland claimWithLinked(", "\n    }\n");
         assertTrue(claim.contains("other -> mainHolds(other) || mainFenceOwns(other)"),
                 "Main may ask inside a fence it is still taking, and would wait for itself");
-        assertTrue(claim.contains("if (!admitted) owner.unitClaim.set(false);"));
+        assertTrue(claim.contains("if (!admitted) owner.releaseClaim();"));
         assertTrue(fabroliaSource("common/mixin/server/ChunkMapMixin.java").contains("if (!owner.tryClaimToSave()) {"));
         assertTrue(fabroliaSource("common/regions/RegionScheduler.java").contains("RemoteLinks.clear();"),
                 "a link names levels of the session that ended");

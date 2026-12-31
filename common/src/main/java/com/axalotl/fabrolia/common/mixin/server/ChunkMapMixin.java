@@ -123,7 +123,7 @@ public abstract class ChunkMapMixin extends SimpleRegionStorage implements Chunk
         }
         // Submission may publish between the pre-check and CAS; back out before noteClaim.
         if (!IslandUnitAdmission.opportunisticSaveMayClaim(owner.submitQueued.get())) {
-            owner.unitClaim.set(false);
+            owner.releaseClaim();
             return false;
         }
         boolean saved = false;
@@ -142,7 +142,7 @@ public abstract class ChunkMapMixin extends SimpleRegionStorage implements Chunk
             failure = RegionScheduler.publishFatalAndSelectWinner(FailStops.mergeFailure(failure, cleanup));
         }
         try {
-            owner.unitClaim.set(false);
+            owner.releaseClaim();
         } catch (Throwable cleanup) {
             failure = RegionScheduler.publishFatalAndSelectWinner(FailStops.mergeFailure(failure, cleanup));
         }
