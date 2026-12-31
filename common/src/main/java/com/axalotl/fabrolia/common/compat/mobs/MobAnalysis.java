@@ -406,7 +406,7 @@ public final class MobAnalysis {
         if (name == null || !name.startsWith(MINECRAFT)) return classes.get(name);
         ClassNode header = VANILLA.get(name);
         if (header != null) return header;
-        try (var in = MobAnalysis.class.getResourceAsStream("/" + name + ".class")) {
+        try (var in = MobAnalysis.class.getClassLoader().getResourceAsStream(name + ".class")) {
             if (in == null) return null;
             header = new ClassNode();
             new ClassReader(in).accept(header, SKIP_CODE | SKIP_DEBUG | SKIP_FRAMES);
