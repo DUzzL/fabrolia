@@ -73,10 +73,14 @@ public final class IslandMainCall {
     }
 
     public static <T> T exact(String label, Supplier<T> body) {
+        return exact(label, body, () -> { throw new IllegalStateException("No mod coordinator for " + label); });
+    }
+
+    /** {@code otherwise} runs here if this thread cannot park, or holds a lock that Main or another island waits for. */
+    public static <T> T exact(String label, Supplier<T> body, Supplier<T> otherwise) {
         if (!(Thread.currentThread() instanceof RegionWorkerThread worker)) return body.get();
         var outcome = parkedNow(worker, label, body, IslandCommands.ModCall.EXACT);
-        if (outcome == null) throw new IllegalStateException("No mod coordinator for " + label);
-        return outcome.get();
+        return outcome == null ? otherwise.get() : outcome.get();
     }
 
     public static void run(String label, Runnable vanillaCall) {

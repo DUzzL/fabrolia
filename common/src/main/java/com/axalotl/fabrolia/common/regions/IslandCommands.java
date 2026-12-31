@@ -417,7 +417,7 @@ public final class IslandCommands {
         Invocation inv = new Invocation("mod_call", owner.id, label);
         inv.observesPlayers = 2;
         inv.movesPlayers = 2;
-        inv.returnable = kind != ModCall.EXACT;
+        inv.returnable = true;
         inv.modCall = kind;
         inv.wantsLease = kind == ModCall.LOOK || System.nanoTime() - owner.modCallEnd < LEASE_IDLE_NANOS;
         try {
@@ -542,8 +542,12 @@ public final class IslandCommands {
                 if (locks != null && locks.closed() && inv.takeBack()) {
                     ROUTED.remove(command);
                     MOD_CALLS_TAKEN_BACK.increment();
-                    LOGGER.warn("[async-islands] {} {}: {}", inv.command, inv.modCall == ModCall.LOOK
-                            ? "goes on without the hold" : "runs after this tick", locks.circle());
+                    if (inv.modCall == ModCall.EXACT) ModMobTurn.holdsLock();
+                    LOGGER.warn("[async-islands] {} {}: {}", inv.command, switch (inv.modCall) {
+                        case LOOK -> "goes on without the hold";
+                        case EXACT -> "gives way; these mobs tick on Main until a restart";
+                        default -> "runs after this tick";
+                    }, locks.circle());
                     return false;
                 }
                 if (!parkCommandWaiterForGlobalFence(rs, owner, fut, locks)) {

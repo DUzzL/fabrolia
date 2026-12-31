@@ -31,10 +31,12 @@ import java.util.jar.JarEntry;
 import java.util.jar.JarOutputStream;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static com.axalotl.fabrolia.common.regions.RegionPreparationRoutedCommandTest.await;
 import static org.junit.jupiter.api.Assertions.*;
@@ -497,6 +499,41 @@ class ModMobTurnTest {
             });
         } finally {
             LandingGate.install(previous);
+            TestUnsafe.setStatic(MobAdmission.class, "active", original);
+        }
+    }
+
+    @Test void aLockOfTheModAroundTheCallSendsItsMobsToMainInsteadOfHanging() throws Exception {
+        var original = MobAdmission.current();
+        TestUnsafe.setStatic(MobAdmission.class, "active", TestUnsafe.allocate(MobAdmission.class));
+        TestUnsafe.set(MobAdmission.class, MobAdmission.current(), "quarantined", ConcurrentHashMap.newKeySet());
+        try (Fixture f = new Fixture(ServerLevel.class, 2, new long[]{1L << 20})) {
+            var modLock = new Object();
+            var locked = new CountDownLatch(1);
+            var contender = new AtomicReference<Thread>();
+            var ran = new CopyOnWriteArrayList<Thread>();
+            var holder = new AtomicReference<Thread>();
+            f.pool.start();
+            IslandMainCallTest.runUnits(f, List.of(() -> ModMobTurn.run(f.runtime, f.island, first, () -> {
+                holder.set(Thread.currentThread());
+                synchronized (modLock) {
+                    locked.countDown();
+                    long deadline = System.nanoTime() + 2_000_000_000L;
+                    while ((contender.get() == null || contender.get().getState() != Thread.State.BLOCKED)
+                            && System.nanoTime() < deadline) Thread.onSpinWait();
+                    assertTrue(IslandMainCall.exact("command", () -> ran.add(Thread.currentThread()),
+                            () -> ran.add(Thread.currentThread())));
+                }
+            }), () -> {
+                await(locked, "the lock was not taken");
+                contender.set(Thread.currentThread());
+                synchronized (modLock) { assertEquals(1, ran.size()); }
+            }));
+            assertEquals(List.of(holder.get()), ran);
+            assertTrue(MobAdmission.current().quarantined(first.id()));
+            assertFalse(MobAdmission.current().quarantined(second.id()));
+            assertNull(f.pool.fatalFailureOrNull());
+        } finally {
             TestUnsafe.setStatic(MobAdmission.class, "active", original);
         }
     }

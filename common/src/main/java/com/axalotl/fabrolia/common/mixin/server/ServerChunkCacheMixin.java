@@ -598,7 +598,9 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
 
         if (loadOrGenerate && ModMobTurn.cooperative()) {
             cir.setReturnValue(IslandMainCall.exact("mob chunk load",
-                    () -> ((ServerChunkCache) (Object) this).getChunk(x, z, targetStatus, true)));
+                    () -> ((ServerChunkCache) (Object) this).getChunk(x, z, targetStatus, true),
+                    () -> fabrolia$awaitMainThreadResult(fabrolia$submitMainThreadRequest(x, z, targetStatus, true),
+                            pos, targetStatus, true)));
             return;
         }
         cir.setReturnValue(fabrolia$awaitMainThreadResult(

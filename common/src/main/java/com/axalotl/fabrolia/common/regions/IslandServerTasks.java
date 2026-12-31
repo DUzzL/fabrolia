@@ -45,7 +45,10 @@ public final class IslandServerTasks {
     }
 
     public static <T> T call(Supplier<T> task) {
-        if (ModMobTurn.route(null)) return IslandMainCall.exact("mob server task", task);
+        return ModMobTurn.route(null) ? IslandMainCall.exact("mob server task", task, () -> callHere(task)) : callHere(task);
+    }
+
+    private static <T> T callHere(Supplier<T> task) {
         int[] depth = DEPTH.get();
         if (depth[0] >= MAX_DEPTH) {
             return IslandMainCall.call("a task for the server thread", task, () -> {

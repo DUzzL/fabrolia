@@ -55,7 +55,10 @@ public abstract class CommandsMixin {
                                             Operation<Void> original) {
         MinecraftServer server = source.getServer();
         if (ModMobTurn.route(null)) {
-            IslandMainCall.exact("mob command", () -> original.call(source, command));
+            IslandMainCall.exact("mob command", () -> original.call(source, command), () -> {
+                IslandMainCall.run("a command", () -> original.call(source, command));
+                return null;
+            });
             return;
         }
         if (fabrolia$isForeignCommand(server)) {
@@ -138,7 +141,10 @@ public abstract class CommandsMixin {
             Operation<Void> original) {
         MinecraftServer server = source.getServer();
         if (ModMobTurn.route(null)) {
-            IslandMainCall.exact("mob command", () -> original.call(source, parsed, command));
+            IslandMainCall.exact("mob command", () -> original.call(source, parsed, command), () -> {
+                IslandMainCall.run("a command", () -> original.call(source, parsed, command));
+                return null;
+            });
             return;
         }
         if (fabrolia$isForeignCommand(server)) {

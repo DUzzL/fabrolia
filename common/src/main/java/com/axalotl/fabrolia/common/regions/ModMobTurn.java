@@ -13,6 +13,7 @@ import java.util.Arrays;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.concurrent.locks.LockSupport;
+import java.util.function.Supplier;
 
 /** All opaque callers can reach each other through scripts and commands, so they have a single turn. */
 public final class ModMobTurn {
@@ -180,6 +181,12 @@ public final class ModMobTurn {
         IslandCommands.wakeTurnRequest(owner);
     }
 
+    /** A lock of the mod itself closed a circle through Main. On Main the mob cannot do that again. */
+    static void holdsLock() {
+        var work = current();
+        if (work != null) MobAdmission.current().quarantine(work.id());
+    }
+
     static void request() {
         if (Thread.currentThread() instanceof RegionWorkerThread worker && worker.modMob != null) {
             worker.modMob.requests().increment();
@@ -234,13 +241,14 @@ public final class ModMobTurn {
     }
 
     public static Object invoke(MethodHandle method, Object[] args) {
-        return IslandMainCall.exact("mob state", () -> {
+        Supplier<Object> body = () -> {
             try {
                 return method.invokeWithArguments(args);
             } catch (Throwable failure) {
                 FailStops.<RuntimeException>rethrow(failure);
                 throw new AssertionError(failure);
             }
-        });
+        };
+        return IslandMainCall.exact("mob state", body, body);
     }
 }
