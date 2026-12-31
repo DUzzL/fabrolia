@@ -218,11 +218,17 @@ final class MobEffects {
         }
         code.add(new InsnNode(result.getOpcode(IRETURN)));
         code.add(local);
-        boolean expanded = false;
+        boolean expanded = false, loop = false, body = false;
         for (var op : method.instructions) {
-            if (op instanceof FrameNode frame) { expanded = frame.type == F_NEW; break; }
+            if (op instanceof FrameNode frame) {
+                expanded = frame.type == F_NEW;
+                loop = !body;
+                break;
+            }
+            body |= op.getOpcode() >= 0;
         }
-        code.add(expanded ? new FrameNode(F_NEW, locals.size(), locals.toArray(), 0, null)
+        // A method that starts with a loop has this frame already.
+        if (!loop) code.add(expanded ? new FrameNode(F_NEW, locals.size(), locals.toArray(), 0, null)
                 : new FrameNode(F_SAME, 0, null, 0, null));
         method.instructions.insert(code);
         method.maxStack = Math.max(method.maxStack, 6);

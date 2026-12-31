@@ -6,6 +6,8 @@ import net.minecraft.world.entity.Mob;
 import org.joml.Vector3f;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.ClassWriter;
 import org.objectweb.asm.tree.ClassNode;
@@ -112,6 +114,25 @@ class MobRewriteTest {
         }
     }
 
+    @ParameterizedTest @ValueSource(ints = {0, ClassReader.EXPAND_FRAMES})
+    void aRoutedMethodCanStartWithALoop(int frames) throws Exception {
+        String name = LoopingState.class.getName();
+        var node = new ClassNode();
+        new ClassReader(name).accept(node, frames);
+        assertTrue(MobEffects.apply(node, List.of("fill(I)V")));
+        var writer = new ClassWriter(0);
+        node.accept(writer);
+        Class<?> routed = new ClassLoader(getClass().getClassLoader()) {
+            Class<?> define(byte[] bytes) { return defineClass(name, bytes, 0, bytes.length); }
+        }.define(writer.toByteArray());
+        var fill = routed.getDeclaredMethod("fill", int.class);
+        fill.setAccessible(true);
+        fill.invoke(null, 3);
+        var ids = routed.getDeclaredField("ids");
+        ids.setAccessible(true);
+        assertEquals(List.of(3, 2, 1), ids.get(null));
+    }
+
     @Test void anEscapingViewPreventsEvenTheOtherwiseSafeCounterRewrite() throws Exception {
         var node = new ClassNode();
         new ClassReader(EscapingState.class.getName()).accept(node, ClassReader.SKIP_DEBUG);
@@ -154,6 +175,13 @@ final class WaitingState {
     static int reserve() {
         Thread.yield();
         return ++turns;
+    }
+}
+
+final class LoopingState {
+    private static final List<Integer> ids = new ArrayList<>();
+    static void fill(int left) {
+        while (left > 0) ids.add(left--);
     }
 }
 
