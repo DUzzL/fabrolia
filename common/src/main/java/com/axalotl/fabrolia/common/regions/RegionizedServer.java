@@ -925,7 +925,7 @@ public final class RegionizedServer {
             failure = publishCleanupFailure(failure, cleanup);
         }
         try {
-            island.unitClaim.set(false);
+            island.releaseClaim();
         } catch (Throwable cleanup) {
             failure = publishCleanupFailure(failure, cleanup);
         }

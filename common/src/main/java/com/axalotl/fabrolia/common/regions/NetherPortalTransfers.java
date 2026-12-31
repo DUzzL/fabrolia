@@ -1268,7 +1268,7 @@ public final class NetherPortalTransfers {
                 IslandCommands.noteMainHeld(owner, false);
                 try { owner.clearClaim(); }
                 catch (Throwable cleanup) { failure = publishCleanup(failure, cleanup); }
-                try { owner.unitClaim.set(false); }
+                try { owner.releaseClaim(); }
                 catch (Throwable cleanup) { failure = publishCleanup(failure, cleanup); }
             }
             owners.clear();

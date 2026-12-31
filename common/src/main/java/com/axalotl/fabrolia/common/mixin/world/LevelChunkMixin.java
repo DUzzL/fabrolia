@@ -120,7 +120,10 @@ public abstract class LevelChunkMixin implements ChunkRegionKeyed, EndPortalChun
     @WrapOperation(method = "setBlockState", at = @At(value = "INVOKE",
             target = "Lnet/minecraft/world/level/lighting/LevelLightEngine;checkBlock(Lnet/minecraft/core/BlockPos;)V"))
     private void fabrolia$checkLightAfterTheTick(LevelLightEngine engine, BlockPos pos, Operation<Void> original) {
-        if (!OwedLight.checkLater(this.level, pos)) original.call(engine, pos);
+        if (!OwedLight.checkLater(this.level, pos)) {
+            original.call(engine, pos);
+            OwedLight.submitted(this.level, pos);
+        }
     }
 
     @WrapOperation(method = "setBlockState", at = @At(value = "INVOKE",
@@ -128,7 +131,10 @@ public abstract class LevelChunkMixin implements ChunkRegionKeyed, EndPortalChun
                     + "updateSectionStatus(Lnet/minecraft/core/BlockPos;Z)V"))
     private void fabrolia$noteSectionAfterTheTick(LevelLightEngine engine, BlockPos pos, boolean empty,
                                                   Operation<Void> original) {
-        if (!OwedLight.sectionLater(this.level, pos, empty)) original.call(engine, pos, empty);
+        if (!OwedLight.sectionLater(this.level, pos, empty)) {
+            original.call(engine, pos, empty);
+            OwedLight.submitted(this.level, pos);
+        }
     }
 
     @WrapMethod(method = "postProcessGeneration")

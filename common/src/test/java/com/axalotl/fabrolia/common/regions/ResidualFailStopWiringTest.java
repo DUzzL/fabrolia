@@ -293,7 +293,7 @@ final class ResidualFailStopWiringTest {
                 "new ClientboundLevelChunkPacketData[1]", ledger);
         int setupCatch = body.indexOf("catch (Throwable setupFailure)", holderAllocation);
         int clearLedger = body.indexOf("owner.clearClaim()", setupCatch);
-        int clearFlag = body.indexOf("owner.unitClaim.set(false)", clearLedger);
+        int clearFlag = body.indexOf("owner.releaseClaim()", clearLedger);
         assertTrue(envelope >= 0 && poolCas > envelope && ledger > poolCas
                         && holderAllocation > ledger && setupCatch > holderAllocation
                         && clearLedger > setupCatch && clearFlag > clearLedger,

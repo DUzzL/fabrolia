@@ -27,6 +27,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.concurrent.locks.LockSupport;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 
 /**
  * Island command execution with exactly-once vanilla semantics:
@@ -2107,7 +2108,7 @@ public final class IslandCommands {
         boolean contended = false;
         int stuck = 0;
         try {
-            while (!claimWithLinked(owner, true)) {
+            while (claimWithLinked(owner, true, false) != null) {
                 if (!contended) {
                     spinStart = System.nanoTime();
                     waitStart = spinStart;
@@ -2169,8 +2170,15 @@ public final class IslandCommands {
 
     /** {@link #tryMainClaim(IslandRegistry.PIsland)} recording {@code site} in the claim ledger. */
     public static boolean tryMainClaim(IslandRegistry.PIsland owner, String site) {
+        return tryMainClaim(owner, site, null);
+    }
+
+    static boolean tryMainClaim(IslandRegistry.PIsland owner, String site, Consumer<IslandRegistry.PIsland> onBusy) {
         requireMain("tryMainClaim");
-        if (owner.retired || mainHolds(owner) || !claimWithLinked(owner, false)) {
+        if (owner.retired || mainHolds(owner)) return false;
+        var blocker = claimWithLinked(owner, false, onBusy != null);
+        if (blocker != null) {
+            if (onBusy != null) onBusy.accept(blocker);
             return false;
         }
         MAIN_CLAIMS.increment();
@@ -2187,17 +2195,17 @@ public final class IslandCommands {
         return true;
     }
 
-    /** Bare Main claim including storage-linked islands ({@link RemoteLinks}); false owns nothing. */
-    private static boolean claimWithLinked(IslandRegistry.PIsland owner, boolean waits) {
-        if (!owner.unitClaim.compareAndSet(false, true)) return false;
+    /** Null on success; otherwise return the blocking island without retaining any claim. */
+    private static IslandRegistry.PIsland claimWithLinked(IslandRegistry.PIsland owner, boolean waits, boolean completing) {
+        if (!owner.unitClaim.compareAndSet(false, true)) return owner;
         boolean admitted = false;
         try {
-            // A chunk callback inside an acquiring fence may already own linked islands.
-            admitted = RemoteLinks.admits(owner, waits, other -> mainHolds(other) || mainFenceOwns(other));
+            var blocker = RemoteLinks.blocker(owner, waits, completing, other -> mainHolds(other) || mainFenceOwns(other));
+            admitted = blocker == null;
+            return blocker;
         } finally {
-            if (!admitted) owner.unitClaim.set(false);
+            if (!admitted) owner.releaseClaim();
         }
-        return admitted;
     }
 
     /** Exact Main-owned claim; a parked native-service requester lends no authority. */
@@ -2425,7 +2433,7 @@ public final class IslandCommands {
                                     failure = publishFatalPreserving(FailStops.mergeFailure(failure, cleanup));
                                 }
                                 try {
-                                    island.unitClaim.set(false);
+                                    island.releaseClaim();
                                 } catch (Throwable cleanup) {
                                     failure = publishFatalPreserving(FailStops.mergeFailure(failure, cleanup));
                                 }
@@ -2566,7 +2574,7 @@ public final class IslandCommands {
             failure = publishFatalPreserving(FailStops.mergeFailure(failure, cleanup));
         }
         try {
-            owner.unitClaim.set(false);
+            owner.releaseClaim();
         } catch (Throwable cleanup) {
             failure = publishFatalPreserving(FailStops.mergeFailure(failure, cleanup));
         }
@@ -2668,7 +2676,7 @@ public final class IslandCommands {
                         FailStops.mergeFailure(failure, cleanup));
             }
             try {
-                island.unitClaim.set(false);
+                island.releaseClaim();
             } catch (Throwable cleanup) {
                 failure = publishFatalPreserving(
                         FailStops.mergeFailure(failure, cleanup));

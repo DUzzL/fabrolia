@@ -1,5 +1,6 @@
 package com.axalotl.fabrolia.common.regions;
 
+import com.axalotl.fabrolia.api.fastutil.Long2ObjectConcurrentHashMap;
 import com.axalotl.fabrolia.common.parallelised.utils.ConcurrentIdentitySet;
 import it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
@@ -352,7 +353,7 @@ public final class IslandRegistry {
             claimHolder = Thread.currentThread();
         }
 
-        /** Call immediately before {@code unitClaim.set(false)} so no reader sees stale holder data. */
+        /** Call immediately before {@link #releaseClaim()} so no reader sees stale holder data. */
         public void clearClaim() {
             claimSite = null;
             claimHolder = null;
@@ -431,6 +432,10 @@ public final class IslandRegistry {
         final IslandWorkContext executionContext = new IslandWorkContext();
         final AfterIslandTick afterTick = new AfterIslandTick();
 
+        public void releaseClaim() {
+            afterTick.end(unitClaim);
+        }
+
         /** Non-Main claim admission for one autonomous unit/body. */
         public boolean tryClaimAutonomousWork() {
             synchronized (unitAdmissionLock) {
@@ -446,7 +451,7 @@ public final class IslandRegistry {
             try {
                 admitted = RemoteLinks.admits(this, false, own -> false);
             } finally {
-                if (!admitted) unitClaim.set(false);
+                if (!admitted) releaseClaim();
             }
             return admitted;
         }
@@ -628,6 +633,7 @@ public final class IslandRegistry {
     final OwedLight lightOfEndedIslands = new OwedLight();
     /** Light updates queued for a server-thread-only light engine. */
     final OwedLight lightForMain = new OwedLight();
+    final Long2ObjectConcurrentHashMap<AfterIslandTick.Teardown> teardownLights = new Long2ObjectConcurrentHashMap<>();
     /** Final clocks for tags that outlive their owner; guarded by this map's monitor. */
     final Long2LongOpenHashMap retiredClocks = new Long2LongOpenHashMap();
     {

@@ -16,7 +16,6 @@ import org.spongepowered.asm.mixin.injection.Coerce;
 
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
-import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.Supplier;
 
@@ -46,8 +45,7 @@ public abstract class FabroliaC2meChunkTeardownMixin {
         return tick == null ? light.get() : tick.thenCompose(over -> light.get().thenApply(lit -> null));
     }
 
-    /** FlowSched chains the downgrade directly from this onComplete. On contention, take C2ME's
-     *  cancellation path instead: the holder stays loaded and FlowSched rechecks its tickets. */
+    /** FlowSched chains the downgrade directly from onComplete. Only a renewed ticket cancels it. */
     @WrapOperation(method = "lambda$preDowngradeFromThis$1",
             at = @At(value = "INVOKE", target = "Lio/reactivex/rxjava3/core/CompletableObserver;onComplete()V"),
             require = 1, allow = 1)
@@ -55,24 +53,35 @@ public abstract class FabroliaC2meChunkTeardownMixin {
                                       @Coerce Object context, @Coerce Object cancellable) {
         try {
             ServerLevel level = ((LevelAccess) Access.MAP.invoke(context)).fabrolia$level();
-            ChunkPos pos = (ChunkPos) Access.KEY.invoke(context);
-            if (!AfterIslandTick.tryTeardown(level, pos.pack(), () -> original.call(observer), failure -> {
-                try {
-                    Access.ERROR.invoke(observer, failure);
-                } catch (Throwable notification) {
-                    FailStops.<RuntimeException>rethrow(notification);
-                }
-            })) {
-                Access.CANCEL.invoke(cancellable);
-                Access.ERROR.invoke(observer, new CancellationException());
-            }
+            Object holder = Access.HOLDER.invoke(context);
+            ChunkPos pos = (ChunkPos) Access.KEY.invoke(holder);
+            AfterIslandTick.teardown(level, pos.pack(), (AfterIslandTick.Cancellation) cancellable,
+                    () -> Access.cancelled(holder, cancellable, this), () -> original.call(observer), failure -> {
+                        try {
+                            Access.ERROR.invoke(observer, failure);
+                        } catch (Throwable notification) {
+                            FailStops.<RuntimeException>rethrow(notification);
+                        }
+                    });
         } catch (Throwable failure) {
             IslandCommands.publishAndPropagate(failure);
         }
     }
 
     private static final class Access {
-        static final MethodHandle MAP, KEY, CANCEL, ERROR;
+        static final MethodHandle MAP, HOLDER, KEY, TARGET, ORDINAL, CANCEL, CANCELLED, ERROR;
+
+        static boolean cancelled(Object holder, Object token, Object status) {
+            try {
+                if ((boolean) CANCELLED.invoke(token)) return true;
+                if ((int) TARGET.invoke(holder) < (int) ORDINAL.invoke(status)) return false;
+                CANCEL.invoke(token);
+                return true;
+            } catch (Throwable failure) {
+                FailStops.<RuntimeException>rethrow(failure);
+                throw new AssertionError("unreachable");
+            }
+        }
 
         static {
             try {
@@ -80,9 +89,14 @@ public abstract class FabroliaC2meChunkTeardownMixin {
                 var context = Class.forName("com.ishland.c2me.rewrites.chunksystem.common.ChunkLoadingContext");
                 var holder = context.getMethod("holder");
                 MAP = lookup.unreflect(context.getMethod("tacs"));
-                KEY = MethodHandles.filterReturnValue(lookup.unreflect(holder),
-                        lookup.unreflect(holder.getReturnType().getMethod("getKey")));
-                CANCEL = lookup.unreflect(Class.forName("com.ishland.flowsched.scheduler.Cancellable").getMethod("cancel"));
+                HOLDER = lookup.unreflect(holder);
+                KEY = lookup.unreflect(holder.getReturnType().getMethod("getKey"));
+                var target = holder.getReturnType().getMethod("getTargetStatus");
+                ORDINAL = lookup.unreflect(target.getReturnType().getMethod("ordinal"));
+                TARGET = MethodHandles.filterReturnValue(lookup.unreflect(target), ORDINAL);
+                var token = Class.forName("com.ishland.flowsched.scheduler.Cancellable");
+                CANCEL = lookup.unreflect(token.getMethod("cancel"));
+                CANCELLED = lookup.unreflect(token.getMethod("isCancelled"));
                 ERROR = lookup.unreflect(Class.forName("io.reactivex.rxjava3.core.CompletableObserver")
                         .getMethod("onError", Throwable.class));
             } catch (ReflectiveOperationException changed) {
