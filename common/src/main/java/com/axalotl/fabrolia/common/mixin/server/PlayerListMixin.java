@@ -151,6 +151,20 @@ public abstract class PlayerListMixin {
         return result.get();
     }
 
+    @WrapOperation(method = "placeNewPlayer", at = @At(value = "INVOKE",
+            target = "Lnet/minecraft/server/players/PlayerList;sendLevelInfo(Lnet/minecraft/server/level/ServerPlayer;Lnet/minecraft/server/level/ServerLevel;)V"))
+    private void fabrolia$sendJoinedLevel(PlayerList list, ServerPlayer player, ServerLevel initial, Operation<Void> original) {
+        original.call(list, player, player.level());
+    }
+
+    @WrapOperation(method = "placeNewPlayer", at = @At(value = "INVOKE",
+            target = "Lnet/minecraft/server/level/ServerLevel;addNewPlayer(Lnet/minecraft/server/level/ServerPlayer;)V"))
+    private void fabrolia$addToJoinedLevel(ServerLevel initial, ServerPlayer player, Operation<Void> original) {
+        // A join listener may already have teleported and tracked the player in another level.
+        ServerLevel joined = player.level();
+        if (joined.getEntity(player.getId()) != player) original.call(joined, player);
+    }
+
     /** Publish replacement session and transfer live pearls at the playersByUUID linearization point. */
     @WrapOperation(method = "placeNewPlayer(Lnet/minecraft/network/Connection;Lnet/minecraft/server/level/ServerPlayer;Lnet/minecraft/server/network/CommonListenerCookie;)V",
             at = @At(value = "INVOKE", target = "Ljava/util/Map;put(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"))

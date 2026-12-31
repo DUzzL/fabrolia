@@ -55,11 +55,6 @@ public abstract class FabroliaC2meRegionalHolderProbeMixin implements C2meHolder
     private Object fabrolia$useRegionalHolderProbe(Object2ReferenceOpenHashMap<?, ?> table, Object key,
                                                   Operation<Object> original) {
         C2meHolderProbe source = fabrolia$regionalHolderProbe;
-        if (source != null && table == items && key instanceof ChunkPos pos) {
-            source.bind();
-            RegionalHolderLookup batch = RegionalHolderLookup.current();
-            if (batch != null && source.validates(batch, table, pos)) return batch.answer();
-        }
-        return original.call(table, key);
+        return source != null && key instanceof ChunkPos pos ? source.read(table, pos, original) : original.call(table, key);
     }
 }
