@@ -52,11 +52,10 @@ abstract class PublishedEntityMixin implements MobTurn.Participant {
         return state == null ? original.call(actor) : state.box();
     }
 
-    @WrapOperation(method = "getDeltaMovement", at = @At(value = "FIELD",
-            target = "Lnet/minecraft/world/entity/Entity;deltaMovement:Lnet/minecraft/world/phys/Vec3;"))
-    private Vec3 fabrolia$velocity(Entity actor, Operation<Vec3> original) {
-        var state = MobTurn.published(actor);
-        return state == null ? original.call(actor) : state.velocity();
+    @Inject(method = "getDeltaMovement", at = @At("HEAD"), cancellable = true)
+    private void fabrolia$velocity(CallbackInfoReturnable<Vec3> cir) {
+        var state = MobTurn.published((Entity) (Object) this);
+        if (state != null) cir.setReturnValue(state.velocity());
     }
 
     @WrapOperation(method = {"getEyeY", "getEyeHeight()F"}, at = @At(value = "FIELD",

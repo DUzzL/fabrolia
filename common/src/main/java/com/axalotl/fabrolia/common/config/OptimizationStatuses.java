@@ -7,6 +7,7 @@ import com.axalotl.fabrolia.common.regions.OrderIds;
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
 import com.axalotl.fabrolia.common.regions.RegionalPlayerEntityTicksV2;
 import com.axalotl.fabrolia.common.regions.SpawnProbe;
+import com.axalotl.fabrolia.common.utils.C2meRegionalHolderCompatibility;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -102,6 +103,10 @@ public final class OptimizationStatuses {
     public static void start() {
         spawnMixins = SpawnProbe.mixinBlocker();
         spawnListeners = PlatformUtils.hooksSpawnAttempts();
+        if (c2meProbeBlocker == null && PlatformUtils.isModLoaded("c2me-rewrites-chunk-system")
+                && !C2meRegionalHolderCompatibility.readable()) {
+            c2meProbeBlocker = "another mod changed the holder lookup of C2ME (c2me-rewrites-chunk-system)";
+        }
         started = true;
         refresh();
     }

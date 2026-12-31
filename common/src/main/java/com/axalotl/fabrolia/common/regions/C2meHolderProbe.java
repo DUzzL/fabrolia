@@ -1,5 +1,6 @@
 package com.axalotl.fabrolia.common.regions;
 
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import it.unimi.dsi.fastutil.objects.Object2ReferenceOpenHashMap;
 import net.minecraft.world.level.ChunkPos;
 import org.jetbrains.annotations.Nullable;
@@ -65,7 +66,14 @@ public final class C2meHolderProbe implements RegionalHolderLookup.Source {
     }
 
     /** At the original optimistic map read; FlowSched still validates its own stamp afterwards. */
-    public boolean validates(RegionalHolderLookup batch, Object table, ChunkPos key) {
-        return table == items && batch.matches(this, key.pack()) && lock.validate(batch.stamp());
+    public Object read(Object2ReferenceOpenHashMap<?, ?> table, ChunkPos key, Operation<Object> original) {
+        if (table == items) {
+            bind();
+            RegionalHolderLookup batch = RegionalHolderLookup.current();
+            if (batch != null && batch.matches(this, key.pack()) && lock.validate(batch.stamp())) {
+                return batch.answer();
+            }
+        }
+        return original.call(table, key);
     }
 }

@@ -108,14 +108,8 @@ final class C2meHolderProbeTest {
     }
 
     private static Object lookup(RegionalHolderLookup batch, int ordinal, long key,
-                                 Object table, C2meHolderProbe source, Supplier<Object> nativeGet) {
-        return batch.resolve(ordinal, key, packed -> {
-            var active = RegionalHolderLookup.current();
-            if (active != null && source.validates(active, table, ChunkPos.unpack(packed))) {
-                return active.answer();
-            }
-            return nativeGet.get();
-        });
+                                 Object2ReferenceOpenHashMap<?, ?> table, C2meHolderProbe source, Supplier<Object> nativeGet) {
+        return batch.resolve(ordinal, key, packed -> source.read(table, ChunkPos.unpack(packed), args -> nativeGet.get()));
     }
 
     private static Supplier<Object> unexpectedLookup() {
