@@ -165,7 +165,7 @@ public final class MobStateLock {
         while (op instanceof VarInsnNode || op instanceof IntInsnNode || op instanceof LdcInsnNode
                 || op.getOpcode() >= ICONST_M1 && op.getOpcode() <= LCONST_1) {
             if (op instanceof VarInsnNode var && var.getOpcode() == ALOAD) {
-                if (args == 0 && !entityKey(method, var, tracker)) return null;
+                if (!proven(method, var, tracker, args == 0)) return null;
             } else if (!(op instanceof LdcInsnNode ldc && ldc.cst instanceof String)) {
                 if (!(op.getNext() instanceof MethodInsnNode box) || !NUMBERS.contains(box.owner)
                         || !box.name.equals("valueOf") || box.getOpcode() != INVOKESTATIC) return null;
@@ -179,7 +179,8 @@ public final class MobStateLock {
                 || args == 2 && call.name.equals("put")) ? call : null;
     }
 
-    private static boolean entityKey(MethodNode method, VarInsnNode load, boolean tracker) {
+    /** A key must not run code of the mod. A value leaves the lock, so nobody may be able to change it. */
+    private static boolean proven(MethodNode method, VarInsnNode load, boolean tracker, boolean key) {
         var origins = new SourceInterpreter(ASM9) {
             @Override public SourceValue newParameterValue(boolean instance, int local, Type type) {
                 if (type.getSort() != Type.OBJECT) return new SourceValue(type.getSize());
@@ -197,8 +198,10 @@ public final class MobStateLock {
             if (frame == null) return false;
             var sources = frame.getLocal(load.var).insns;
             for (var op : sources) {
-                if (tracker ? op != TRACKER_KEY : !(op instanceof TypeInsnNode cast)
-                        || cast.getOpcode() != CHECKCAST || !cast.desc.equals(PLAYER)) return false;
+                if (key && tracker) {
+                    if (op != TRACKER_KEY) return false;
+                } else if (!(op instanceof TypeInsnNode cast) || cast.getOpcode() != CHECKCAST
+                        || !(key ? cast.desc.equals(PLAYER) : cast.desc.equals("java/lang/String") || NUMBERS.contains(cast.desc))) return false;
             }
             return !sources.isEmpty();
         } catch (AnalyzerException invalid) {

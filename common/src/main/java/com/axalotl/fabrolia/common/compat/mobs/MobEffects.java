@@ -24,6 +24,7 @@ final class MobEffects {
     private final ClassNode actor;
     private final Map<String, Set<String>> operations = new TreeMap<>();
     private boolean opaque;
+    private boolean unprotected;
 
     MobEffects(MobAnalysis jar, ClassNode actor) {
         this.jar = jar;
@@ -37,7 +38,8 @@ final class MobEffects {
             if (finding.kind() != Kind.NEEDS_MAIN) continue;
             var reason = finding.reason();
             boolean world = reason.startsWith("shared world state ");
-            if (world || reason.startsWith("remote entity field ")) {
+            boolean remote = reason.startsWith("remote entity state ");
+            if (world || remote || reason.startsWith("remote entity field ")) {
                 String source = finding.source();
                 int split = source.indexOf('.');
                 var owner = jar.own(source.substring(0, split));
@@ -45,9 +47,11 @@ final class MobEffects {
                 if (world) {
                     opaque = true;
                     var operation = method(owner, member.substring(0, member.indexOf('(')), member.substring(member.indexOf('(')));
-                    if (operation != null && readsLevel(operation)) select(owner, operation, false);
+                    if (operation != null && readsLevel(operation)) select(owner, operation, "");
                 } else {
-                    select(owner, method(owner, member.substring(0, member.indexOf('(')), member.substring(member.indexOf('('))), true);
+                    // The turn does not stop the other entity: its method has to run on Main.
+                    var operation = method(owner, member.substring(0, member.indexOf('(')), member.substring(member.indexOf('(')));
+                    if (!select(owner, operation, remote ? "!" : "@")) unprotected = true;
                 }
             } else if (reason.startsWith("thread, executor")) {
                 opaque = true;
@@ -64,7 +68,7 @@ final class MobEffects {
                     continue;
                 }
                 for (var method : owner.methods) {
-                    if ((method.access & ACC_STATIC) == 0 && !method.name.startsWith("<")) select(owner, method, false);
+                    if (!method.name.startsWith("<") && ((method.access & ACC_STATIC) == 0 || touches(owner, method))) select(owner, method, "");
                 }
                 for (var finding : result.findings()) {
                     if (!finding.reason().equals("mod SavedData " + owner.name)) continue;
@@ -77,7 +81,7 @@ final class MobEffects {
                     for (var op : operation.instructions) {
                         if (op instanceof MethodInsnNode call && call.owner.equals(owner.name)
                                 && op.getOpcode() == INVOKEVIRTUAL && ++uses == 2) {
-                            select(caller, operation, false);
+                            select(caller, operation, "");
                             break;
                         }
                     }
@@ -102,7 +106,7 @@ final class MobEffects {
                     if (method.name.equals("<clinit>")) continue;
                     for (var op : method.instructions) {
                         if (op instanceof FieldInsnNode f && f.owner.equals(name) && f.name.equals(member)) {
-                            select(owner, method, false);
+                            select(owner, method, "");
                             found = true;
                             break;
                         }
@@ -110,12 +114,35 @@ final class MobEffects {
                 }
                 if (!found) opaque = true;
             }
+            for (var finding : result.findings()) {
+                if ((finding.kind().ordinal() < Kind.UNKNOWN.ordinal()) && !covered(finding, transforms)) opaque = true;
+            }
         }
         for (var entry : operations.entrySet()) {
             var methods = entry.getValue().stream().filter(k -> !opaque || k.startsWith("@") || k.startsWith("!")).toList();
             if (!methods.isEmpty()) transforms.add(jar.transform(entry.getKey(), Mode.ROUTE, methods));
         }
+        if (unprotected) return new Verdict(result.kind(), result.findings(), List.of(), UNPROTECTED, result.data(), false);
+        if (transforms.isEmpty() && result.findings().stream().anyMatch(f -> !f.reason().contains("Command"))) opaque = true;
         return new Verdict(result.kind(), result.findings(), List.copyOf(transforms), result.refusal(), result.data(), opaque);
+    }
+
+    private static boolean touches(ClassNode owner, MethodNode method) {
+        for (var op : method.instructions) {
+            if (op instanceof FieldInsnNode f && f.owner.equals(owner.name) && (f.getOpcode() == GETFIELD || f.getOpcode() == PUTFIELD)
+                    || op instanceof MethodInsnNode call && call.owner.equals(owner.name) && call.name.equals("setDirty")) return true;
+        }
+        return false;
+    }
+
+    /** The object behind a static field can also be changed by a method that never names the field. */
+    private boolean covered(Finding finding, List<Transform> locks) {
+        String source = finding.source();
+        int split = source.indexOf('.');
+        var methods = operations.getOrDefault(source.substring(0, split), Set.of());
+        String member = source.substring(split + 1);
+        return methods.contains(member) || methods.contains("!" + member) || locks.stream().anyMatch(lock ->
+                source.substring(0, split).replace('/', '.').equals(lock.target()) && finding.reason().contains("." + lock.fields().getFirst()));
     }
 
     private boolean readsLevel(MethodNode method) throws IOException {
@@ -126,32 +153,39 @@ final class MobEffects {
         return false;
     }
 
-    private void select(ClassNode owner, MethodNode method, boolean remote) throws IOException {
+    /** @param scope "@" if only a call on another entity has to go to Main, "!" if every call has to */
+    private boolean select(ClassNode owner, MethodNode method, String scope) throws IOException {
         if (method == null || method.name.startsWith("<") || (method.access & (ACC_NATIVE | ACC_ABSTRACT | ACC_SYNCHRONIZED)) != 0
                 || (owner.access & ACC_INTERFACE) != 0 || TICK.contains(method.name) && jar.is(owner.name, MOB)
                 || jar.mixins(owner.name).iterator().hasNext()) {
             opaque = true;
-            return;
+            return false;
         }
         Type result = Type.getReturnType(method.desc);
-        if (result.getSort() == Type.OBJECT && result.getInternalName().equals(owner.name)) {
+        if (scope.isEmpty() && result.getSort() == Type.OBJECT && result.getInternalName().equals(owner.name)) {
             // A per-level service escapes to several callers. Moving the lookup alone would leave the service shared.
             jar.escapingState(owner.name);
             opaque = true;
-            return;
+            return false;
         }
-        if (result.getSort() == Type.OBJECT && result.getInternalName().startsWith("java/util/")) {
-            for (var op : method.instructions) {
-                if (op.getOpcode() == ARETURN && op.getPrevious() instanceof FieldInsnNode f
-                        && f.getOpcode() == GETSTATIC && f.owner.equals(owner.name)
-                        && owner.fields.stream().anyMatch(field -> field.name.equals(f.name) && (field.access & ACC_FINAL) != 0)) {
-                    opaque = true;
-                    return;
-                }
-            }
+        if (scope.isEmpty() && !SharedTypes.fixed(jar, result) && handsOut(owner, method)) {
+            opaque = true;
+            return false;
         }
-        String scope = remote ? "@" : readsLevel(method) ? "!" : "";
-        operations.computeIfAbsent(owner.name, key -> new TreeSet<>()).add(scope + method.name + method.desc);
+        operations.computeIfAbsent(owner.name, key -> new TreeSet<>())
+                .add((scope.isEmpty() && readsLevel(method) ? "!" : scope) + method.name + method.desc);
+        return true;
+    }
+
+    /** The caller could change what it gets after the operation. */
+    private static boolean handsOut(ClassNode owner, MethodNode method) {
+        for (var op : method.instructions) {
+            if (op.getOpcode() != ARETURN) continue;
+            var value = op.getPrevious();
+            while (value != null && (value.getOpcode() < 0 || value.getOpcode() == CHECKCAST)) value = value.getPrevious();
+            if (value instanceof FieldInsnNode f && f.owner.equals(owner.name) || value instanceof MethodInsnNode call && SharedTypes.container(call.owner)) return true;
+        }
+        return false;
     }
 
     static boolean apply(ClassNode owner, List<String> signatures) {

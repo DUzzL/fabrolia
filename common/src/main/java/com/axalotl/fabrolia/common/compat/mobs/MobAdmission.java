@@ -109,7 +109,11 @@ public final class MobAdmission {
         if (report == null) return new Work(id, Way.MAIN, "unknown jar");
         var verdict = report.mobs().get(type.getName());
         if (verdict == null) return new Work(id, Way.MAIN, "unknown hierarchy");
-        if (!verdict.cooperative() && verdict.kind() == MobAnalysis.Kind.CLEAN) return new Work(id, Way.CLEAN, "");
+        if (verdict.main()) return new Work(id, Way.MAIN, verdict.refusal());
+        if (!verdict.cooperative() && verdict.kind() == MobAnalysis.Kind.CLEAN) {
+            if (verdict.refusal() != null) guard(report);
+            return new Work(id, Way.CLEAN, "");
+        }
         boolean opaque = verdict.cooperative();
         Way way = verdict.changes().isEmpty() ? Way.ROUTED : Way.REWRITTEN;
         for (var change : verdict.changes()) {
@@ -119,7 +123,7 @@ public final class MobAdmission {
                     var origin = origin(helper);
                     if (origin == null || !origin.hash().equals(change.origin()) || !MobRewrite.applied(change)) opaque = true;
                     else verified.add(change);
-                } catch (ClassNotFoundException absent) {
+                } catch (ClassNotFoundException | LinkageError absent) {
                     opaque = true;
                 }
             }
@@ -127,10 +131,15 @@ public final class MobAdmission {
             else if (way != Way.ROUTED && change.mode() != MobAnalysis.Mode.REWRITE) way = Way.SHORT;
         }
         if (opaque) {
-            if (participating.add(report.hash())) callbacks.addAll(report.classes());
+            guard(report);
             way = Way.COOPERATIVE;
         }
         return new Work(id, way, verdict.refusal());
+    }
+
+    /** Main stops the islands before it runs code of this mod. */
+    private void guard(MobAnalysis.Report report) {
+        if (participating.add(report.hash())) callbacks.addAll(report.classes());
     }
 
     public String status() {

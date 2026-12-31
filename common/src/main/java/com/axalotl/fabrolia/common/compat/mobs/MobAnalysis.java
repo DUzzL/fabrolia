@@ -1,12 +1,19 @@
 package com.axalotl.fabrolia.common.compat.mobs;
 
 import org.objectweb.asm.ClassReader;
+import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.ClassNode;
+import org.objectweb.asm.tree.InvokeDynamicInsnNode;
 import org.objectweb.asm.tree.FieldInsnNode;
 import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.FieldNode;
 import org.objectweb.asm.tree.MethodNode;
 import org.objectweb.asm.tree.VarInsnNode;
+import org.objectweb.asm.tree.analysis.Analyzer;
+import org.objectweb.asm.tree.analysis.AnalyzerException;
+import org.objectweb.asm.tree.analysis.SourceInterpreter;
+import org.objectweb.asm.tree.analysis.SourceValue;
+import org.slf4j.LoggerFactory;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
@@ -22,6 +29,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -42,13 +50,27 @@ public final class MobAnalysis {
     public enum Scope { UNKNOWN, DIMENSION, GLOBAL, MIXED }
     public record DataUse(String owner, Scope scope, String access, String tick, String refusal) {}
     public record Transform(String target, String origin, String hash, Mode mode, List<String> fields) {}
-    public record Verdict(Kind kind, List<Finding> findings, List<Transform> changes, String refusal, List<DataUse> data, boolean cooperative) {}
+    public record Verdict(Kind kind, List<Finding> findings, List<Transform> changes, String refusal, List<DataUse> data, boolean cooperative) {
+        /** No way on an island is known to be safe. */
+        public boolean main() { return refusal != null && MAIN_ONLY.contains(refusal); }
+    }
     public record Report(String hash, Map<String, Verdict> mobs, Set<String> classes, Set<String> patched) {}
 
     // Dependencies affect dispatch too. Store results, never the open jars or instruction trees.
     private static final Map<List<String>, Map<String, Report>> CACHE = new ConcurrentHashMap<>();
     private static final Map<String, ClassNode> VANILLA = new ConcurrentHashMap<>();
     static final String MINECRAFT = "net/minecraft/";
+    /** The other users of a library are not in the shared turn. */
+    static final String FOREIGN = "state of another mod";
+    /** Another entity's own tick is not in the shared turn either. */
+    static final String UNPROTECTED = "state of another entity";
+    /** Another mob or a callback of the mod changes what this mob reads. */
+    static final String READS = "reads shared state";
+    /** Main could wait for a lock that a parked island holds. */
+    static final String LOCK = "lock of the mod";
+    /** The game changes this only on Main. */
+    static final String ENGINE = "state of the game";
+    private static final Set<String> MAIN_ONLY = Set.of(FOREIGN, UNPROTECTED, LOCK, ENGINE);
     static final String ENTITY = MINECRAFT + "world/entity/Entity";
     static final String MOB = MINECRAFT + "world/entity/Mob";
     static final String SAVED = MINECRAFT + "world/level/saveddata/SavedData";
@@ -60,9 +82,17 @@ public final class MobAnalysis {
     private final Set<String> dataTypes = new HashSet<>();
     private final Map<Finding, Finding> sharedFindings = new HashMap<>();
     private final Map<String, List<String>> mixins = new HashMap<>();
+    private final Set<String> contributors = new HashSet<>();
+    private final Set<String> worldMixins = new HashSet<>();
     private final Map<String, Set<String>> vanillaTargets = new HashMap<>();
     private final Set<String> escaping = new HashSet<>();
     private final Map<Transform, String> refusals = new HashMap<>();
+    private final Map<String, Boolean> later = new HashMap<>();
+    /** What a mob only reads although other code changes it, and what any mob changes. */
+    private final Map<String, List<String>> pending = new HashMap<>();
+    final Set<String> mobWrites = new HashSet<>();
+    private final Map<String, Set<String>> users = new HashMap<>();
+    private final Map<String, Boolean> immutable = new HashMap<>();
     private static final Map<String, Set<String>> ACTIVE_MIXINS = new ConcurrentHashMap<>();
     private final UnaryOperator<String> intermediary;
 
@@ -140,10 +170,14 @@ public final class MobAnalysis {
         if (header.invisibleAnnotations == null) return;
         for (var annotation : header.invisibleAnnotations) {
             if (!annotation.desc.equals("Lorg/spongepowered/asm/mixin/Mixin;") || annotation.values == null) continue;
+            contributors.add(type);
             for (int i = 0; i < annotation.values.size(); i += 2) {
                 if (!(annotation.values.get(i + 1) instanceof List<?> targets)) continue;
                 for (Object target : targets) {
                     String owner = target instanceof org.objectweb.asm.Type t ? t.getInternalName() : target.toString().replace('.', '/');
+                    if (!(owner.startsWith(MINECRAFT + "world/entity/") && !owner.endsWith("/EntityType") && !owner.startsWith(MINECRAFT + "world/entity/raid/")
+                            && !owner.startsWith(MINECRAFT + "world/entity/ai/village/")) && !owner.equals(MINECRAFT + "world/item/ItemStack")
+                            && !owner.startsWith(MINECRAFT + "world/level/block/entity/")) worldMixins.add(type);
                     if (!owner.startsWith(MINECRAFT)) mixins.computeIfAbsent(owner, k -> new ArrayList<>()).add(type);
                     else if (header.methods.stream().anyMatch(method -> !method.name.startsWith("<")
                             && (method.access & (ACC_ABSTRACT | ACC_NATIVE)) == 0)) {
@@ -167,9 +201,28 @@ public final class MobAnalysis {
             if (dataTypes.add(name)) data.addAll(children.getOrDefault(name, List.of()));
         }
         for (String name : owners.keySet()) {
-            if ((classes.get(name).access & (ACC_ABSTRACT | ACC_INTERFACE)) == 0 && is(name, MOB)) {
-                var verdict = new MobClosure(this).inspect(own(name));
+            if ((classes.get(name).access & (ACC_ABSTRACT | ACC_INTERFACE)) == 0 && !contributors.contains(name) && is(name, MOB)) {
+                Verdict verdict;
+                try {
+                    verdict = new MobClosure(this).inspect(own(name));
+                } catch (RuntimeException broken) {
+                    LoggerFactory.getLogger(MobAnalysis.class).warn("Cannot analyse {}. Its mobs tick on Main", name, broken);
+                    verdict = new Verdict(Kind.UNKNOWN, List.of(finding(Kind.UNKNOWN, name, broken.toString())), List.of(), UNPROTECTED, null, false);
+                }
                 mobs.get(owners.get(name)).put(name.replace('/', '.'), verdict);
+            }
+        }
+        // Main fences the islands before a callback changes these. Another mob would change them beside this one.
+        Map<String, Set<String>> sources = new HashMap<>();
+        for (var entry : pending.entrySet()) {
+            var types = mobs.get(owners.get(entry.getKey()));
+            for (String field : entry.getValue()) {
+                String owner = field.substring(0, field.lastIndexOf('.'));
+                sources.computeIfAbsent(owners.get(entry.getKey()), k -> new HashSet<>()).add(owners.get(owner));
+                if (!mobWrites.contains(field)) continue;
+                boolean own = sameJar(entry.getKey(), owner);
+                types.computeIfPresent(entry.getKey().replace('/', '.'), (k, v) -> v.main() ? v : new Verdict(v.kind,
+                        List.of(finding(Kind.CLEAN, entry.getKey(), "another mob changes " + field)), List.of(), own ? READS : FOREIGN, v.data, own));
             }
         }
         Map<String, Set<String>> patched = new HashMap<>();
@@ -180,7 +233,7 @@ public final class MobAnalysis {
                 for (var types : mobs.values()) {
                     for (var entry : types.entrySet()) {
                         var verdict = entry.getValue();
-                        if (verdict.cooperative || !is(entry.getKey().replace('.', '/'), target)) continue;
+                        if (verdict.cooperative || verdict.main() || !is(entry.getKey().replace('.', '/'), target)) continue;
                         entry.setValue(new Verdict(verdict.kind, verdict.findings, verdict.changes,
                                 "inherited shared state", verdict.data, true));
                     }
@@ -190,11 +243,14 @@ public final class MobAnalysis {
         Map<String, Report> result = new HashMap<>();
         Map<String, Set<String>> participants = new HashMap<>();
         mobs.forEach((hash, types) -> {
-            if (types.values().stream().anyMatch(v -> v.cooperative || !v.changes.isEmpty())) participants.put(hash, new HashSet<>());
+            if (types.values().stream().anyMatch(v -> v.cooperative || !v.changes.isEmpty() || READS.equals(v.refusal))) participants.put(hash, new HashSet<>());
         });
         owners.forEach((name, hash) -> {
             var group = participants.get(hash);
             if (group != null) group.add(name.replace('/', '.'));
+            sources.forEach((reader, from) -> {
+                if (from.contains(hash) && participants.containsKey(reader)) participants.get(reader).add(name.replace('/', '.'));
+            });
         });
         mobs.forEach((hash, types) -> result.put(hash, new Report(hash, Map.copyOf(types),
                 Set.copyOf(participants.getOrDefault(hash, Set.of())), Set.copyOf(patched.getOrDefault(hash, Set.of())))));
@@ -222,6 +278,18 @@ public final class MobAnalysis {
         return new Transform(name.replace('/', '.'), origin, state, mode, fields);
     }
 
+    /** A class for the client's thread. A server cannot even load it. */
+    boolean client(ClassNode type) throws IOException {
+        for (; type != null; type = lookup(type.superName)) {
+            if (type.superName != null && type.superName.startsWith(MINECRAFT + "client/")
+                    || type.interfaces.stream().anyMatch(name -> name.startsWith(MINECRAFT + "client/"))) return true;
+        }
+        return false;
+    }
+
+    /** Whether a mixin adds its fields to something that all islands share, not to an entity, a block entity or an item. */
+    boolean addsToWorld(String mixin) { return worldMixins.contains(mixin); }
+
     boolean saved(String owner) { return dataTypes.contains(owner); }
 
     boolean splitDataAccess(ClassNode data) {
@@ -243,7 +311,26 @@ public final class MobAnalysis {
         return false;
     }
 
-    Verdict verdict(ClassNode actor, Kind kind, List<Finding> findings, Set<String> changed, List<DataUse> data) throws IOException {
+    Verdict verdict(ClassNode actor, Kind kind, List<Finding> findings, Set<String> changed, Set<String> read, List<DataUse> data) throws IOException {
+        for (var finding : findings) {
+            for (String reason : List.of(LOCK, ENGINE)) {
+                if (finding.reason.startsWith(reason)) return new Verdict(kind, findings, List.of(), reason, data, false);
+            }
+        }
+        for (String field : changed) {
+            if (!sameJar(actor.name, field.substring(0, field.lastIndexOf('.')))) return new Verdict(kind, findings, List.of(), FOREIGN, data, false);
+        }
+        for (var use : data) if (!sameJar(actor.name, use.owner)) return new Verdict(kind, findings, List.of(), FOREIGN, data, false);
+        if (kind == Kind.CLEAN) {
+            var later = new ArrayList<String>();
+            for (String field : read) if (changedLater(field)) later.add(field);
+            if (!later.isEmpty()) {
+                pending.put(actor.name, later);
+                findings = new ArrayList<>(findings);
+                for (String field : later) findings.add(finding(Kind.CLEAN, actor.name, field + " changes later"));
+                return new Verdict(kind, findings, List.of(), READS, data, false);
+            }
+        }
         var direct = closed(actor, kind, findings, changed, data);
         if (kind == Kind.CLEAN || !direct.changes.isEmpty()) return direct;
         return new MobEffects(this, actor).plan(direct, changed);
@@ -337,6 +424,232 @@ public final class MobAnalysis {
         return false;
     }
  
+    /** Whether the mod changes this collection, or hands it out, after its class was initialised. */
+    private boolean changedLater(String field) throws IOException {
+        Boolean known = later.get(field);
+        if (known != null) return known;
+        int split = field.lastIndexOf('.');
+        String owner = field.substring(0, split), member = field.substring(split + 1);
+        boolean result = false;
+        for (String name : owners.keySet()) {
+            if (!sameJar(name, owner) || !mentions(name, Set.of(member))) continue;
+for (var method : own(name).methods) {
+                if (!result && !(name.equals(owner) && method.name.equals("<clinit>"))) result = changes(name, method, owner, member);
+            }
+            if (result) break;
+        }
+        later.put(field, result);
+        return result;
+    }
+
+    private boolean changes(String name, MethodNode method, String owner, String member) throws IOException {
+        boolean uses = false;
+        for (var op : method.instructions) {
+            if (!field(op, owner, member)) continue;
+            if (op.getOpcode() == PUTSTATIC || op.getOpcode() == PUTFIELD && !method.name.equals("<init>")) return true;
+            uses = true;
+        }
+        if (!uses) return false;
+        try {
+            var frames = new Analyzer<>(new Views()).analyze(name, method);
+            for (int i = 0; i < frames.length; i++) {
+                var op = method.instructions.get(i);
+                if (frames[i] == null) continue;
+                int values = switch (op.getOpcode()) {
+                    case INVOKEVIRTUAL, INVOKESPECIAL, INVOKEINTERFACE -> org.objectweb.asm.Type.getArgumentCount(((MethodInsnNode) op).desc) + 1;
+                    case INVOKESTATIC -> org.objectweb.asm.Type.getArgumentCount(((MethodInsnNode) op).desc);
+                    case INVOKEDYNAMIC -> org.objectweb.asm.Type.getArgumentCount(((InvokeDynamicInsnNode) op).desc);
+                    case ARETURN, PUTFIELD, PUTSTATIC, AASTORE -> 1;
+                    default -> op.getOpcode() >= IASTORE && op.getOpcode() <= SASTORE ? 3 : 0;
+                };
+                for (int k = 0; k < values; k++) {
+                    if (op instanceof MethodInsnNode call && (k == values - 1 && op.getOpcode() != INVOKESTATIC ? SharedTypes.reads(call.owner, call.name, call.desc)
+                            : SharedTypes.looks(call.owner, call.name))) continue;
+                    for (var origin : frames[i].getStack(frames[i].getStackSize() - k - 1).insns) if (field(origin, owner, member)) return true;
+                }
+            }
+            return false;
+        } catch (AnalyzerException unreadable) {
+            return true;
+        }
+    }
+
+    private boolean field(AbstractInsnNode op, String owner, String member) throws IOException {
+        if (!(op instanceof FieldInsnNode f) || !f.name.equals(member)) return false;
+        if (f.owner.equals(owner)) return true;
+        var declaring = declaring(f.owner, f.name, f.desc, false);
+        return declaring != null && declaring.name.equals(owner);
+    }
+
+    /** Keeps the origin of a local copy, a view and an element. */
+    private final class Views extends SourceInterpreter {
+        Views() { super(ASM9); }
+        private boolean fixed(MethodInsnNode call) {
+            try {
+                return SharedTypes.fixed(MobAnalysis.this, org.objectweb.asm.Type.getReturnType(call.desc))
+                        || call.owner.startsWith("[") && SharedTypes.fixed(MobAnalysis.this, org.objectweb.asm.Type.getObjectType(call.owner).getElementType());
+            } catch (IOException unreadable) {
+                throw new java.io.UncheckedIOException(unreadable);
+            }
+        }
+        @Override public SourceValue copyOperation(AbstractInsnNode insn, SourceValue value) { return value; }
+        @Override public SourceValue unaryOperation(AbstractInsnNode insn, SourceValue value) {
+            return insn.getOpcode() == CHECKCAST ? value : super.unaryOperation(insn, value);
+        }
+        @Override public SourceValue naryOperation(AbstractInsnNode insn, List<? extends SourceValue> values) {
+            return insn instanceof MethodInsnNode call && !values.isEmpty() && !fixed(call) ? values.getFirst() : super.naryOperation(insn, values);
+        }
+    }
+
+    /** A static field that holds a lambda without state. */
+    boolean constant(FieldInsnNode read) {
+        var type = known(read.owner) ? own(read.owner) : null;
+        var init = type == null ? null : method(type, "<clinit>", "()V");
+        if (init == null || type.fields.stream().noneMatch(f -> f.name.equals(read.name) && f.desc.equals(read.desc) && (f.access & ACC_FINAL) != 0)) return false;
+        for (var op : init.instructions) {
+            if (op instanceof FieldInsnNode store && store.getOpcode() == PUTSTATIC && store.name.equals(read.name) && store.owner.equals(read.owner)) {
+                return store.getPrevious() instanceof InvokeDynamicInsnNode made && made.desc.startsWith("()")
+                        || store.getPrevious() instanceof MethodInsnNode call && (call.owner.startsWith(MINECRAFT + "util/ByIdMap") || call.owner.equals("java/util/function/Predicate"));
+            }
+        }
+        return false;
+    }
+
+    /** A map in access order moves the entry that a lookup finds, a weak one drops others. */
+    boolean reorders(FieldInsnNode read) throws IOException {
+        if (read.desc.endsWith("Iterator;")) return true;
+        var type = known(read.owner) ? own(read.owner) : null;
+        if (type == null) return false;
+        if (reorders(type)) return true;
+        for (var method : type.methods) {
+            for (var op : method.instructions) {
+                if (op.getOpcode() == PUTSTATIC && ((FieldInsnNode) op).name.equals(read.name) && op.getPrevious() instanceof MethodInsnNode call
+                        && known(call.owner) && reorders(own(call.owner))) return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean reorders(ClassNode type) throws IOException {
+        for (var method : type.methods) {
+            for (var op : method.instructions) {
+                if (op instanceof MethodInsnNode call && call.name.equals("<init>") && (call.owner.equals("java/util/LinkedHashMap") && call.desc.equals("(IFZ)V")
+                        || call.owner.equals("java/util/WeakHashMap")
+                        || known(call.owner) && is(call.owner, "java/util/LinkedHashMap"))) return true;
+            }
+        }
+        return false;
+    }
+
+    /** Classes that name this member and may write it. */
+    private Set<String> users(String owner, String member) {
+        for (var field : own(owner).fields) {
+            if (field.name.equals(member) && (field.access & ACC_FINAL) != 0) return Set.of(owner);
+        }
+        index();
+        return users.getOrDefault(member, Set.of());
+    }
+
+    private void index() {
+        if (users.isEmpty()) for (String name : owners.keySet()) {
+            var data = bytes.get(name);
+            if (data == null) {
+                for (var method : own(name).methods) for (var op : method.instructions) {
+                    if (op instanceof FieldInsnNode at) user(at.name, name);
+                    else if (op instanceof InvokeDynamicInsnNode at) lambda(at.desc, name);
+                }
+                continue;
+            }
+            var reader = new ClassReader(data);
+            char[] buffer = new char[reader.getMaxStringLength()];
+            for (int i = 1; i < reader.getItemCount(); i++) {
+                int offset = reader.getItem(i);
+                int tag = offset == 0 ? 0 : reader.readByte(offset - 1);
+                if (tag != 9 && tag != 18) continue;
+                int member = reader.getItem(reader.readUnsignedShort(offset + 2));
+                if (tag == 9) user(reader.readUTF8(member, buffer), name);
+                else lambda(reader.readUTF8(member + 2, buffer), name);
+            }
+        }
+    }
+
+    private void lambda(String desc, String name) { user(org.objectweb.asm.Type.getReturnType(desc).getInternalName() + " lambda", name); }
+
+    /** Every lambda in the pack that implements this interface of a mod. */
+    List<InvokeDynamicInsnNode> lambdas(String type) {
+        index();
+        var result = new ArrayList<InvokeDynamicInsnNode>();
+        for (String name : users.getOrDefault(type + " lambda", Set.of())) {
+            for (var method : own(name).methods) for (var op : method.instructions) {
+                if (op instanceof InvokeDynamicInsnNode made && org.objectweb.asm.Type.getReturnType(made.desc).getInternalName().equals(type)) result.add(made);
+            }
+        }
+        return result;
+    }
+
+    private void user(String member, String name) {
+        users.computeIfAbsent(member, _ -> new HashSet<>()).add(name);
+    }
+
+    /** Whether a method that no turn of the mob reaches puts an object into this field that the mob does not own. */
+    String injected(String owner, String member, String desc, Set<MethodNode> traced) throws IOException {
+        for (String name : users(owner, member)) {
+            for (var method : own(name).methods) {
+                boolean made = method.name.equals("<init>");
+                if (made ? !is(name, ENTITY) : traced.contains(method)) continue;
+                for (var op : method.instructions) {
+                    if (op.getOpcode() != PUTFIELD || !((FieldInsnNode) op).desc.equals(desc) || !field(op, owner, member)) continue;
+                    var value = op.getPrevious();
+                    while (value.getOpcode() < 0 || value.getOpcode() == CHECKCAST) value = value.getPrevious();
+                    if (value instanceof VarInsnNode || value instanceof FieldInsnNode || value.getOpcode() == AALOAD
+                            || value instanceof MethodInsnNode call && !call.name.equals("<init>") && (known(call.owner)
+                                || call.name.equals("get") && (call.owner.equals("java/util/List") || call.owner.equals("java/util/Map")))) return name;
+                }
+            }
+        }
+        return null;
+    }
+
+    /** Neither an object of this type nor anything in it can change. */
+    boolean immutable(String name) throws IOException {
+        Boolean known = immutable.get(name);
+        if (known != null) return known;
+        if (!known(name) || (classes.get(name).access & ACC_INTERFACE) != 0) return false;
+        immutable.put(name, false);
+        boolean result = true;
+        for (var type = classes.get(name); result && type != null; type = classes.get(type.superName)) {
+            for (var field : type.fields) {
+                if ((field.access & ACC_STATIC) == 0) result &= (field.access & ACC_FINAL) != 0 && SharedTypes.fixed(this, org.objectweb.asm.Type.getType(field.desc));
+            }
+            if (!known(type.superName)) result &= Set.of("java/lang/Object", "java/lang/Record", "java/lang/Enum").contains(type.superName);
+        }
+        for (String child : children.getOrDefault(name, List.of())) result &= immutable(child);
+        immutable.put(name, result);
+        return result;
+    }
+
+    /** An interface that only lambdas implement. */
+    boolean functional(String name) throws IOException {
+        if ((classes.get(name).access & ACC_INTERFACE) == 0 || !children.getOrDefault(name, List.of()).isEmpty()) return false;
+        return classes.get(name).methods.stream().filter(m -> (m.access & ACC_ABSTRACT) != 0).count() == 1;
+    }
+
+    /** A method that a mod or the loader adds to a class of the game. */
+    boolean added(String owner, String name, String desc) throws IOException {
+        if (!owner.startsWith(MINECRAFT)) return !owner.startsWith("java/");
+        var types = new ArrayDeque<String>(List.of(owner));
+        while (!types.isEmpty()) {
+            var type = lookup(types.removeFirst());
+            if (type == null) continue;
+            if (method(type, name, desc) != null) return false;
+            types.addAll(type.interfaces);
+            if (type.superName != null) types.add(type.superName);
+        }
+        return true;
+    }
+
+    boolean isMixin(String name) { return contributors.contains(name); }
+
     private static MessageDigest sha256() {
         try {
             return MessageDigest.getInstance("SHA-256");
@@ -387,6 +700,11 @@ public final class MobAnalysis {
         return assigned;
     }
 
+    /** Code of an installed mod. The loaders' own events are hooked like the engine. */
+    boolean known(String name) {
+        return owners.containsKey(name) && !name.startsWith("net/fabricmc/") && !name.startsWith("net/neoforged/");
+    }
+
     boolean sameJar(String left, String right) {
         String a = owners.get(left), b = owners.get(right);
         if (a == null || b == null) return false;
@@ -426,9 +744,10 @@ public final class MobAnalysis {
     }
 
     ClassNode declaring(String name, String member, String descriptor, boolean method) throws IOException {
+        var interfaces = new ArrayDeque<String>();
         while (name != null) {
             ClassNode type = lookup(name);
-            if (type == null) return null;
+            if (type == null) break;
             if (method) {
                 if (method(type, member, descriptor) != null) return type;
             } else {
@@ -436,9 +755,49 @@ public final class MobAnalysis {
                     if (field.name.equals(member) && field.desc.equals(descriptor)) return type;
                 }
             }
+            if (method && !name.startsWith(MINECRAFT)) interfaces.addAll(type.interfaces);
             name = type.superName;
         }
+        while (!interfaces.isEmpty()) {
+            var type = classes.get(interfaces.removeFirst());
+            if (type == null) continue;
+            var body = method(type, member, descriptor);
+            if (body != null && (body.access & ACC_ABSTRACT) == 0) return type;
+            interfaces.addAll(type.interfaces);
+        }
         return null;
+    }
+
+    /** Whether the engine, the JDK, a library or another mod can call this method by a type of its own. */
+    boolean calledFromOutside(ClassNode owner, MethodNode method) throws IOException {
+        var types = new ArrayDeque<>(owner.interfaces);
+        var visited = new HashSet<String>();
+        types.add(owner.superName);
+        while (!types.isEmpty()) {
+            String name = types.removeFirst();
+            if (name.equals("java/lang/Object") || name.equals("java/lang/Record") || name.equals("java/lang/Enum")) {
+                if (Set.of("hashCode()I", "toString()Ljava/lang/String;", "equals(Ljava/lang/Object;)Z").contains(method.name + method.desc)) return true;
+                continue;
+            }
+            if (!visited.add(name)) continue;
+            var type = lookup(name);
+            if (type == null) return true;
+            if (!sameJar(owner.name, type.name) && method(type, method.name, method.desc) != null) return true;
+            types.addAll(type.interfaces);
+            if (type.superName != null) types.add(type.superName);
+        }
+        return false;
+    }
+
+    /** Bodies of the mods that a call can reach. */
+    Set<ClassNode> targets(MethodInsnNode call) throws IOException {
+        var targets = new LinkedHashSet<ClassNode>();
+        var direct = declaring(call.owner, call.name, call.desc, true);
+        if (direct != null && !direct.name.startsWith(MINECRAFT)) targets.add(own(direct.name));
+        if (call.getOpcode() == INVOKEVIRTUAL || call.getOpcode() == INVOKEINTERFACE) {
+            targets.addAll(implementations(call.owner, call.name, call.desc));
+        }
+        return targets;
     }
 
     List<ClassNode> implementations(String name, String member, String descriptor) throws IOException {
@@ -452,8 +811,13 @@ public final class MobAnalysis {
             queue.addAll(children.getOrDefault(next, List.of()));
             var type = classes.get(next);
             if (type == null) continue;
-            var body = method(type, member, descriptor);
-            if (body != null && (body.access & ACC_ABSTRACT) == 0) targets.add(own(next));
+            // A class can also inherit the body from a base that does not know the interface.
+            for (; type != null; type = classes.get(type.superName)) {
+                var body = method(type, member, descriptor);
+                if (body == null) continue;
+                if ((body.access & ACC_ABSTRACT) == 0 && !targets.contains(own(type.name))) targets.add(own(type.name));
+                break;
+            }
         }
         return targets;
     }

@@ -197,7 +197,7 @@ class MobAnalysisTest {
         assertFalse(new MobAdmission(true, Set.of(), Map.of("file:/shadow.jar", report)).admits(Local.class, id));
     }
 
-    private static void writeJar(Path path, Class<?>... classes) throws IOException {
+    static void writeJar(Path path, Class<?>... classes) throws IOException {
         try (var output = new JarOutputStream(Files.newOutputStream(path))) {
             for (var type : classes) {
                 String resource = type.getName().replace('.', '/') + ".class";

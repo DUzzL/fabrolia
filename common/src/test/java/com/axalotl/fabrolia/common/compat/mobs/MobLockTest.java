@@ -46,7 +46,7 @@ class MobLockTest {
         assertTrue(waiting.findings().stream().anyMatch(f -> f.reason().contains("executeBlocking")));
         var indirect = report.mobs().get(WaitingHelperMob.class.getName());
         assertTrue(indirect.changes().isEmpty());
-        assertTrue(indirect.refusal().contains("may wait"));
+        assertTrue(indirect.findings().stream().anyMatch(f -> f.reason().contains("managedBlock")));
         var plan = report.mobs().get(ClaimMob.class.getName()).changes().getFirst();
         assertEquals(report.hash(), plan.hash());
         assertEquals(reports.get(helper).hash(), plan.origin());
