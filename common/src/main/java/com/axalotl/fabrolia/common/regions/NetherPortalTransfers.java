@@ -867,9 +867,10 @@ public final class NetherPortalTransfers {
                 }
                 BlockPos indexedPosition;
                 if (region == null) {
-                    // No ticking index may still mean a live FULL resident. Only references really removed after
-                    // the body can be left out.
-                    if (state.get() == BODY_DONE && key == RegionKeyed.NO_REGION && entity.isRemoved()) continue;
+                    // No ticking index may still mean a live FULL resident. After the body only references that
+                    // no level holds can be left out: removed, or refused at the arrival.
+                    if (state.get() == BODY_DONE && key == RegionKeyed.NO_REGION
+                            && (entity.isRemoved() || callback == EntityInLevelCallback.NULL)) continue;
                     if (residentSection != EntityResidencyAccess.NO_SECTION) {
                         preparation.requireArrival(level, ChunkPos.pack(
                                 SectionPos.x(residentSection), SectionPos.z(residentSection)));
@@ -1022,13 +1023,7 @@ public final class NetherPortalTransfers {
                     bodyEntered = true;
                 }
                 keepFuses(transition);
-                if (root instanceof ServerPlayer player) {
-                    // In vanilla the player's own tick teleports: an exception of another mod costs this player
-                    // the connection, not the server.
-                    AsyncIslandPlayerTicks.runUnderConnectionLoop(player.connection, () -> player.teleport(transition));
-                } else {
-                    root.teleport(transition);
-                }
+                players.runInTickOfRoot(() -> root.teleport(transition));
                 root.portalProcess = null;
                 captureMetadataLocations();
             } finally {
@@ -1273,7 +1268,7 @@ public final class NetherPortalTransfers {
                 IslandCommands.noteMainHeld(owner, false);
                 try { owner.clearClaim(); }
                 catch (Throwable cleanup) { failure = publishCleanup(failure, cleanup); }
-                try { owner.unitClaim.set(false); }
+                try { owner.releaseClaim(); }
                 catch (Throwable cleanup) { failure = publishCleanup(failure, cleanup); }
             }
             owners.clear();
@@ -1446,13 +1441,16 @@ public final class NetherPortalTransfers {
             throw new IllegalStateException("Nether lifecycle cancellation lacks source ownership");
     }
 
-    public static boolean tryRunPlayerMetadata(Object identity, Runnable body) {
+    /** False if an island of the crossing is at work. Main holds the islands until {@code afterwards} is done. */
+    public static boolean tryRunPlayerMetadata(Object identity, Runnable body, Runnable afterwards) {
         if (!(identity instanceof Transfer transfer)
                 || !RegionalPlayerEntityTicksV2.isPhysicalServerThread(server))
             throw new IllegalStateException("Nether metadata lost its exact Main request");
         if (transfer.state.get() != BODY_DONE) throw new IllegalStateException("Nether metadata preceded body completion");
         ArrayList<NetherPortalPreparation.ChunkRef> footprint = new ArrayList<>();
-        boolean quiescent = !RegionScheduler.isActive() || RegionScheduler.ownsExactExecutionTurn();
+        // The world fence is enough: a unit that waits inside its tick lends its island, but keeps the claim.
+        boolean quiescent = !RegionScheduler.isActive() || RegionScheduler.ownsExactExecutionTurn()
+                || IslandCommands.fenceWindowHeld();
         if (!transfer.addFootprint(footprint, quiescent)) return false;
         Claims claims = Claims.tryAcquire(footprint, quiescent);
         if (claims == null) return false;
@@ -1461,6 +1459,8 @@ public final class NetherPortalTransfers {
             if (!claims.allowsEntry()) return false;
             ACTIVE.set(new Scope(transfer, claims));
             RegionScheduler.runSuccessBodyIfHealthy(body);
+            ACTIVE.set(null);
+            afterwards.run();
             return true;
         } finally {
             ACTIVE.set(null);
@@ -1491,10 +1491,11 @@ public final class NetherPortalTransfers {
      * ({@code MinecraftServerMixin.fabrolia$markExactTopLevelManagedBlock}), never inside a task.
      */
     public static boolean holdsNextTick(MinecraftServer current) {
-        if (server != current || !current.isRunning() || !hasWaitingHead()) {
+        if (server != current || !current.isRunning()) {
             endHold();
             return false;
         }
+        if (!hasWaitingHead()) return startNextTick();
         long now = System.nanoTime();
         if (holdSince == 0L) {
             holdSince = now;
@@ -1508,10 +1509,7 @@ public final class NetherPortalTransfers {
         }
         if (now - holdServedAt >= HOLD_SERVICE_NANOS) {
             RegionScheduler.repeatPostTickBoundary(current);
-            if (!hasWaitingHead()) {
-                endHold();
-                return false;
-            }
+            if (!hasWaitingHead()) return startNextTick();
             RegionScheduler.rebuildPendingTopologyWhileHeld(current);
             // Spaced from the end of a pass, so a long one is not followed by the next at once.
             now = System.nanoTime();
@@ -1537,6 +1535,12 @@ public final class NetherPortalTransfers {
                     holdQuietKey == null ? 0L : (now - holdQuietSince) / 1_000_000L, holdForensics());
         }
         return true;
+    }
+
+    private static boolean startNextTick() {
+        endHold();
+        NetherPortalPlayerAccess.finishCrossings();
+        return false;
     }
 
     /** Physical Main: whether it holds its next tick right now. */

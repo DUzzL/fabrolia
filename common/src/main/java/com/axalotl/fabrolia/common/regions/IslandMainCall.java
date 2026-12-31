@@ -16,7 +16,7 @@ import java.util.function.Supplier;
  *
  * <p>The coordinator parks so the mod receives the result or exception at the same point of the tick;
  * mod-owned threads wait via {@link ForeignThreadHandoff}. Workers that cannot park (parallel helpers,
- * shared-lease holders, or threads in a {@link LockCircle}) defer the call to Main after the tick and
+ * shared-lease holders, Nether transfers, or threads in a {@link LockCircle}) defer the call to Main after the tick and
  * return a fallback — a deliberate deviation from vanilla order.
  */
 public final class IslandMainCall {
@@ -39,9 +39,14 @@ public final class IslandMainCall {
                 && NetherPortalTransfers.currentTransfer() == null;
     }
 
-    /** {@link #inIslandTick}, or a mod-owned thread beside running islands. */
+    /** {@link #inIslandTick} or a Nether transfer on a region worker, whose claims cover its two sides only. */
+    public static boolean onIslandThread() {
+        return Thread.currentThread() instanceof RegionWorkerThread && RegionScheduler.asyncLive();
+    }
+
+    /** {@link #onIslandThread}, or a mod-owned thread beside running islands. */
     public static boolean besideMain() {
-        return inIslandTick() || ForeignThreadHandoff.isForeign(ParallelProcessor.getServer());
+        return onIslandThread() || ForeignThreadHandoff.isForeign(ParallelProcessor.getServer());
     }
 
     static IslandRegistry.PIsland runningIsland() {
@@ -160,6 +165,8 @@ public final class IslandMainCall {
 
     private static <T> VanillaOutcome<T> parkedNow(RegionWorkerThread worker, String label, Supplier<T> vanillaCall,
                                                    IslandCommands.ModCall kind) {
+        // Main could not take the islands that a transfer keeps while it waits.
+        if (NetherPortalTransfers.currentTransfer() != null) return null;
         EpochDomain domain = worker.currentDomain;
         IslandRegistry.PIsland island = domain == null ? null : domain.owner;
         RegionizedServer runtime = island == null ? null : RegionScheduler.forLevel(island.domainLevel());

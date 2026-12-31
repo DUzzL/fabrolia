@@ -62,7 +62,7 @@ public final class CopperIslandClaims {
         try {
             admitted = RemoteLinks.admitsUnit(source);
         } finally {
-            if (!admitted) source.unitClaim.set(false);
+            if (!admitted) source.releaseClaim();
         }
         return admitted;
     }
@@ -191,7 +191,7 @@ public final class CopperIslandClaims {
                     return false;
                 }
                 if (!RemoteLinks.admits(owner, false, own -> own == source || owners.contains(own))) {
-                    owner.unitClaim.set(false);
+                    owner.releaseClaim();
                     missed = true;
                     return false;
                 }
@@ -223,7 +223,7 @@ public final class CopperIslandClaims {
                     failure = FailStops.publishMergedFailure(failure, thrown);
                 }
                 try {
-                    owner.unitClaim.set(false);
+                    owner.releaseClaim();
                 } catch (Throwable thrown) {
                     failure = FailStops.publishMergedFailure(failure, thrown);
                 }

@@ -333,7 +333,7 @@ public class MinecraftServerMixin {
             boolean silent, boolean flush, boolean force, Operation<Boolean> original) {
         if (IslandMainCall.besideMain()) {
             return IslandMainCall.call("a save",
-                    () -> fabrolia$saveFromIslandTick(silent, flush, force, original), IslandMainCall::inIslandTick);
+                    () -> fabrolia$saveFromIslandTick(silent, flush, force, original), IslandMainCall::onIslandThread);
         }
         boolean borrowed = IslandCommands.fenceWindowHeld();
         if (!borrowed && IslandCommands.requiresMainFence()) AsyncSaveWriter.INSTANCE.awaitQueuedWrites();
@@ -370,7 +370,7 @@ public class MinecraftServerMixin {
     @WrapMethod(method = "saveAllChunks(ZZZ)Z", require = 1, allow = 1)
     private boolean fabrolia$quiesceIslandsForServerSave(
             boolean silent, boolean flush, boolean force, Operation<Boolean> original) {
-        if (IslandMainCall.inIslandTick()) {
+        if (IslandMainCall.onIslandThread()) {
             return IslandMainCall.call("a save",
                     () -> fabrolia$quiesceIslandsForServerSave(silent, flush, force, original), () -> true);
         }
@@ -435,7 +435,7 @@ public class MinecraftServerMixin {
     @WrapMethod(method = "reloadResources")
     private CompletableFuture<Void> fabrolia$reloadOnMain(
             Collection<String> packs, Operation<CompletableFuture<Void>> original) {
-        if (!IslandMainCall.inIslandTick()) return original.call(packs);
+        if (!IslandMainCall.onIslandThread()) return original.call(packs);
         CompletableFuture<Void> later = new CompletableFuture<>();
         return IslandMainCall.call("a reload of the data packs", () -> {
             CompletableFuture<Void> reload = original.call(packs);

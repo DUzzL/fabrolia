@@ -157,9 +157,22 @@ public final class OwedLight {
         BLOCKS.add(changes.blocks.size());
         if (engine.fabrolia$hearsEverywhere()) {
             engine.fabrolia$hear(chunkKey, changes);
+            submitted(rs, chunkKey);
         } else {
             rs.islandRegistry.lightForMain.add(chunkKey, changes);
         }
+    }
+
+    public static void submitted(Level level, BlockPos pos) {
+        if (level instanceof ServerLevel server) {
+            var rs = RegionScheduler.publishedForLevel(server);
+            if (rs != null) submitted(rs, ChunkPos.pack(pos));
+        }
+    }
+
+    private static void submitted(RegionizedServer rs, long chunk) {
+        var waiting = rs.islandRegistry.teardownLights.get(chunk);
+        if (waiting != null) waiting.lightSubmitted();
     }
 
     /** Drains {@link IslandRegistry#lightForMain} on Main outside monitors (engine takes chunk tickets). */
@@ -191,6 +204,7 @@ public final class OwedLight {
         Starter engine = (Starter) chunkSource.getLightEngine();
         for (Long2ObjectMap.Entry<Changes> chunk : now.long2ObjectEntrySet()) {
             engine.fabrolia$hear(chunk.getLongKey(), chunk.getValue());
+            submitted(rs, chunk.getLongKey());
         }
         engine.fabrolia$startBehindQueue(now.firstLongKey());
     }

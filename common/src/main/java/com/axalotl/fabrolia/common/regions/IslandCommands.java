@@ -27,6 +27,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.concurrent.locks.LockSupport;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 
 /**
  * Island command execution with exactly-once vanilla semantics:
@@ -1476,13 +1477,16 @@ public final class IslandCommands {
         }
     }
 
-    /** {@link #settleHandedOver} scoped to work preceding this routed command block's tick and island. */
+    /**
+     * Ends the Nether crossings of players, whom the islands already meet at the exit. Before a command block also
+     * {@link #settleHandedOver}, scoped to work preceding its tick and island.
+     */
     private static void settleBefore(RoutedCmd rc) {
-        if (rc.owner == null || rc.ownerTime < 0L || !"command_block".equals(rc.inv.sourceKind) || !fenceWindowHeld()) {
-            return;
-        }
+        if (!fenceWindowHeld()) return;
         var packet = MainPacketBlockCorrections.suspend();
         try {
+            NetherPortalPlayerAccess.drainMetadata();
+            if (rc.owner == null || rc.ownerTime < 0L || !"command_block".equals(rc.inv.sourceKind)) return;
             HandedOver.runWaitingBefore(rc.ownerTime, rc.owner);
             RegionScheduler.drainMainOnlyBefore(rc.ownerTime, rc.owner);
             AdvancementBuffer.applyPreceding(from -> from.precedes(rc.ownerTime, rc.owner));
@@ -1963,7 +1967,7 @@ public final class IslandCommands {
     }
 
     /** Main took {@code owner}'s claim by hand: its fences and claims must not wait for it. No-op off Main. */
-    static void noteMainHeld(IslandRegistry.PIsland owner, boolean held) {
+    public static void noteMainHeld(IslandRegistry.PIsland owner, boolean held) {
         var server = RegionScheduler.getServer();
         if (server == null || !RegionalPlayerEntityTicksV2.isPhysicalServerThread(server)) return;
         if (held) MAIN_HELD.add(owner);
@@ -2127,7 +2131,7 @@ public final class IslandCommands {
         boolean contended = false;
         int stuck = 0;
         try {
-            while (!claimWithLinked(owner, true)) {
+            while (claimWithLinked(owner, true, false) != null) {
                 if (!contended) {
                     spinStart = System.nanoTime();
                     waitStart = spinStart;
@@ -2192,8 +2196,15 @@ public final class IslandCommands {
 
     /** {@link #tryMainClaim(IslandRegistry.PIsland)} recording {@code site} in the claim ledger. */
     public static boolean tryMainClaim(IslandRegistry.PIsland owner, String site) {
+        return tryMainClaim(owner, site, null);
+    }
+
+    static boolean tryMainClaim(IslandRegistry.PIsland owner, String site, Consumer<IslandRegistry.PIsland> onBusy) {
         requireMain("tryMainClaim");
-        if (owner.retired || mainHolds(owner) || !claimWithLinked(owner, false)) {
+        if (owner.retired || mainHolds(owner)) return false;
+        var blocker = claimWithLinked(owner, false, onBusy != null);
+        if (blocker != null) {
+            if (onBusy != null) onBusy.accept(blocker);
             return false;
         }
         MAIN_CLAIMS.increment();
@@ -2210,17 +2221,17 @@ public final class IslandCommands {
         return true;
     }
 
-    /** Bare Main claim including storage-linked islands ({@link RemoteLinks}); false owns nothing. */
-    private static boolean claimWithLinked(IslandRegistry.PIsland owner, boolean waits) {
-        if (!owner.unitClaim.compareAndSet(false, true)) return false;
+    /** Null on success; otherwise return the blocking island without retaining any claim. */
+    private static IslandRegistry.PIsland claimWithLinked(IslandRegistry.PIsland owner, boolean waits, boolean completing) {
+        if (!owner.unitClaim.compareAndSet(false, true)) return owner;
         boolean admitted = false;
         try {
-            // A chunk callback inside an acquiring fence may already own linked islands.
-            admitted = RemoteLinks.admits(owner, waits, other -> mainHolds(other) || mainFenceOwns(other));
+            var blocker = RemoteLinks.blocker(owner, waits, completing, other -> mainHolds(other) || mainFenceOwns(other));
+            admitted = blocker == null;
+            return blocker;
         } finally {
-            if (!admitted) owner.unitClaim.set(false);
+            if (!admitted) owner.releaseClaim();
         }
-        return admitted;
     }
 
     /** Exact Main-owned claim; a parked native-service requester lends no authority. */
@@ -2457,7 +2468,7 @@ public final class IslandCommands {
                                     failure = publishFatalPreserving(FailStops.mergeFailure(failure, cleanup));
                                 }
                                 try {
-                                    island.unitClaim.set(false);
+                                    island.releaseClaim();
                                 } catch (Throwable cleanup) {
                                     failure = publishFatalPreserving(FailStops.mergeFailure(failure, cleanup));
                                 }
@@ -2536,12 +2547,13 @@ public final class IslandCommands {
     }
 
     /**
-     * Applies island-deferred Main work (pearl landings, stats, advancements, chunk tickets)
+     * Applies island-deferred Main work (Nether crossings, pearl landings, stats, advancements, chunk tickets)
      * before a fenced console command or function at a clean Main point.
      */
     public static void settleHandedOver() {
         requireMain("settleHandedOver");
         if (!fenceWindowHeld()) return;
+        NetherPortalPlayerAccess.drainMetadata();
         RegionScheduler.runSuccessBodyIfHealthy(RegionScheduler::drainMainSafeNow);
         AdvancementBuffer.applyDeferred();
         // A routed command can borrow a claim from a unit that precedes Main's chunk phase.
@@ -2601,7 +2613,7 @@ public final class IslandCommands {
             failure = publishFatalPreserving(FailStops.mergeFailure(failure, cleanup));
         }
         try {
-            owner.unitClaim.set(false);
+            owner.releaseClaim();
         } catch (Throwable cleanup) {
             failure = publishFatalPreserving(FailStops.mergeFailure(failure, cleanup));
         }
@@ -2703,7 +2715,7 @@ public final class IslandCommands {
                         FailStops.mergeFailure(failure, cleanup));
             }
             try {
-                island.unitClaim.set(false);
+                island.releaseClaim();
             } catch (Throwable cleanup) {
                 failure = publishFatalPreserving(
                         FailStops.mergeFailure(failure, cleanup));

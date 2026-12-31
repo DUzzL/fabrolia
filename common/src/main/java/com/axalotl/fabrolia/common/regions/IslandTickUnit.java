@@ -1153,13 +1153,16 @@ public final class IslandTickUnit {
                 } catch (Throwable releaseFailure) {
                     failure = FailStops.publishMergedFailure(failure, releaseFailure);
                 }
+                // Main's tick pass can miss a busy island every tick and serve two turns only once overdue.
+                boolean wakeMain = island.queuedMainSync;
+                if (wakeMain) island.queuedMainSync = false;
                 try {
                     RemoteLinks.releaseUnit(island, receipt.outcome() == AttemptOutcome.ADVANCED);
                 } catch (Throwable releaseFailure) {
                     failure = FailStops.publishMergedFailure(failure, releaseFailure);
                 }
                 claimAcquired = false;
-                if (failure == null && island.mainServiceWanted()) {
+                if (failure == null && (wakeMain || island.mainServiceWanted())) {
                     try {
                         RegionScheduler.requestMainSyncService();
                     } catch (Throwable wakeFailure) {

@@ -3,6 +3,7 @@ package com.axalotl.fabrolia.common.regions;
 import net.minecraft.SharedConstants;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.network.ServerGamePacketListenerImpl;
 
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -18,7 +19,10 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.allocate;
 import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.field;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.invoke;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.method;
 
 /** The fake-removal view belongs to the source stack, not the pending transport. */
 @Isolated
@@ -89,6 +93,50 @@ class NetherMainDepartureScopeTest {
         } finally {
             departures.set(previous);
             serverField.set(null, oldServer);
+        }
+    }
+
+    /** A stop or a command on the player may follow before the next boundary, and both ask isRemoved(). */
+    @Test
+    @SuppressWarnings("unchecked")
+    void aReplayedListenerTickEndsItsDepartureView() throws Exception {
+        assertFalse(RegionScheduler.isActive());
+        var server = allocate(TestDedicatedServer.class);
+        field(MinecraftServer.class, "serverThread").set(server, Thread.currentThread());
+        var level = allocate(NestedMainCommandTaskTest.TestLevel.class);
+        level.server = server;
+        var player = allocate(NestedMainCommandTaskTest.TestPlayer.class);
+        player.localLevel = level;
+        var listener = allocate(ServerGamePacketListenerImpl.class);
+        listener.player = player;
+        player.connection = listener;
+        var state = new AsyncIslandPlayerTicks.PlayerState();
+        synchronized (state) {
+            state.listenerGate = listener;
+            state.mainIngressScheduled = true;
+            state.mainIngressHandlerActive = true;
+        }
+        var departures = (ThreadLocal<IdentityHashMap<Object, Object>>)
+                field(NetherPortalTransfers.class, "DEPARTURES").get(null);
+        var previous = departures.get();
+        Class<?> transferType = Class.forName(NetherPortalTransfers.class.getName() + "$Transfer");
+        Object transfer = allocate(transferType);
+        field(transferType, "state").set(transfer, new AtomicInteger(
+                field(NetherPortalTransfers.class, "WAITING").getInt(null)));
+        AtomicInteger ticks = new AtomicInteger();
+        try {
+            departures.set(new IdentityHashMap<>());
+            invoke(method(AsyncIslandPlayerTicks.class, "replayMainListenerTick",
+                    AsyncIslandPlayerTicks.PlayerState.class, ServerGamePacketListenerImpl.class, Runnable.class),
+                    null, state, listener, (Runnable) () -> {
+                        departures.get().put(player, transfer);
+                        assertTrue(NetherPortalTransfers.hasDepartedThisTick(player));
+                        ticks.incrementAndGet();
+                    });
+            assertEquals(1, ticks.get());
+            assertFalse(NetherPortalTransfers.hasDepartedThisTick(player));
+        } finally {
+            departures.set(previous);
         }
     }
 }

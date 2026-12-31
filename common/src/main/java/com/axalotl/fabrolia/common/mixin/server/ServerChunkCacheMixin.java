@@ -1119,7 +1119,7 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
     /** Quiesce all islands on this level around save so serialization cannot tear NBT. */
     @WrapMethod(method = "save")
     private void fabrolia$quiesceIslandsForSave(boolean flush, Operation<Void> original) {
-        if (IslandMainCall.inIslandTick()) {
+        if (IslandMainCall.onIslandThread()) {
             IslandMainCall.run("a save", () -> this.fabrolia$quiesceIslandsForSave(flush, original));
             return;
         }

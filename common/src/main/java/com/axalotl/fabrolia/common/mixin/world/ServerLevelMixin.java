@@ -934,7 +934,7 @@ public abstract class ServerLevelMixin extends Level implements WorldGenLevel,
     private void fabrolia$quiesceIslandsForLevelSave(ProgressListener listener,
                                                      boolean flush, boolean skipSave,
                                                      Operation<Void> original) {
-        if (IslandMainCall.inIslandTick()) {
+        if (IslandMainCall.onIslandThread()) {
             IslandMainCall.run("a save",
                     () -> this.fabrolia$quiesceIslandsForLevelSave(listener, flush, skipSave, original));
             return;

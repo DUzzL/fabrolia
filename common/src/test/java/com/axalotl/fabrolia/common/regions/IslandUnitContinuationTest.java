@@ -2,6 +2,7 @@ package com.axalotl.fabrolia.common.regions;
 
 import com.axalotl.fabrolia.common.ParallelProcessor;
 import com.axalotl.fabrolia.common.config.FabroliaConfig;
+import com.axalotl.fabrolia.common.mixin.server.ReentrantBlockableEventLoopAccessor;
 import com.google.common.collect.ImmutableList;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
@@ -10,13 +11,17 @@ import net.minecraft.SharedConstants;
 import net.minecraft.core.BlockPos;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.Bootstrap;
+import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.ServerTickRateManager;
+import net.minecraft.server.TickTask;
+import net.minecraft.server.dedicated.DedicatedServer;
 import net.minecraft.server.level.ChunkHolder;
 import net.minecraft.server.level.ChunkMap;
 import net.minecraft.server.level.DistanceManager;
 import net.minecraft.server.level.ServerChunkCache;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ThreadedLevelLightEngine;
+import net.minecraft.util.thread.BlockableEventLoop;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.EntityTypes;
@@ -50,6 +55,7 @@ import java.util.function.LongPredicate;
 
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.junit.jupiter.api.Assertions.*;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.allocate;
 import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.field;
 
 /** Exercises autonomous island units across a queue join and resume on real pool workers. */
@@ -65,6 +71,43 @@ final class IslandUnitContinuationTest {
     static void bootstrap() {
         SharedConstants.tryDetectVersion();
         Bootstrap.bootStrap();
+    }
+
+    @Test
+    void waitingMainTicksTheReleasedIslandBeforeItsNextTurn() throws Exception {
+        try (Fixture f = new Fixture(1, false)) {
+            var server = allocate(WaitingServer.class);
+            var tasks = new ConcurrentLinkedQueue<TickTask>();
+            field(BlockableEventLoop.class, "pendingRunnables").set(server, tasks);
+            field(MinecraftServer.class, "serverThread").set(server, Thread.currentThread());
+            field(MinecraftServer.class, "tickRateManager").set(server, f.level.rate);
+            field(MinecraftServer.class, "levels").set(server, Map.of(Level.OVERWORLD, f.level));
+            field(ServerLevel.class, "server").set(f.level, server);
+            var item = f.item(1, FIRST_CHUNK);
+            List<Thread> ticks = new ArrayList<>();
+            item.mainTick = () -> ticks.add(Thread.currentThread());
+            f.memberSuccess = () -> RegionScheduler.queueMainSyncTick(item);
+            MinecraftServer previous = RegionScheduler.getServer();
+            field(RegionScheduler.class, "server").set(null, server);
+            try {
+                f.releaseMember.countDown();
+                f.awaitDone(f.submit(f.island));
+                RconCommandFenceScopeTest.runTopLevelMainWait(server, () -> tasks.forEach(TickTask::run));
+                assertEquals(List.of(Thread.currentThread()), ticks,
+                        "waiting for the overdue drain would batch this turn with the next one");
+            } finally {
+                try {
+                    RegionScheduler.drainMainSyncTicks();
+                } finally {
+                    field(RegionScheduler.class, "server").set(null, previous);
+                }
+            }
+        }
+    }
+
+    private static final class WaitingServer extends DedicatedServer implements ReentrantBlockableEventLoopAccessor {
+        private WaitingServer() { super(null, null, null, null, null, null, null, null, null, null); }
+        @Override public int fabrolia$getReentrantCount() { return 1; }
     }
 
     @ParameterizedTest(name = "parallel entity calculations: {0}")
@@ -203,23 +246,145 @@ final class IslandUnitContinuationTest {
     }
 
     @Test
-    void nobodyWaitsForeverForTheEndOfATick() throws Exception {
+    void bridgeWakeDoesNotRecycleARefusedDowngrade() throws Exception {
         try (Fixture f = new Fixture(1, false)) {
-            assertTrue(f.island.unitClaim.compareAndSet(false, true));
+            var engine = OwedLightTest.Engine.create();
+            f.level.chunks.light = engine;
+            var receipt = f.submit(f.island);
+            f.awaitSuspended(receipt);
+            var main = new ConcurrentLinkedQueue<Runnable>();
+            var order = new ArrayList<Long>();
+            for (long key : List.of(FIRST_CHUNK.pack(), NEIGHBOR_CHUNK.pack())) {
+                var wake = new AtomicReference<Runnable>();
+                main.add(new AfterIslandTick.Teardown(f.level, key, wake::set, () -> false, () -> {
+                    assertTrue(IslandCommands.mainHolds(f.island));
+                    assertFalse(f.island.tryClaimAutonomousWork());
+                    order.add(key);
+                }, failure -> fail("contention is not cancellation", failure), main::add));
+            }
+            int callbacks = 0;
+            try {
+                for (int pump = 0; pump < 256 && !main.isEmpty(); pump++) {
+                    f.island.afterTick.end(null);
+                    main.remove().run();
+                    callbacks++;
+                }
+                f.island.afterTick.end(null);
+                assertEquals(2, callbacks, "a refused downgrade must remain asleep until the owner releases");
+                assertTrue(main.isEmpty());
+                assertTrue(order.isEmpty());
+            } finally {
+                f.releaseMember.countDown();
+                f.awaitDone(receipt);
+            }
+            assertTrue(f.island.tryClaimAutonomousWork());
+            main.remove().run();
+            assertTrue(main.isEmpty(), "the second chunk cannot pass the re-parked head");
+            f.island.releaseClaim();
+            while (!main.isEmpty()) main.remove().run();
+            assertTrue(order.isEmpty(), "the earlier light wait cannot cover this claim");
+            engine.done.complete(null);
+            while (!main.isEmpty()) main.remove().run();
+            assertEquals(List.of(FIRST_CHUNK.pack(), NEIGHBOR_CHUNK.pack()), order);
+            assertFalse(f.island.unitClaim.get());
+        }
+    }
+
+    @Test
+    void aTimedOutLightWaitDoesNotAllowTeardownOrWakeItsSuccessor() throws Exception {
+        try (Fixture f = new Fixture(1, false)) {
+            var engine = OwedLightTest.Engine.create();
+            f.level.chunks.light = engine;
+            assertTrue(f.island.tryClaimAutonomousWork());
             long chunk = FIRST_CHUNK.pack();
             AfterIslandTick.at(f.level, chunk).get(5, SECONDS);
-            assertFalse(AfterIslandTick.tryTeardown(f.level, chunk, () -> fail("a timeout is not ownership"),
-                    failure -> fail("ordinary contention is not fatal", failure)));
+            var wake = new AtomicReference<Runnable>();
+            var main = new ConcurrentLinkedQueue<Runnable>();
+            var saves = new ArrayList<Boolean>();
+            new AfterIslandTick.Teardown(f.level, chunk, wake::set, () -> false,
+                    () -> saves.add(IslandCommands.mainHolds(f.island)), failure -> fail(failure), main::add).run();
+            assertTrue(saves.isEmpty());
             f.island.noteClaim("the server thread has the island, not a tick");
             assertNull(AfterIslandTick.at(f.level, chunk));
             f.island.clearClaim();
-            f.island.unitClaim.set(false);
-            var duringSave = new ArrayList<Boolean>();
-            assertTrue(AfterIslandTick.tryTeardown(f.level, chunk,
-                    () -> duringSave.add(f.island.tryClaimAutonomousWork()),
-                    failure -> fail("the claim should succeed", failure)));
-            assertEquals(List.of(false), duringSave);
+            f.island.releaseClaim();
+            assertTrue(f.island.tryClaimAutonomousWork());
+            main.remove().run();
+            assertTrue(saves.isEmpty());
+            assertTrue(main.isEmpty());
+            f.island.releaseClaim();
+            assertTrue(saves.isEmpty());
+            f.island.light.addBlock(FIRST_CHUNK.getBlockAt(3, 70, 4).asLong(), 10);
+            f.island.light.handOver(f.runtime);
+            assertTrue(OwedLight.tellOfChunk(f.level, chunk), "another observer consumes the sent marker");
+            main.remove().run();
+            assertTrue(saves.isEmpty());
+            engine.done.complete(null);
+            engine.done = new CompletableFuture<>();
+            f.island.light.addBlock(FIRST_CHUNK.getBlockAt(4, 70, 4).asLong(), 11);
+            f.island.light.handOver(f.runtime);
+            assertTrue(OwedLight.tellOfChunk(f.level, chunk));
+            main.remove().run();
+            assertTrue(saves.isEmpty(), "the second submission overtook the first barrier");
+            assertTrue(main.isEmpty());
+            engine.done.complete(null);
+            engine.done = new CompletableFuture<>();
+            var direct = FIRST_CHUNK.getBlockAt(5, 70, 4);
+            engine.checkBlock(direct);
+            OwedLight.submitted(f.level, direct);
+            main.remove().run();
+            assertTrue(saves.isEmpty(), "a direct light check arrived between ticks");
+            engine.done.complete(null);
+            main.remove().run();
+            assertEquals(List.of(true), saves);
+            assertNull(wake.get());
+            assertTrue(f.runtime.islandRegistry.teardownLights.isEmpty());
+        }
+    }
+
+    @Test
+    void reticketReleasesTheHolderBeforeTheIslandCanFinishItsChunkLoad() throws Exception {
+        try (Fixture f = new Fixture(1, false)) {
+            assertTrue(f.island.tryClaimAutonomousWork());
+            var wake = new AtomicReference<Runnable>();
+            var main = new ConcurrentLinkedQueue<Runnable>();
+            var renewed = new java.util.concurrent.atomic.AtomicBoolean();
+            var failures = new ArrayList<Throwable>();
+            new AfterIslandTick.Teardown(f.level, FIRST_CHUNK.pack(), wake::set, renewed::get,
+                    () -> fail("renewed chunk unloaded"), failures::add, main::add).run();
+            renewed.set(true);
+            var notice = wake.get();
+            notice.run();
+            main.remove().run();
+            assertTrue(f.island.unitClaim.get());
+            assertNull(wake.get());
+            assertInstanceOf(java.util.concurrent.CancellationException.class, failures.getFirst());
+            f.island.releaseClaim();
+            notice.run();
+            while (!main.isEmpty()) main.remove().run();
+            assertEquals(1, failures.size());
+        }
+    }
+
+    @Test
+    void lateLightWorkIsJoinedBeforeTheSameDowngradeRuns() throws Exception {
+        try (Fixture f = new Fixture(1, false)) {
+            var engine = OwedLightTest.Engine.create();
+            f.level.chunks.light = engine;
+            var wake = new AtomicReference<Runnable>();
+            var main = new ConcurrentLinkedQueue<Runnable>();
+            var saves = new ArrayList<Boolean>();
+            var lamp = FIRST_CHUNK.getBlockAt(3, 70, 4);
+            f.island.light.addBlock(lamp.asLong(), 10);
+            new AfterIslandTick.Teardown(f.level, FIRST_CHUNK.pack(), wake::set, () -> false,
+                    () -> saves.add(IslandCommands.mainHolds(f.island)), failure -> fail(failure), main::add).run();
+            assertTrue(saves.isEmpty());
             assertFalse(f.island.unitClaim.get());
+            assertTrue(main.isEmpty());
+            engine.done.complete(null);
+            while (!main.isEmpty()) main.remove().run();
+            assertEquals(List.of(true), saves);
+            assertNull(wake.get());
         }
     }
 
@@ -229,9 +394,11 @@ final class IslandUnitContinuationTest {
             var failure = new AssertionError("peer tick failed");
             assertSame(failure, f.pool.publishAndSelectFatal(failure));
             var notified = new ArrayList<Throwable>();
+            var wake = new AtomicReference<Runnable>();
+            var main = new ConcurrentLinkedQueue<Runnable>();
             assertSame(failure, assertThrows(AssertionError.class, () ->
-                    AfterIslandTick.tryTeardown(f.level, FIRST_CHUNK.pack(),
-                            () -> fail("the teardown must not start"), notified::add)));
+                    new AfterIslandTick.Teardown(f.level, FIRST_CHUNK.pack(), wake::set, () -> false,
+                            () -> fail("the teardown must not start"), notified::add, main::add).run()));
             assertEquals(List.of(failure), notified);
             assertFalse(f.island.unitClaim.get(), "fatal admission released the claim");
         }
@@ -606,8 +773,13 @@ final class IslandUnitContinuationTest {
         byte syncCache;
         long regionKey;
         long tickToken;
+        Runnable mainTick;
         TickItem() { super(null, null); }
         @Override public void tick() {
+            if (mainTick != null) {
+                mainTick.run();
+                return;
+            }
             var worker = (RegionWorkerThread) Thread.currentThread();
             Region region = worker.currentRegion;
             assertSame(worker, region.currentWorker());

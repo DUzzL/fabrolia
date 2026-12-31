@@ -130,31 +130,37 @@ public final class RemoteLinks {
             // Last storage access is over; a partner still sees the claim until retirement is published.
             if (completed) age(source);
         } finally {
-            source.afterTick.end(source.unitClaim);
+            source.releaseClaim();
         }
     }
 
     /** After taking {@code island}'s claim, returns true iff no linked partner is running or waiting longer. */
     // A refused island must give its claim back and retry, so nothing ever waits while holding one.
     static boolean admits(IslandRegistry.PIsland island, boolean waits, Predicate<IslandRegistry.PIsland> own) {
+        return blocker(island, waits, false, own) == null;
+    }
+
+    /** An accepted completion waits for a live claim, not the next turn of a merely queued partner. */
+    static IslandRegistry.PIsland blocker(IslandRegistry.PIsland island, boolean waits, boolean completing,
+                                           Predicate<IslandRegistry.PIsland> own) {
         Link[] all = links;
         List<IslandRegistry.PIsland> partners = all.length == 0 ? List.of() : partners(island, all);
         if (partners.isEmpty()) {
             if (island.linkedPartners.length != 0) island.linkedPartners = NO_ISLANDS;
             if (island.linkWaitSince != 0L) island.linkWaitSince = 0L;
-            return true;
+            return null;
         }
         long now = System.nanoTime();
         synchronized (ADMISSION) {
             for (IslandRegistry.PIsland partner : partners) {
                 if (own.test(partner)) continue;
                 // Claim-before-check ensures at least one of two concurrent starters sees the other.
-                if (partner.unitClaim.get() || waitsLonger(partner, island, now)) {
+                if (partner.unitClaim.get() || !completing && waitsLonger(partner, island, now)) {
                     if (waits) {
                         if (island.linkWaitSince == 0L) island.linkWaitSince = now;
                         island.linkWaitSeen = now;
                     }
-                    return false;
+                    return partner;
                 }
             }
         }
@@ -163,12 +169,12 @@ public final class RemoteLinks {
             Link[] current = links;
             if (current != all && componentChanged(island, partners, all, current)) {
                 if (waits && island.linkWaitSince != 0L) island.linkWaitSeen = now;
-                return false;
+                return island;
             }
         }
         island.linkedPartners = partners.toArray(NO_ISLANDS);
         island.linkWaitSince = 0L;
-        return true;
+        return null;
     }
 
     private static boolean componentChanged(IslandRegistry.PIsland source, List<IslandRegistry.PIsland> checked,

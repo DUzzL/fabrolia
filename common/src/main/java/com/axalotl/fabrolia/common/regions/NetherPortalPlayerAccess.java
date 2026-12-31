@@ -442,12 +442,25 @@ public final class NetherPortalPlayerAccess {
 
     /** Called by the core's clean Main drain and already-exclusive healthy-stop settlement. */
     public static void drainMetadata() {
-        int remaining = METADATA.size();
-        while (remaining-- > 0) {
-            Reservation reservation = METADATA.peek();
-            if (reservation == null || !reservation.runMetadata()) return;
+        // Inside a tail's body: a callback of another mod.
+        if (CURRENT.get() != null) return;
+        for (Reservation reservation : METADATA) {
+            // A tail that waits for all islands runs their commands, which must find the other crossings ended.
+            if (reservation.runsMetadata()) continue;
+            if (!reservation.runMetadata()) return;
             METADATA.remove(reservation);
         }
+    }
+
+    /**
+     * Main, right before its next tick: in vanilla a crossing ends in the tick it began in. Islands that keep Main's
+     * pace are idle now; the others are stopped by the world fence, under which every crossing can end.
+     */
+    static void finishCrossings() {
+        if (METADATA.isEmpty()) return;
+        drainMetadata();
+        if (METADATA.isEmpty()) return;
+        AsyncIslandPlayerTicks.runFencedMainMutation("nether arrival", NetherPortalPlayerAccess::drainMetadata);
     }
 
     private NetherPortalPlayerAccess() {}
@@ -503,6 +516,24 @@ public final class NetherPortalPlayerAccess {
         Reservation current = CURRENT.get();
         if (current == null || current.metadata || current.inline) return false;
         return current.deferMetadata(operation);
+    }
+
+    /**
+     * Defers what vanilla and other mods do once the player has changed the dimension: it may teleport the player
+     * again or run any command, so it runs when this crossing is over. Main still holds its islands then, as in
+     * vanilla no command comes in between.
+     */
+    public static boolean deferArrived(ServerPlayer player, Runnable operation) {
+        Reservation current = CURRENT.get();
+        if (current == null || current.metadata || current.inline) return false;
+        synchronized (current) {
+            current.requireWorker();
+            current.arrived.add(() -> {
+                if (!player.isRemoved())
+                    RegionScheduler.runWithMainEntityClaim(player, () -> current.runInTickOfRoot(operation));
+            });
+        }
+        return true;
     }
 
     /** Defers a player's ChunkMap status change and marks the player so later section moves follow it into the tail. */
@@ -586,6 +617,8 @@ public final class NetherPortalPlayerAccess {
         private List<SourceReference> sourceLocations;
         private final ArrayList<PlayerReservation> players = new ArrayList<>();
         private final ArrayList<Runnable> outbox = new ArrayList<>();
+        /** {@link NetherPortalPlayerAccess#deferArrived}; only Main touches it after the worker body. */
+        private final ArrayList<Runnable> arrived = new ArrayList<>();
         /** Players with a ChunkMap status change in {@link #outbox}; guarded by this monitor, cleared with it. */
         private final IdentityHashMap<ServerPlayer, Boolean> statusDeferred = new IdentityHashMap<>();
         private final ArrayList<Entity> metadataArrivals = new ArrayList<>();
@@ -783,6 +816,12 @@ public final class NetherPortalPlayerAccess {
             return deferMetadata(operation);
         }
 
+        private void runArrived() {
+            List<Runnable> operations = List.copyOf(arrived);
+            arrived.clear();
+            operations.forEach(RegionScheduler::runSuccessBodyIfHealthy);
+        }
+
         private void drainOutbox() {
             for (int index = 0;; index++) {
                 Runnable operation;
@@ -796,7 +835,19 @@ public final class NetherPortalPlayerAccess {
                     operation = outbox.get(index);
                 }
                 // Never hold the reservation monitor across a manager callback.
-                RegionScheduler.runSuccessBodyIfHealthy(operation);
+                RegionScheduler.runSuccessBodyIfHealthy(() -> runInTickOfRoot(operation));
+            }
+        }
+
+        /**
+         * In vanilla the whole crossing is part of the root's own tick: an exception of another mod costs a player the
+         * connection, not the server.
+         */
+        void runInTickOfRoot(Runnable operation) {
+            if (root instanceof ServerPlayer player) {
+                AsyncIslandPlayerTicks.runUnderConnectionLoop(player.connection, operation);
+            } else {
+                operation.run();
             }
         }
 
@@ -829,6 +880,10 @@ public final class NetherPortalPlayerAccess {
             FailStops.<Void, RuntimeException>rethrowValue(winner);
         }
 
+        private synchronized boolean runsMetadata() {
+            return metadata;
+        }
+
         private boolean runMetadata() {
             synchronized (this) {
                 if (terminal) return true;
@@ -854,11 +909,13 @@ public final class NetherPortalPlayerAccess {
                                 }
                             }
                             drainOutbox();
+                            boolean leaves;
+                            synchronized (this) { leaves = !disconnectOrder.isEmpty(); }
+                            if (leaves) runArrived();
                         } finally {
                             CURRENT.remove();
                         }
-                    });
-                    if (metadataCompleted) completeMetadata();
+                    }, this::completeMetadata);
                 });
             } catch (Throwable problem) {
                 thrown = RegionScheduler.publishFatalAndSelectWinner(problem);
@@ -877,7 +934,7 @@ public final class NetherPortalPlayerAccess {
             return metadataCompleted || terminal;
         }
 
-        /** Called only after tryRunPlayerMetadata returned and released every cohort claim. */
+        /** The transfer is over, but Main holds its islands until {@link #runArrived} is done. */
         private void completeMetadata() {
             synchronized (this) {
                 if (canceled || failure != null) return;
@@ -898,6 +955,7 @@ public final class NetherPortalPlayerAccess {
             });
             Throwable problem = settleArrivalPublications(true, null);
             if (problem != null) FailStops.<Void, RuntimeException>rethrowValue(problem);
+            runArrived();
         }
 
         private Throwable settleArrivalPublications(boolean publish, Throwable problem) {

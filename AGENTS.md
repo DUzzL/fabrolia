@@ -230,12 +230,14 @@ Core concepts and the classes that own them:
      `rebuildPendingTopologyWhileHeld`. Both repeat the post-tick boundary services meanwhile
      (`RegionScheduler.repeatPostTickBoundary`; a repetition is no tick:
      `repeatingPostTickBoundary`) and park 100 µs between polls as vanilla's managed stalls do
-     (`fabrolia$wakeAtDeferralBound`; see the Nether row in §7).
+     (`fabrolia$wakeAtDeferralBound`; see the Nether row in §7). Then Main ends the crossings
+     of players that still wait for its part (`NetherPortalPlayerAccess.finishCrossings`):
+     the islands are idle here, right behind Main's tick they mostly are not.
 2. `tickChildren` is wrapped by `MinecraftServerMixin.fabrolia$regionalPlayerServerPhase`.
    - V2 on: `RegionalPlayerEntityTicksV2.beginServerTick` → body → `RegionScheduler.commitSuccessIfHealthy` → `finishServerTick` / `abortServerTick`.
    - V2 off: `commitSuccessIfHealthy(() -> {})` before and after the body; no permit is held across it.
    - Connection tick: `throwWorkerFailureIfAny` → `RegionalPlayerEntityTicksV2.beforeConnections` → `ConsoleCommandFenceScope.runDedicatedTickConnection`.
-   - Function tick: `ServerFunctionManagerMixin.fabrolia$markTickTag` → `AdvancementBuffer.beginTickHeadWindow` → `IslandFunctionHead.publishTickRoots`. The tick head takes the global fence for the rewards of triggers that repeat every tick (`AdvancementBuffer.Repeating`). A console, RCON or player command, a tick function and a scheduled function first apply what the islands left to Main (`IslandCommands.settleHandedOver`: `mainOnlyTasks`, `mainSafeTasks` and the advancement FIFO), because in vanilla it happened inside the tick before them. A command block that Main runs for its island does the same under the fence of the routed batch, but only with what the islands left before its own tick (`HandedOver`, `IslandCommands.settleBefore`): the entities of a tick follow its command blocks. All console commands of one tick share one fence (`IslandCommands.consoleCommandsUnderOneFence`): in vanilla nothing ticks between two of them.
+   - Function tick: `ServerFunctionManagerMixin.fabrolia$markTickTag` → `AdvancementBuffer.beginTickHeadWindow` → `IslandFunctionHead.publishTickRoots`. The tick head takes the global fence for the rewards of triggers that repeat every tick (`AdvancementBuffer.Repeating`). A console, RCON or player command, a tick function and a scheduled function first apply what the islands left to Main (`IslandCommands.settleHandedOver`: the end of players' Nether crossings, `mainOnlyTasks`, `mainSafeTasks` and the advancement FIFO), because in vanilla it happened inside the tick before them. A command block that Main runs for its island does the same under the fence of the routed batch, but only with what the islands left before its own tick (`HandedOver`, `IslandCommands.settleBefore`): the entities of a tick follow its command blocks. Crossings end before every routed command: their players already stand at the exit. All console commands of one tick share one fence (`IslandCommands.consoleCommandsUnderOneFence`): in vanilla nothing ticks between two of them.
 3. Per `ServerLevel.tick`:
    1. HEAD, `C/mixin/world/ServerLevelNearestPlayerMixin.java` `fabrolia$rebuildPlayerIndex`, in this order:
       - `PlayerChunkIndex.rebuild`

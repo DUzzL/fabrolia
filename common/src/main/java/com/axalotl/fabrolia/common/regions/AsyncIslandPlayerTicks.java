@@ -3448,6 +3448,8 @@ public final class AsyncIslandPlayerTicks {
             IslandFunctionHead.runRemovedPlayerPass(player);
             body.run();
         }, null));
+        // A stop or a command on this player can come before the boundary that ends Main's own departures.
+        NetherPortalTransfers.completeTickLocalDeparture(player);
     }
 
     /** {@code claimed}: entered once by its published task or by stop settling ({@link #settleOwnWorkAtStop}). */

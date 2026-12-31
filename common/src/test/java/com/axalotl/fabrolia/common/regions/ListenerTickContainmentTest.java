@@ -2,6 +2,7 @@ package com.axalotl.fabrolia.common.regions;
 
 import com.axalotl.fabrolia.common.testsupport.TestUnsafe;
 import com.axalotl.fabrolia.common.mixin.network.ServerCommonPacketListenerAccessor;
+import com.google.common.collect.ImmutableList;
 import io.netty.channel.ChannelFutureListener;
 import net.minecraft.ReportedException;
 import net.minecraft.SharedConstants;
@@ -11,7 +12,10 @@ import net.minecraft.network.protocol.PacketFlow;
 import net.minecraft.network.protocol.common.ClientboundDisconnectPacket;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.network.ServerGamePacketListenerImpl;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.decoration.ArmorStand;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
@@ -140,5 +144,77 @@ class ListenerTickContainmentTest {
                 () -> AsyncIslandPlayerTicks.runMainListenerTick(listener(connection), throwing(bug))));
         assertTrue(connection.sent.isEmpty());
         assertNull(RegionScheduler.workerFailureOrNull(), "no fatal failure was selected");
+    }
+
+    /** Vanilla does the deferred part of a Nether crossing in the tick of the entity that crosses. */
+    @Test
+    void theDeferredPartOfANetherCrossingDisconnectsOnlyThePlayerWhoCrosses() throws Exception {
+        TestConnection connection = new TestConnection();
+        ServerPlayer player = TestUnsafe.allocate(ServerPlayer.class);
+        player.connection = listener(connection);
+        Object previousFatal = TestUnsafe.getStatic(RegionScheduler.class, "orphanFatalFailure");
+        try {
+            var crossing = crossing(player);
+            List<String> ran = new ArrayList<>();
+            crossing.deferMetadata(throwing(bug("some.mod.Listener")));
+            crossing.deferMetadata(() -> ran.add("next step"));
+            assertTrue(deferArrived(crossing, player, throwing(bug("some.mod.Listener"))));
+            assertDoesNotThrow(() -> onMain(crossing, "drainOutbox"));
+            assertEquals(List.of("next step"), ran, "the arrival is completed for the disconnect that follows");
+            assertEquals(1, connection.sent.size());
+            assertDoesNotThrow(() -> onMain(crossing, "runArrived"));
+            assertEquals(2, connection.sent.size());
+            assertNull(RegionScheduler.workerFailureOrNull(), "the server goes on");
+        } finally {
+            TestUnsafe.setStatic(RegionScheduler.class, "orphanFatalFailure", previousFatal);
+        }
+    }
+
+    /** A cart ticks in its level, where vanilla catches nothing, also not for its rider. */
+    @Test
+    void theDeferredPartOfACartsNetherCrossingStillStopsTheServer() throws Exception {
+        TestConnection connection = new TestConnection();
+        ServerPlayer rider = TestUnsafe.allocate(ServerPlayer.class);
+        rider.connection = listener(connection);
+        Object previousFatal = TestUnsafe.getStatic(RegionScheduler.class, "orphanFatalFailure");
+        try {
+            var crossing = crossing(TestUnsafe.allocate(ArmorStand.class));
+            IllegalStateException bug = bug("some.mod.Listener");
+            assertTrue(deferArrived(crossing, rider, throwing(bug)));
+            assertSame(bug, assertThrows(IllegalStateException.class, () -> onMain(crossing, "runArrived")));
+            assertSame(bug, RegionScheduler.workerFailureOrNull());
+            assertTrue(connection.sent.isEmpty());
+        } finally {
+            TestUnsafe.setStatic(RegionScheduler.class, "orphanFatalFailure", previousFatal);
+        }
+    }
+
+    /** A crossing in the state of its worker body. */
+    private static NetherPortalPlayerAccess.Reservation crossing(Entity root) throws Exception {
+        Class<?> type = NetherPortalPlayerAccess.Reservation.class;
+        TestUnsafe.set(Entity.class, root, "passengers", ImmutableList.of());
+        var constructor = type.getDeclaredConstructor(Entity.class, Object.class);
+        constructor.setAccessible(true);
+        var crossing = (NetherPortalPlayerAccess.Reservation) constructor.newInstance(root, new Object());
+        // No transfer is current on this thread, so none is what the reservation expects either.
+        TestUnsafe.unsafe().putObject(crossing, TestUnsafe.unsafe().objectFieldOffset(
+                TestUnsafe.field(type, "request")), null);
+        TestUnsafe.set(type, crossing, "active", true);
+        return crossing;
+    }
+
+    private static boolean deferArrived(NetherPortalPlayerAccess.Reservation crossing, ServerPlayer player,
+                                        Runnable operation) throws Exception {
+        ThreadLocal<Object> current = TestUnsafe.getStatic(NetherPortalPlayerAccess.class, "CURRENT");
+        current.set(crossing);
+        try {
+            return NetherPortalPlayerAccess.deferArrived(player, operation);
+        } finally {
+            current.remove();
+        }
+    }
+
+    private static void onMain(NetherPortalPlayerAccess.Reservation crossing, String part) throws Exception {
+        TestUnsafe.invoke(TestUnsafe.method(NetherPortalPlayerAccess.Reservation.class, part), crossing);
     }
 }

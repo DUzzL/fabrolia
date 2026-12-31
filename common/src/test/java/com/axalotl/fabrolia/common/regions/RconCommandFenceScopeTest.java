@@ -356,7 +356,7 @@ final class RconCommandFenceScopeTest {
         return published.get();
     }
 
-    private static void runTopLevelMainWait(Object server, Runnable task) {
+    static void runTopLevelMainWait(Object server, Runnable task) {
         runTopLevelMainWait(server, task, () -> {});
     }
 
