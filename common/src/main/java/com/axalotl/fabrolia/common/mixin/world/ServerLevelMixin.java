@@ -79,6 +79,7 @@ import net.minecraft.world.level.BlockEventData;
 import net.minecraft.world.level.ExplosionDamageCalculator;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.WorldGenLevel;
+import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.border.WorldBorder;
 import net.minecraft.world.level.dimension.DimensionType;
 import net.minecraft.world.level.dimension.end.EnderDragonFight;
@@ -1020,6 +1021,11 @@ public abstract class ServerLevelMixin extends Level implements WorldGenLevel,
 
     @Redirect(method = "sendBlockUpdated", at = @At(value = "FIELD", target = "Lnet/minecraft/server/level/ServerLevel;isUpdatingNavigations:Z", opcode = Opcodes.PUTFIELD))
     private void skipSendBlockUpdatedCheck(ServerLevel instance, boolean value) {
+    }
+
+    @Inject(method = "sendBlockUpdated", at = @At("HEAD"))
+    private void fabrolia$petFloorMayChange(BlockPos pos, BlockState old, BlockState current, int flags, CallbackInfo ci) {
+        RegionScheduler.petFloorMayChange(this.getLevel(), pos);
     }
 
     /** Monitor-free snapshot check avoids blocking on a nav monitor held by a worker parked on main. */

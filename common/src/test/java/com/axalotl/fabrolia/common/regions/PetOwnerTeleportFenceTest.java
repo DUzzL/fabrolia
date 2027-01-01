@@ -122,6 +122,10 @@ final class PetOwnerTeleportFenceTest {
         assertTrue(proof.current(player, f.runtime, target, 8));
         assertFalse(proof.current(f.at(ServerPlayer.class, pos), f.runtime, target, 8));
         assertFalse(proof.current(player, f.runtime, target, 9));
+        for (var inside : List.of(proof.at().offset(3, -2, -3), proof.at().offset(-3, 1, 3))) assertTrue(proof.covers(inside));
+        for (var outside : List.of(proof.at().above(2), proof.at().below(3), proof.at().east(4), proof.at().north(4))) {
+            assertFalse(proof.covers(outside));
+        }
         target.domain.unitGameTime = 102;
         assertFalse(proof.current(player, f.runtime, target, 8));
         target.domain.unitGameTime = 101;

@@ -2041,6 +2041,12 @@ public final class RegionScheduler {
                     && Long.compareUnsigned(owner.domain.unitGameTime - tick, 1) <= 0
                     && Long.compareUnsigned(now - main, 1) <= 0;
         }
+
+        /** The blocks of {@link #noPetFloor}. */
+        boolean covers(BlockPos pos) {
+            int y = pos.getY() - at.getY();
+            return Math.abs(pos.getX() - at.getX()) <= 3 && Math.abs(pos.getZ() - at.getZ()) <= 3 && y >= -2 && y <= 1;
+        }
     }
 
     static boolean petWillMiss(Entity pet, RegionizedServer runtime) {
@@ -2064,6 +2070,20 @@ public final class RegionScheduler {
         state.petMiss = now <= state.petDemandUntil && ownsPetLanding(runtime, owner, at)
                 && noPetFloor(level.getPathTypeCache(), level, at)
                 ? new PetMiss(player, runtime, owner, owner.cells, at, owner.domain.unitGameTime, now) : null;
+        if (state.petMiss == null) runtime.petMisses.remove(state);
+        else if (!runtime.petMisses.contains(state)) runtime.petMisses.add(state);
+    }
+
+    /** A block changed: a pet that found no floor there looks again. */
+    public static void petFloorMayChange(ServerLevel level, BlockPos pos) {
+        RegionizedServer runtime = forLevel(level);
+        if (runtime == null || runtime.petMisses.isEmpty()) return;
+        for (var state : runtime.petMisses) {
+            PetMiss miss = state.petMiss;
+            if (miss != null && MainClock.tick() - miss.main <= 1 && !miss.covers(pos)) continue;
+            runtime.petMisses.remove(state);
+            state.petMiss = null;
+        }
     }
 
     // WalkNodeEvaluator returns OPEN over OPEN, WATER or LAVA. Check all three possible foot
@@ -2111,7 +2131,7 @@ public final class RegionScheduler {
                     || runtime.islandOwnerOfCell(((RegionKeyed) pet).fabrolia$getRegionKey()) != source
                     || pet.portalProcess != null || pet.isPassenger() || !pet.getPassengers().isEmpty()
                     || pet.isSleeping()
-                    || !(pet.getDeltaMovement().horizontalDistanceSqr() < 256) || !(pet.getBbWidth() <= 2)
+                    || !(pet.getDeltaMovement().horizontalDistanceSqr() < 1) || !(pet.getBbWidth() <= 2)
                     || IslandFunctionHead.owesMainSyncPass(pet)) return false;
             var ref = pet.getOwnerReference();
             if (ref == null) return false;

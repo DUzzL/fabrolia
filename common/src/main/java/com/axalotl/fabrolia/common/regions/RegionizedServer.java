@@ -419,6 +419,9 @@ public final class RegionizedServer {
     /** Temporal-control sessions (rate overrides and sprint obligations), lineage-mapped by cell set. */
     public final List<TemporalControl.Session> temporalSessions = new CopyOnWriteArrayList<>();
 
+    /** Players with a {@link RegionScheduler.PetMiss}. */
+    final List<AsyncIslandPlayerTicks.PlayerState> petMisses = new CopyOnWriteArrayList<>();
+
     final AtomicInteger blockTickBudget = new AtomicInteger();
     final AtomicInteger fluidTickBudget = new AtomicInteger();
 
