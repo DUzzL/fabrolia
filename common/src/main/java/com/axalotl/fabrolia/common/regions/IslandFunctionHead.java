@@ -599,6 +599,11 @@ public final class IslandFunctionHead {
         runPassOnMain(armed.plan(), armed.steps(), pass, server);
     }
 
+    /** A late function pass could change a pet's owner after its landing area was checked. */
+    static boolean owesMainSyncPass(Entity root) {
+        return !ARMED.isEmpty() && treeOwed(root);
+    }
+
     /** True if {@code root}'s MAIN_SYNC function pass may need the global fence (pumps postpone such bodies). */
     public static boolean mainSyncPassMayEscalate(Entity root) {
         Armed armed = ARMED;

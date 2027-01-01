@@ -15,11 +15,24 @@ import net.minecraft.server.level.FullChunkStatus;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.TamableAnimal;
+import net.minecraft.world.entity.ai.goal.FollowOwnerGoal;
+import net.minecraft.world.entity.animal.feline.Cat;
+import net.minecraft.world.entity.animal.nautilus.Nautilus;
+import net.minecraft.world.entity.animal.nautilus.ZombieNautilus;
+import net.minecraft.world.entity.animal.parrot.Parrot;
+import net.minecraft.world.entity.animal.wolf.Wolf;
 import net.minecraft.world.entity.vehicle.minecart.Minecart;
+import net.minecraft.world.level.BlockGetter;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.entity.TickingBlockEntity;
 import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.pathfinder.PathType;
+import net.minecraft.world.level.pathfinder.PathTypeCache;
+import net.minecraft.world.level.pathfinder.PathfindingContext;
+import net.minecraft.world.level.pathfinder.WalkNodeEvaluator;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -1506,7 +1519,7 @@ public final class RegionScheduler {
         if (rs != null) rs.indexRemove(e);
     }
 
-    /** Re-key a tree moved by a globally fenced MAIN_SYNC body before the fence releases. */
+    /** Re-key a moved MAIN_SYNC tree before releasing either endpoint. */
     private static void reindexMovedTree(Entity e) {
         if (!(e.level() instanceof ServerLevel sl)) return;
         RegionizedServer rs = PER_LEVEL.get(sl);
@@ -1994,8 +2007,157 @@ public final class RegionScheduler {
                 && joinLateCopperTree(next) == next;
     }
 
+    private static final class PetHooks {
+        static final boolean UNKNOWN = changed(TamableAnimal.class) || changed(FollowOwnerGoal.class);
+        static final boolean UNKNOWN_PATH = changed(WalkNodeEvaluator.class) || changed(PathTypeCache.class);
+
+        private static boolean changed(Class<?> type) {
+            try {
+                for (var method : type.getDeclaredMethods()) {
+                    String mixin = AppliedMixinHooks.mixin(method);
+                    if (mixin == null || mixin.startsWith("com.axalotl.fabrolia.")) continue;
+                    // We use the actual block lookup, including its hooks. The neighbour pass
+                    // (context, x, y, z, fallback type) is unreachable over open space or fluid.
+                    var args = method.getParameterTypes();
+                    if (type == WalkNodeEvaluator.class && (args.length >= 2 && args[0] == BlockGetter.class
+                            && args[1] == BlockPos.class || args.length >= 5 && args[0] == PathfindingContext.class
+                            && args[1] == int.class && args[2] == int.class && args[3] == int.class
+                            && args[4] == PathType.class)) continue;
+                    return true;
+                }
+                return false;
+            } catch (LinkageError | TypeNotPresentException | SecurityException incompatible) {
+                return true;
+            }
+        }
+    }
+
+    /** A negative result is shared by every follower. No animal, collision or entity query on the destination. */
+    record PetMiss(ServerPlayer player, RegionizedServer runtime, IslandRegistry.PIsland owner, Object cells,
+                   BlockPos at, long tick, long main) {
+        boolean current(ServerPlayer live, RegionizedServer level, IslandRegistry.PIsland island, long now) {
+            return live == player && level == runtime && owner == island && !owner.retired && cells == owner.cells
+                    && live.level() == level.level && at.equals(live.blockPosition())
+                    && Long.compareUnsigned(owner.domain.unitGameTime - tick, 1) <= 0
+                    && Long.compareUnsigned(now - main, 1) <= 0;
+        }
+    }
+
+    static boolean petWillMiss(Entity pet, RegionizedServer runtime) {
+        if (PetHooks.UNKNOWN || PetHooks.UNKNOWN_PATH || !plainPet(pet) || !pet.getPassengers().isEmpty()
+                || ParallelProcessor.requiresMainThread(pet)
+                || !(((TamableAnimal) pet).getOwner() instanceof ServerPlayer player)
+                || player.getClass() != ServerPlayer.class) return false;
+        var state = AsyncIslandPlayerTicks.state(player);
+        long now = MainClock.tick();
+        state.petDemandUntil = now + 3;
+        var miss = state.petMiss;
+        return miss != null && state.eligible && !state.mainDisconnectPending && !state.lifecycleInvalidated
+                && miss.current(player, runtime, state.listedIsland, now);
+    }
+
+    static void publishPetMiss(AsyncIslandPlayerTicks.PlayerState state, ServerPlayer player,
+                               RegionizedServer runtime, IslandRegistry.PIsland owner) {
+        long now = MainClock.tick();
+        var at = player.blockPosition();
+        var level = runtime.level;
+        state.petMiss = now <= state.petDemandUntil && ownsPetLanding(runtime, owner, at)
+                && noPetFloor(level.getPathTypeCache(), level, at)
+                ? new PetMiss(player, runtime, owner, owner.cells, at, owner.domain.unitGameTime, now) : null;
+    }
+
+    // WalkNodeEvaluator returns OPEN over OPEN, WATER or LAVA. Check all three possible foot
+    // heights and the floor under the lowest, without speculating about leaves, size or collisions.
+    static boolean noPetFloor(PathTypeCache types, BlockGetter level, BlockPos at) {
+        var pos = new BlockPos.MutableBlockPos();
+        for (int x = -3; x <= 3; x++) for (int z = -3; z <= 3; z++) for (int y = -2; y <= 1; y++) {
+            var block = level.getBlockState(pos.setWithOffset(at, x, y, z)).getBlock();
+            if (block != Blocks.AIR && block != Blocks.CAVE_AIR && block != Blocks.VOID_AIR
+                    && block != Blocks.WATER && block != Blocks.LAVA) return false;
+            PathType type = types.getOrCompute(level, pos);
+            if (type != PathType.OPEN && type != PathType.WATER && type != PathType.LAVA) return false;
+        }
+        return true;
+    }
+
+    private static boolean plainPet(Entity pet) {
+        Class<?> type = pet.getClass();
+        return type == Wolf.class || type == Cat.class || type == Parrot.class
+                || type == Nautilus.class || type == ZombieNautilus.class;
+    }
+
+    // A pet's goal samples up to ten positions around the player. Run the unmodified tick with both
+    // endpoints held, including on a failed search: even a failed attempt consumes random draws.
+    private static boolean tryPetLanding(MainSyncTask task, RegionizedServer.PetLanding landing) {
+        var source = landing.source();
+        var runtime = landing.runtime();
+        IslandRegistry.PIsland held = null, destination = null;
+        Throwable failure = null;
+        boolean entered = false;
+        try {
+            if (source == null || source.retired || PetHooks.UNKNOWN || task.joinLevel() != null || turnsToSend != null
+                    || DEFERRED_TAILS.get() != null || IslandCommands.mainHoldsAnyClaim()
+                    // A per-level quiesce can own the source without a global fence or a single-claim receipt.
+                    || source.claimHolder == Thread.currentThread() || runtime.mainClaimsFenceActive()
+                    || IslandCommands.fenceWindowHeld() || publishedForLevel(runtime.level) != runtime) return false;
+            IslandCommands.mainClaim(source);
+            held = source;
+            // The claim wait and the admission pump may run arbitrary chunk services. Resolve the owner
+            // afterwards. From here on never wait for another island while retaining the first one.
+            var pet = (TamableAnimal) landing.pet();
+            if (!plainPet(pet)) return false;
+            if (mainClaimOwnerOf(pet) != source || !callSuccessBooleanIfHealthy(landing)
+                    || mainClaimOwnerOf(pet) != source || pet.level() != runtime.level || source.retired
+                    || runtime.islandOwnerOfCell(((RegionKeyed) pet).fabrolia$getRegionKey()) != source
+                    || pet.portalProcess != null || pet.isPassenger() || !pet.getPassengers().isEmpty()
+                    || pet.isSleeping()
+                    || !(pet.getDeltaMovement().horizontalDistanceSqr() < 256) || !(pet.getBbWidth() <= 2)
+                    || IslandFunctionHead.owesMainSyncPass(pet)) return false;
+            var ref = pet.getOwnerReference();
+            if (ref == null) return false;
+            var player = runtime.level.getServer().getPlayerList().getPlayer(ref.getUUID());
+            if (player == null || player.getClass() != ServerPlayer.class) return false;
+            var target = mainClaimOwnerOf(player);
+            if (target == null || target == source || target.domainLevel() != runtime.level
+                    || !IslandCommands.tryMainClaim(target, "pet landing")) return false;
+            destination = target;
+            if (!PlayerTurnOwnership.currentThreadOwns(player) || player.level() != runtime.level
+                    || player.isRemoved() || player.isChangingDimension() || player.hasDisconnected()
+                    || player.isSleeping() || pet.getOwner() != player || pet.unableToMoveToOwner()) return false;
+            if (!ownsPetLanding(runtime, target, player.blockPosition())) return false;
+            // Admission has already run. Completion re-keys a successful landing before either release.
+            var admitted = new MainSyncTask(pet, null, task.permit(), () -> true, () -> reindexMovedTree(pet),
+                    false, false, null, task.publishedNanos());
+            entered = true;
+            runOneMainSync(admitted);
+            return true;
+        } catch (Throwable thrown) {
+            failure = publishFatalAndSelectWinner(thrown);
+            return false;
+        } finally {
+            if (destination != null) failure = IslandCommands.releaseMainClaim(destination, failure);
+            if (held != null) failure = IslandCommands.releaseMainClaim(held, failure);
+            if (failure != null) {
+                if (!entered) failure = cancelQueuedMainSync(task, failure);
+                FailStops.rethrow(failure);
+            }
+        }
+    }
+
+    /** Include collision reads outside the three-block search. A full ticket alone is not a loaded chunk. */
+    static boolean ownsPetLanding(RegionizedServer runtime, IslandRegistry.PIsland target, BlockPos at) {
+        for (int x = (at.getX() - 4) >> 4; x <= (at.getX() + 4) >> 4; x++) {
+            for (int z = (at.getZ() - 4) >> 4; z <= (at.getZ() + 4) >> 4; z++) {
+                if (runtime.islandOwnerOfChunk(ChunkPos.pack(x, z)) != target
+                        || runtime.level.getChunkSource().getChunkNow(x, z) == null) return false;
+            }
+        }
+        return true;
+    }
+
     /** Run {@code first} and any consecutive fenced tasks behind it under one global fence. */
     private static void runFencedMainSyncs(MainSyncTask first) {
+        if (first.admission() instanceof RegionizedServer.PetLanding landing && tryPetLanding(first, landing)) return;
         if (!nextSharesFence()) {
             runOneMainSync(first);
             return;

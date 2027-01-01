@@ -2553,8 +2553,7 @@ public final class IslandCommands {
         return RegionScheduler.publishFatalAndSelectWinner(primary);
     }
 
-    private static Throwable releaseMainClaim(IslandRegistry.PIsland owner,
-                                               Throwable primary) {
+    static Throwable releaseMainClaim(IslandRegistry.PIsland owner, Throwable primary) {
         Throwable failure = primary;
         if (failure == null) {
             try {
