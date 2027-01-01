@@ -202,6 +202,9 @@ final class EpochDomain {
     /** Owning island, or {@code null} for the global domain. Volatile for lockless cross-thread readers. */
     volatile IslandRegistry.PIsland owner;
 
+    /** Replaced at topology commit while the owner is quiescent. */
+    volatile IslandChunks chunks;
+
     private volatile long tickTokenPrefix = NEXT_TICK_TOKEN_PREFIX.getAndAdd(1L << 48);
 
     /**

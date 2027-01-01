@@ -4,20 +4,22 @@ import com.axalotl.fabrolia.common.config.OptimizationStatuses;
 import com.axalotl.fabrolia.common.platform.PlatformUtils;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.network.PlayerChunkSender;
-import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.tree.AnnotationNode;
 import org.objectweb.asm.tree.ClassNode;
 import org.objectweb.asm.tree.MethodNode;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.io.InputStream;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Set;
 import java.util.TreeSet;
+
+import static com.axalotl.fabrolia.common.regions.AppliedMixinHooks.annotations;
+import static com.axalotl.fabrolia.common.regions.AppliedMixinHooks.targets;
+import static com.axalotl.fabrolia.common.regions.AppliedMixinHooks.value;
 
 /**
  * The code that the loader and other mods have in vanilla's {@link PlayerChunkSender}, found in the
@@ -102,18 +104,12 @@ public final class ChunkSendHooks {
 
     /** The mixin as its mod ships it: the finished class no longer says where a handler was injected. */
     private static ClassNode readMixin(String name) {
-        ClassNode node = new ClassNode();
-        node.name = name.replace('.', '/');
-        try (InputStream in = PlayerChunkSender.class.getClassLoader().getResourceAsStream(node.name + ".class")) {
-            if (in != null) {
-                new ClassReader(in).accept(node, ClassReader.SKIP_CODE | ClassReader.SKIP_DEBUG);
-                return node;
-            }
-        } catch (Exception failure) {
-            LOGGER.debug("Could not read {}", name, failure);
-        }
+        ClassNode original = AppliedMixinHooks.readMixin(name);
+        if (original != null) return original;
         // Unknown code: vanilla's own body is right for all of it.
         LOGGER.warn("Fabrolia cannot read {}, which changes PlayerChunkSender", name);
+        ClassNode node = new ClassNode();
+        node.name = name.replace('.', '/');
         MethodNode unknown = new MethodNode();
         unknown.visibleAnnotations = List.of(new AnnotationNode("unknown"));
         unknown.visibleAnnotations.getFirst().values = List.of("method", List.of("*"));
@@ -146,33 +142,6 @@ public final class ChunkSendHooks {
             }
         }
         return new ChunkSendHooks(afterChunk, batchMixin, atDrop, fabricAttachments);
-    }
-
-    private static List<AnnotationNode> annotations(MethodNode method) {
-        List<AnnotationNode> all = new ArrayList<>();
-        if (method.visibleAnnotations != null) all.addAll(method.visibleAnnotations);
-        if (method.invisibleAnnotations != null) all.addAll(method.invisibleAnnotations);
-        return all;
-    }
-
-    private static Object value(AnnotationNode annotation, String name) {
-        List<Object> values = annotation.values;
-        for (int i = 0; values != null && i + 1 < values.size(); i += 2) {
-            if (values.get(i).equals(name)) return values.get(i + 1);
-        }
-        return null;
-    }
-
-    /** {@code name}, {@code name(desc)}, {@code Lowner;name(desc)} or a pattern that may mean it. */
-    private static boolean targets(Object selectors, String name) {
-        for (Object selector : selectors instanceof List<?> list ? list : List.of(selectors)) {
-            String text = selector.toString();
-            if (text.contains("*") || text.startsWith("/")) return true;
-            int arguments = text.indexOf('(');
-            String member = arguments < 0 ? text : text.substring(0, arguments);
-            if (member.substring(member.lastIndexOf(';') + 1).equals(name)) return true;
-        }
-        return false;
     }
 
     private static boolean atEnd(Object points) {

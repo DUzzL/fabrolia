@@ -58,7 +58,6 @@ import net.minecraft.world.level.block.state.properties.BlockStateProperties;
 import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.level.chunk.LevelChunk;
-import net.minecraft.world.level.chunk.status.ChunkStatus;
 import net.minecraft.world.ticks.LevelChunkTicks;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -337,6 +336,8 @@ public final class RegionizedServer {
         // Fail closed if called off-main before touching plain fastutil sets.
         scheduledTickDiscoveryCellsMainThread("chunk population transition");
         Region r = regionizer.regionForGridKey(regionizer.grid.keyFor(packedChunkPos));
+        IslandChunks chunks = r.domain.chunks;
+        if (!nowFull && chunks != null) chunks.forget(packedChunkPos);
         Region.FullChunkTransition transition = r.applyFullChunkTransition(packedChunkPos, nowFull);
         if (transition == Region.FullChunkTransition.POPULATION_BOUNDARY) {
             if (nowFull) {
@@ -1472,7 +1473,12 @@ public final class RegionizedServer {
                 List<Region> members = result.get(ii).members();
                 IslandRegistry.PIsland p = members.isEmpty()
                         ? null : islandRegistry.byCell(members.get(0).gridKey);
-                if (p != null) p.bindTickDomain(level);
+                if (p != null) {
+                    p.bindTickDomain(level);
+                    if (p.domain.chunks == null) {
+                        p.domain.chunks = IslandChunks.bind(level.getChunkSource(), p.cells, regionizer.grid.shift);
+                    }
+                }
             }
             // 1-cell frontier halo around each island's core shares its domain so edge mechanics
             // (fluids, fire, pistons) stay in-domain. haloCells tracks all closure cells, present or not: a region
@@ -1498,6 +1504,7 @@ public final class RegionizedServer {
             applyPreparedTopologyTargets(topologyRebaseBatch, 0, null, false);
             completeTopologyDomainRebaseFixedPoint(topologyRebaseBatch, topologyRebaseMembers, null, false);
             for (IslandRegistry.PIsland p : islandRegistry.islands()) {
+                p.domain.chunks = null;
                 p.haloCells.clear();
             }
         }
@@ -3328,9 +3335,8 @@ public final class RegionizedServer {
         }
 
         private boolean hasTrigger(long section) {
-            ChunkHolder holder = level.getChunkSource().getVisibleChunkIfPresent(
+            ChunkAccess chunk = IslandChunks.checked(level.getChunkSource(),
                     ChunkPos.pack(SectionPos.x(section), SectionPos.z(section)));
-            ChunkAccess chunk = holder == null ? null : holder.getChunkIfPresent(ChunkStatus.FULL);
             int index = level.getSectionIndexFromSectionY(SectionPos.y(section));
             return chunk != null && index >= 0 && index < chunk.getSectionsCount()
                     && chunk.getSection(index).maybeHas(MobPass::isTrigger);
@@ -3616,12 +3622,11 @@ public final class RegionizedServer {
      * Vanilla invariant: a ticked entity's own chunk is FULL. Under c2me / deferred
      * status transitions, an entity can remain in the region list after its holder
      * drops below FULL; ticking it would bridge-load its own detached chunk while
-     * holding the island claim that Main's fence waits on. Live read (never memoized),
-     * and not {@code getTickingChunk()} which c2me can flap.
+     * holding the island claim that Main's fence waits on. Recheck the checked-FULL
+     * answer at each call, not {@code getTickingChunk()} which c2me can flap.
      */
     static boolean fabrolia$ownChunkFull(ServerChunkCache source, long packed) {
-        ChunkHolder h = source.getVisibleChunkIfPresent(packed);
-        return h != null && h.getChunkIfPresent(ChunkStatus.FULL) != null;
+        return IslandChunks.checked(source, packed) != null;
     }
 
     private static final long OWN_CHUNK_GATE_LOG_INTERVAL_NANOS = 10_000_000_000L;

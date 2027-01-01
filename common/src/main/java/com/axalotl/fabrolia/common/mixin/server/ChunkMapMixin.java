@@ -4,6 +4,7 @@ import com.axalotl.fabrolia.api.fastutil.Int2ObjectConcurrentHashMap;
 import com.axalotl.fabrolia.api.utils.ConcurrentList;
 import com.axalotl.fabrolia.common.regions.AsyncIslandPlayerTicks;
 import com.axalotl.fabrolia.common.regions.FailStops;
+import com.axalotl.fabrolia.common.regions.IslandChunks;
 import com.axalotl.fabrolia.common.regions.IslandCommands;
 import com.axalotl.fabrolia.common.regions.IslandEntityTracking;
 import com.axalotl.fabrolia.common.regions.IslandRegistry;
@@ -76,7 +77,14 @@ import java.util.function.ObjLongConsumer;
 
 @Mixin(value = ChunkMap.class, priority = 1500)
 public abstract class ChunkMapMixin extends SimpleRegionStorage implements ChunkHolder.PlayerProvider,
-        RegionTickingAccess, LevelAccess, TrackedEntityMapAccess, NewlyTickingChunks.Access {
+        RegionTickingAccess, LevelAccess, TrackedEntityMapAccess, NewlyTickingChunks.Access, IslandChunks.Visibility {
+
+    @Unique private volatile long fabrolia$visibleRevision;
+
+    @Override
+    public long fabrolia$visibleRevision() {
+        return this.fabrolia$visibleRevision;
+    }
 
     @Unique
     private NewlyTickingChunks fabrolia$newlyTicking;
@@ -566,8 +574,10 @@ public abstract class ChunkMapMixin extends SimpleRegionStorage implements Chunk
             Operation<Void> original) {
         VisibleChunkReadSnapshot<ChunkHolder> read =
                 this.fabrolia$holderMapReplaced ? null : VisibleChunkReadSnapshot.of(nextVisible);
+        if (!this.fabrolia$holderMapReplaced) this.fabrolia$visibleRevision++;
         original.call(instance, nextVisible);
         this.fabrolia$visibleRead = read;
+        if (!this.fabrolia$holderMapReplaced) this.fabrolia$visibleRevision++;
     }
 
     /** Monitor-free holder lookup; falls back to vanilla if the snapshot lags or another mod owns the map. */

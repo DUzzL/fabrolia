@@ -213,9 +213,9 @@ final class NewlyTickingChunksTest {
                 "the simulation view is published after its entering chunks are stamped");
 
         String manager = TestSources.commonSource("mixin/server/PersistentEntitySectionManagerMixin.java");
-        int wrap = manager.indexOf("@com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation(method = \"processPendingLoads\"");
+        int wrap = manager.indexOf("WrapOperation(method = \"processPendingLoads\"");
         int stamp = manager.indexOf("if (stamps != null && map.get(chunkKey) != status) stamps.entered(chunkKey);", wrap);
-        int put = manager.indexOf("return original.call(map, chunkKey, status);", stamp);
+        int put = manager.indexOf("return fabrolia$putEntityState(map, chunkKey, status, original);", wrap);
         assertTrue(wrap > 0 && stamp > wrap && put > stamp, "entities loaded: stamped before the status is put");
 
         String level = TestSources.commonSource("mixin/world/ServerLevelMixin.java");
