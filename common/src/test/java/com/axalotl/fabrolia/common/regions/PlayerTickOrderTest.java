@@ -153,7 +153,7 @@ class PlayerTickOrderTest {
     private static FunctionPlan planOf(String... lines) {
         java.util.ArrayList<FunctionPlan.LinePlan> plans = new java.util.ArrayList<>();
         for (int i = 0; i < lines.length; i++) {
-            plans.add(new FunctionPlan.LinePlan(i, i + 1, lines[i], FunctionPlan.LineKind.GLOBAL, "test", -1, null,
+            plans.add(new FunctionPlan.LinePlan(i, i + 1, lines[i], FunctionPlan.LineKind.GLOBAL, "test", -1, null, 0L,
                     java.util.List.of(), false, java.util.List.of(), null, null));
         }
         FunctionPlan.RootPlan root = new FunctionPlan.RootPlan(null, null, FunctionPlan.Role.TICK, false, null,

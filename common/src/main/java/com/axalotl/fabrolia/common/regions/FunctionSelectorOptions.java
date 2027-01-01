@@ -32,13 +32,13 @@ public record FunctionSelectorOptions(char kind, List<Option> options) {
         while (i < body.length()) {
             int eq = body.indexOf('=', i);
             if (eq < 0) break;
-            String key = body.substring(i, eq).trim();
+            String key = body.substring(i, eq).strip();
             int v = eq + 1;
-            while (v < body.length() && body.charAt(v) == ' ') v++;
+            while (v < body.length() && Character.isWhitespace(body.charAt(v))) v++;
             boolean negated = v < body.length() && body.charAt(v) == '!';
             if (negated) v++;
             int end = valueEnd(body, v);
-            out.add(new Option(key, negated, body.substring(v, end).trim()));
+            out.add(new Option(key, negated, body.substring(v, end).strip()));
             i = end + 1;
         }
         return new FunctionSelectorOptions(kind, List.copyOf(out));

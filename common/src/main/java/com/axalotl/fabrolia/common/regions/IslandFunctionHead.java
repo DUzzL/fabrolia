@@ -405,6 +405,7 @@ public final class IslandFunctionHead {
             if (FunctionAnalyzer.plan() != plan) return Escalation.STALE;
             Step step = steps.get(i);
             if (step.root() == aborted) continue;
+            if (!pass.maySelect(step.line())) continue;
             List<List<Entity>> matches = null;
             try {
                 matches = atItsTime(pass, step, server, () -> partitionStep(step.line(), source, pass, server));
@@ -660,7 +661,7 @@ public final class IslandFunctionHead {
     }
 
     public static FanOut fanOutOf(FunctionPartition.Pass pass) {
-        return (index, line, source) -> pass.select(line.fanOut(), source);
+        return (index, line, source) -> pass.select(line.fanOut(), source, line.requiredTag());
     }
 
     /** Replays matches already evaluated by the partition, by prefix-source index. */
@@ -698,7 +699,7 @@ public final class IslandFunctionHead {
             if (sources == null) return;
             for (CommandSourceStack s : sources) {
                 try {
-                    out.add(pass.select(line.fanOut(), s));
+                    out.add(pass.select(line.fanOut(), s, line.requiredTag()));
                 } catch (CommandSyntaxException e) {
                     // Execution reports it; a failing selector selects nothing.
                     out.add(List.of());

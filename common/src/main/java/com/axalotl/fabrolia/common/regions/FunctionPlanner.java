@@ -354,6 +354,7 @@ public final class FunctionPlanner {
         String reason;
         int fanOutStage = -1;
         EntitySelector fanOut;
+        long requiredTag;
         FunctionEffects fx;
         FunctionFootprints.RootLine parts;
         FunctionFootprint touched;
@@ -416,7 +417,7 @@ public final class FunctionPlanner {
                 }
             }
             lines.add(new FunctionPlan.LinePlan(dl.index, dl.line.sourceLine(), dl.line.text(),
-                    kind, reason, dl.fanOutStage, dl.fanOut,
+                    kind, reason, dl.fanOutStage, dl.fanOut, dl.requiredTag,
                     dl.fx == null ? List.of() : List.copyOf(dl.fx.fakeReads),
                     dl.fx != null && dl.fx.playerSnapshot, List.copyOf(accepted),
                     dl.chain, dl.entry));
@@ -552,6 +553,13 @@ public final class FunctionPlanner {
         }
         dl.fanOutStage = fan;
         dl.fanOut = selector;
+        // Only a leading positive tag: earlier predicates may have effects (including random draws).
+        if (selector.includesEntities() && !opts.options().isEmpty()) {
+            var first = opts.options().getFirst();
+            if (first.key().equals("tag") && !first.negated() && !first.value().isEmpty()) {
+                dl.requiredTag = FunctionTags.bit(first.value());
+            }
+        }
         dl.fx = fx;
         if (fx.isGlobal() || fx.mayRouteReward) {
             dl.kind = FunctionPlan.LineKind.ESCALATE;

@@ -15,6 +15,7 @@ import com.google.common.collect.Multimap;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.ClassNode;
+import org.objectweb.asm.tree.FieldInsnNode;
 import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
 import org.objectweb.asm.tree.TypeInsnNode;
@@ -193,6 +194,7 @@ public class SynchronisePlugin implements IMixinConfigPlugin {
         // The optional metadata mixins add no collection rewrites to their targets.
         if (mixinClassName.startsWith("com.axalotl.fabrolia.common.mixin.orderid.")) return;
         // Classes of other mods: only what the table names is changed.
+        if (mixinClassName.endsWith(".commands.EntityFunctionPassMixin")) trackCommandTags(targetClass);
         if (mixinClassName.equals(MOD_SHARED_STATE_MIXIN)) {
             ModSharedState.apply(targetClassName, targetClass, MixinCanceller::modLoaded);
         }
@@ -316,6 +318,46 @@ public class SynchronisePlugin implements IMixinConfigPlugin {
             copy.owner = list;
             copy.desc = (column ? "(Ljava/util/Iterator;)L" : "(Ljava/util/Collection;)L") + list + ";";
             iterator.owner = list;
+        }
+    }
+
+    /** Only the vanilla tag set and plain getters prove negative type and tag hints. */
+    private static void trackCommandTags(ClassNode entity) {
+        int plain = 0;
+        for (MethodNode method : entity.methods) {
+            String field = switch (method.name) {
+                case "entityTags" -> "tags";
+                case "getType" -> "type";
+                default -> null;
+            };
+            if (field == null) continue;
+            int step = 0;
+            for (AbstractInsnNode instruction : method.instructions) {
+                if (instruction.getOpcode() < 0) continue;
+                if (switch (step++) {
+                    case 0 -> instruction.getOpcode() != Opcodes.ALOAD;
+                    case 1 -> !(instruction instanceof FieldInsnNode read) || read.getOpcode() != Opcodes.GETFIELD
+                            || !read.owner.equals(entity.name) || !read.name.equals(field);
+                    case 2 -> instruction.getOpcode() != Opcodes.ARETURN;
+                    default -> true;
+                }) return;
+            }
+            if (step == 3) plain++;
+        }
+        if (plain != 2) return;
+        for (MethodNode method : entity.methods) {
+            if (!method.name.equals("<init>")) continue;
+            for (AbstractInsnNode node : method.instructions) {
+                if (node instanceof FieldInsnNode store && store.getOpcode() == Opcodes.PUTFIELD
+                        && store.owner.equals(entity.name) && store.name.equals("tags")
+                        && store.getPrevious() instanceof MethodInsnNode init && init.owner.equals("java/util/HashSet")
+                        && init.name.equals("<init>") && init.desc.equals("()V")
+                        && init.getPrevious().getOpcode() == Opcodes.DUP
+                        && init.getPrevious().getPrevious() instanceof TypeInsnNode make && make.getOpcode() == Opcodes.NEW
+                        && make.desc.equals(init.owner)) {
+                    make.desc = init.owner = "com/axalotl/fabrolia/common/regions/FunctionTags";
+                }
+            }
         }
     }
 
