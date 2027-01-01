@@ -4,6 +4,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+import java.util.function.Predicate;
 
 /**
  * Small synchronized backlog with a hard retention bound. Overflow drops older entries and keeps
@@ -34,6 +35,10 @@ final class BoundedPendingQueue<T> {
         ArrayList<T> snapshot = new ArrayList<>(queue);
         queue.clear();
         return snapshot;
+    }
+
+    synchronized void removeIf(Predicate<T> predicate) {
+        queue.removeIf(predicate);
     }
 
     synchronized void clear() {

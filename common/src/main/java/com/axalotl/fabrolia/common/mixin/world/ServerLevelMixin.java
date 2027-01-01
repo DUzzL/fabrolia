@@ -145,7 +145,7 @@ public abstract class ServerLevelMixin extends Level implements WorldGenLevel,
     public LongPredicate fabrolia$blockTickingPass() {
         var tracker = ((DistanceManagerAccessor) this.chunkSource.chunkMap.getDistanceManager())
                 .fabrolia$simulationChunkTracker();
-        CompletedChunkLevels.Reader levels = ((CompletedSimulationView) tracker).fabrolia$completedLevels().reader();
+        CompletedChunkLevels levels = ((CompletedSimulationView) tracker).fabrolia$completedLevels();
         return chunkKey -> ChunkLevel.isBlockTicking(levels.get(chunkKey));
     }
 

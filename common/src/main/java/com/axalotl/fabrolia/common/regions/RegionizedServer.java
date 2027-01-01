@@ -9,11 +9,15 @@ import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2BooleanOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+import it.unimi.dsi.fastutil.longs.LongArrayList;
 import it.unimi.dsi.fastutil.longs.LongArrays;
 import it.unimi.dsi.fastutil.longs.LongIterator;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import it.unimi.dsi.fastutil.objects.ObjectArrays;
+import it.unimi.dsi.fastutil.objects.Reference2IntOpenHashMap;
 import it.unimi.dsi.fastutil.objects.Reference2LongOpenHashMap;
+import it.unimi.dsi.fastutil.objects.Reference2ObjectOpenHashMap;
+import it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.SectionPos;
 import net.minecraft.server.MinecraftServer;
@@ -1049,16 +1053,21 @@ public final class RegionizedServer {
     /** Dead tickers collected by island BE passes (workers), drained into {@link #pendingBeSweep} on Main. */
     public final ConcurrentLinkedQueue<TickingBlockEntity> unitRemovedBes = new ConcurrentLinkedQueue<>();
 
-    public final HashSet<TickingBlockEntity> pendingBeSweep = new HashSet<>();
+    final Set<TickingBlockEntity> pendingBeSweep = new ReferenceOpenHashSet<>();
 
     /** Per-cell block-entity index (concurrent map + copy-on-write cell lists); a block entity never changes cell.
      *  Mutators (Main only) replace lists, so an island reads a stale but valid one: removed wrappers are skipped,
      *  late adds tick next unit. Readers sort keys explicitly. */
-    public volatile Long2ObjectConcurrentHashMap<BlockEntityTickerList> beCells =
+    volatile Long2ObjectConcurrentHashMap<BlockEntityTickerCell> beCells =
             new Long2ObjectConcurrentHashMap<>();
+    final Long2ObjectConcurrentHashMap<Boolean> dirtyBeChunks = new Long2ObjectConcurrentHashMap<>();
+    volatile boolean beChunkSkipping = true;
     /** Registration sequence per live wrapper so cross-cell merges preserve vanilla registration order
      *  (required for same-tick moving-piston pairs straddling a cell seam). Pruned with {@link #beCellOf}. */
-    public final ConcurrentHashMap<TickingBlockEntity, Long> beSeqOf = new ConcurrentHashMap<>();
+    private final Reference2LongOpenHashMap<TickingBlockEntity> beSeqOf = new Reference2LongOpenHashMap<>();
+    private final Reference2ObjectOpenHashMap<TickingBlockEntity, LongArrayList> repeatedBeSequences =
+            new Reference2ObjectOpenHashMap<>();
+    { beSeqOf.defaultReturnValue(-1L); }
     private long beSeqCounter;
 
     public final Reference2LongOpenHashMap<TickingBlockEntity> beCellOf = new Reference2LongOpenHashMap<>();
@@ -1072,6 +1081,7 @@ public final class RegionizedServer {
     record PendingBeAdd(TickingBlockEntity ticker, long cellKey, long admission) {}
 
     private long nextBeAdmission;
+    private long foldedBeAdmission;
     /** Main only: live registrations not yet folded whose cell temporarily has no island. */
     private ArrayList<PendingBeAdd> ownerlessFreshBes;
     /** Rebuild callbacks register against the successor map, not a retiring owner. */
@@ -1086,10 +1096,20 @@ public final class RegionizedServer {
         return "minecraft:test_block".equals(type) || "minecraft:test_instance_block".equals(type);
     }
 
+    private long beTickerCell(TickingBlockEntity ticker) {
+        if (fabroliaIsMainOnlyTicker(ticker)) return Long.MIN_VALUE;
+        if (ticker instanceof BlockEntityTickerChunk anchored) {
+            long chunk = anchored.fabrolia$tickerChunk();
+            // A removed native wrapper may now report ZERO; its original chunk owns disposal.
+            if (chunk != BlockEntityTickerChunk.LIVE_POSITION) return regionizer.grid.keyFor(chunk);
+        }
+        BlockPos pos = RegionScheduler.resolveBlockEntityTickerPosition(ticker);
+        return pos == null ? Long.MIN_VALUE : beCellKeyFor(pos);
+    }
+
     /** Any thread under the registration lock: capture position before removal/sleep can rebind the wrapper. */
     public void stashPendingBeAdd(TickingBlockEntity ticker) {
-        BlockPos pos = RegionScheduler.resolveBlockEntityTickerPosition(ticker);
-        long cell = pos == null || fabroliaIsMainOnlyTicker(ticker) ? Long.MIN_VALUE : beCellKeyFor(pos);
+        long cell = beTickerCell(ticker);
         var receipt = new PendingBeAdd(ticker, cell, nextBeAdmission++);
         boolean pendingOverflow = pendingBeAdds.offer(receipt);
         if (pendingOverflow) beCellsValid = false;
@@ -1124,7 +1144,21 @@ public final class RegionizedServer {
         for (PendingBeAdd p : pendingBeAdds.drain()) {
             beIndexAdd(p.ticker, p.cellKey);
         }
+        foldedBeAdmission = nextBeAdmission;
         pruneIndexedOwnerlessBes();
+    }
+
+    boolean beRegistrationFolded(PendingBeAdd receipt) {
+        return receipt.admission < foldedBeAdmission;
+    }
+
+    void discardRemovedBeAdds(Set<TickingBlockEntity> removed) {
+        pendingBeAdds.removeIf(p -> removed.contains(p.ticker));
+    }
+
+    void forgetBeSequences(TickingBlockEntity ticker) {
+        beSeqOf.removeLong(ticker);
+        repeatedBeSequences.remove(ticker);
     }
 
     /** Main, after vanilla BE fallback: drop derived index so removed wrappers are not retained. */
@@ -1133,6 +1167,8 @@ public final class RegionizedServer {
         pendingBeAdds.clear();
         ownerlessFreshBes = null;
         BlockEntityIndexRetention.clear(beCells, beSeqOf, beCellOf, pendingBeSweep, unitRemovedBes);
+        dirtyBeChunks.clear();
+        repeatedBeSequences.clear();
         beSeqCounter = 0;
     }
 
@@ -1143,17 +1179,47 @@ public final class RegionizedServer {
 
     private void beIndexAdd(TickingBlockEntity t, long cellKey) {
         // Copy-on-write: sequence and ticker are published together.
-        BlockEntityTickerList list = beCells.get(cellKey);
-        long sequence = beSequenceFor(t);
-        BlockEntityTickerList next = list == null
-                ? BlockEntityTickerList.singleton(t, sequence) : list.append(t, sequence);
+        BlockEntityTickerCell list = beCells.get(cellKey);
+        long sequence = appendBeSequence(t);
+        long chunk = beTickerChunk(t, cellKey);
+        BlockEntityTickerCell next = list == null
+                ? BlockEntityTickerCell.singleton(chunk, t, sequence) : list.append(chunk, t, sequence);
         beCellOf.put(t, cellKey);
         beCells.put(cellKey, next);
     }
 
-    private long beSequenceFor(TickingBlockEntity ticker) {
-        Long previous = beSeqOf.putIfAbsent(ticker, beSeqCounter++);
-        return previous == null ? beSeqCounter - 1 : previous;
+    private static long beTickerChunk(TickingBlockEntity ticker, long cellKey) {
+        if (cellKey != Long.MIN_VALUE && ticker instanceof BlockEntityTickerChunk anchored) {
+            return anchored.fabrolia$tickerChunk();
+        }
+        return BlockEntityTickerChunk.LIVE_POSITION;
+    }
+
+    void pruneAbsentDirtyBeChunks() {
+        if (dirtyBeChunks.isEmpty()) return;
+        for (var it = dirtyBeChunks.keySet().iterator(); it.hasNext(); ) {
+            long chunk = it.nextLong();
+            BlockEntityTickerCell cell = beCells.get(regionizer.grid.keyFor(chunk));
+            if (cell == null || !cell.containsChunk(chunk)) dirtyBeChunks.remove(chunk);
+        }
+    }
+
+    private long appendBeSequence(TickingBlockEntity ticker) {
+        long sequence = beSeqCounter++;
+        if (beSeqOf.putIfAbsent(ticker, sequence) != -1L) {
+            repeatedBeSequences.computeIfAbsent(ticker, ignored -> new LongArrayList(2)).add(sequence);
+        }
+        return sequence;
+    }
+
+    private long rebuildBeSequence(TickingBlockEntity ticker, Reference2IntOpenHashMap<TickingBlockEntity> repeats) {
+        if (!beCellOf.containsKey(ticker)) {
+            long first = beSeqOf.getLong(ticker);
+            return first == -1L ? appendBeSequence(ticker) : first;
+        }
+        int occurrence = repeats.addTo(ticker, 1);
+        LongArrayList earlier = repeatedBeSequences.get(ticker);
+        return earlier != null && occurrence < earlier.size() ? earlier.getLong(occurrence) : appendBeSequence(ticker);
     }
 
     /**
@@ -1162,26 +1228,28 @@ public final class RegionizedServer {
      * would later tick on Main beside its island. The registration monitor excludes new adds meanwhile.
      */
     void rebuildBeCells(List<TickingBlockEntity> src) {
-        var builders = new Long2ObjectOpenHashMap<BlockEntityTickerList.Builder>();
-        var nextCells = new Long2ObjectConcurrentHashMap<BlockEntityTickerList>();
+        var builders = new Long2ObjectOpenHashMap<BlockEntityTickerCell.Builder>();
+        var nextCells = new Long2ObjectConcurrentHashMap<BlockEntityTickerCell>();
+        var repeats = new Reference2IntOpenHashMap<TickingBlockEntity>();
         beCellOf.clear();
         pendingBeAdds.clear();
         for (int i = 0, m = src.size(); i < m; i++) {
             TickingBlockEntity t = src.get(i);
-            BlockPos pos = RegionScheduler.resolveBlockEntityTickerPosition(t);
-            long cellKey = pos == null || fabroliaIsMainOnlyTicker(t) ? Long.MIN_VALUE : beCellKeyFor(pos);
-            BlockEntityTickerList.Builder cell = builders.get(cellKey);
+            long cellKey = beTickerCell(t);
+            BlockEntityTickerCell.Builder cell = builders.get(cellKey);
             if (cell == null) {
-                cell = new BlockEntityTickerList.Builder(8);
+                cell = new BlockEntityTickerCell.Builder();
                 builders.put(cellKey, cell);
             }
-            cell.add(t, beSequenceFor(t));
+            cell.add(beTickerChunk(t, cellKey), t, rebuildBeSequence(t, repeats));
             beCellOf.put(t, cellKey);
         }
         for (var entry : builders.long2ObjectEntrySet()) {
             nextCells.put(entry.getLongKey(), entry.getValue().build());
         }
         beSeqOf.keySet().removeIf(t -> !beCellOf.containsKey(t));
+        repeatedBeSequences.keySet().removeIf(t -> !beCellOf.containsKey(t));
+        foldedBeAdmission = nextBeAdmission;
         beCells = nextCells;
         beCellsValid = true;
         pruneIndexedOwnerlessBes();
@@ -1189,7 +1257,7 @@ public final class RegionizedServer {
 
     private void pruneIndexedOwnerlessBes() {
         if (ownerlessFreshBes == null) return;
-        ownerlessFreshBes.removeIf(p -> beCellOf.containsKey(p.ticker));
+        ownerlessFreshBes.removeIf(this::beRegistrationFolded);
         if (ownerlessFreshBes.isEmpty()) ownerlessFreshBes = null;
     }
 

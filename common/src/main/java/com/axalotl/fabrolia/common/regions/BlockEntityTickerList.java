@@ -8,15 +8,22 @@ import java.util.List;
 import java.util.Map;
 import java.util.RandomAccess;
 import java.util.Set;
+import java.util.function.Function;
 
 /** Immutable cell snapshot: a wrapper and its registration order are published together. */
 public final class BlockEntityTickerList extends AbstractList<TickingBlockEntity> implements RandomAccess {
     private final TickingBlockEntity[] tickers;
     private final long[] sequences;
+    final long chunk;
+    /** Only the pass owning this chunk consumes the cold-rebuild disposal probe. */
+    volatile boolean checkAfterRebuild;
 
-    private BlockEntityTickerList(TickingBlockEntity[] tickers, long[] sequences) {
+    private BlockEntityTickerList(TickingBlockEntity[] tickers, long[] sequences, long chunk,
+                                  boolean checkAfterRebuild) {
         this.tickers = tickers;
         this.sequences = sequences;
+        this.chunk = chunk;
+        this.checkAfterRebuild = checkAfterRebuild;
     }
 
     @Override public TickingBlockEntity get(int index) { return tickers[index]; }
@@ -28,11 +35,15 @@ public final class BlockEntityTickerList extends AbstractList<TickingBlockEntity
         long[] nextSequences = Arrays.copyOf(sequences, size + 1);
         nextTickers[size] = ticker;
         nextSequences[size] = sequence;
-        return new BlockEntityTickerList(nextTickers, nextSequences);
+        return new BlockEntityTickerList(nextTickers, nextSequences, chunk, checkAfterRebuild);
     }
 
     static BlockEntityTickerList singleton(TickingBlockEntity ticker, long sequence) {
-        return new BlockEntityTickerList(new TickingBlockEntity[]{ticker}, new long[]{sequence});
+        return singleton(ticker, sequence, BlockEntityTickerChunk.LIVE_POSITION);
+    }
+
+    static BlockEntityTickerList singleton(TickingBlockEntity ticker, long sequence, long chunk) {
+        return new BlockEntityTickerList(new TickingBlockEntity[]{ticker}, new long[]{sequence}, chunk, false);
     }
 
     BlockEntityTickerList without(Set<TickingBlockEntity> removed) {
@@ -40,7 +51,7 @@ public final class BlockEntityTickerList extends AbstractList<TickingBlockEntity
         for (int i = 0; i < tickers.length; i++) {
             if (!removed.contains(tickers[i])) next.add(tickers[i], sequences[i]);
         }
-        return next.size == tickers.length ? this : next.build();
+        return next.size == tickers.length ? this : next.build(chunk, checkAfterRebuild);
     }
 
     /** Main-only bulk builder. A build never lends its mutable arrays to readers. */
@@ -65,13 +76,20 @@ public final class BlockEntityTickerList extends AbstractList<TickingBlockEntity
         }
 
         BlockEntityTickerList build() {
-            return new BlockEntityTickerList(Arrays.copyOf(tickers, size), Arrays.copyOf(sequences, size));
+            return build(BlockEntityTickerChunk.LIVE_POSITION, false);
+        }
+
+        BlockEntityTickerList build(long chunk, boolean checkAfterRebuild) {
+            return new BlockEntityTickerList(Arrays.copyOf(tickers, size), Arrays.copyOf(sequences, size),
+                    chunk, checkAfterRebuild);
         }
     }
 
     public long sequenceAt(int index) {
         return sequences[index];
     }
+
+    enum Admission { SKIP, REMOVAL_ONLY, TICK }
 
     /** K-way merge with one reusable head per cell, not one allocation per wrapper.
      * Generic/foreign lists retain the historical missing-sequence MIN_VALUE rule.
@@ -83,12 +101,24 @@ public final class BlockEntityTickerList extends AbstractList<TickingBlockEntity
         private Head current;
 
         Merge(List<? extends List<TickingBlockEntity>> lists, Map<TickingBlockEntity, Long> fallbackSequences) {
+            this(lists, fallbackSequences, list -> Admission.TICK, Long.MIN_VALUE);
+        }
+
+        Merge(List<? extends List<TickingBlockEntity>> lists, Map<TickingBlockEntity, Long> fallbackSequences,
+              Function<List<TickingBlockEntity>, Admission> admit, long after) {
             this.fallbackSequences = fallbackSequences;
             heap = new Head[Math.max(1, lists.size())];
             for (int i = 0; i < lists.size(); i++) {
                 List<TickingBlockEntity> list = lists.get(i);
-                if (list != null && !list.isEmpty()) {
-                    Head head = new Head(list);
+                if (list == null || list.isEmpty()) continue;
+                Admission admission = admit.apply(list);
+                if (admission == Admission.SKIP) continue;
+                Head head = new Head(list, admission == Admission.REMOVAL_ONLY);
+                if (after != Long.MIN_VALUE) {
+                    int cut = Arrays.binarySearch(head.indexed.sequences, after);
+                    head.index = cut >= 0 ? cut + 1 : -cut - 1;
+                }
+                if (head.index < list.size()) {
                     head.sequence = sequence(head);
                     offer(head);
                 }
@@ -112,6 +142,14 @@ public final class BlockEntityTickerList extends AbstractList<TickingBlockEntity
             return current.indexed == null
                     ? current.list.get(current.index)
                     : current.indexed.tickers[current.index];
+        }
+
+        List<TickingBlockEntity> list() {
+            return current.list;
+        }
+
+        boolean removalOnly() {
+            return current.removalOnly;
         }
 
         private long sequence(Head head) {
@@ -162,11 +200,13 @@ public final class BlockEntityTickerList extends AbstractList<TickingBlockEntity
         private static final class Head {
             final List<TickingBlockEntity> list;
             final BlockEntityTickerList indexed;
+            final boolean removalOnly;
             int index;
             long sequence;
 
-            Head(List<TickingBlockEntity> list) {
+            Head(List<TickingBlockEntity> list, boolean removalOnly) {
                 this.list = list;
+                this.removalOnly = removalOnly;
                 indexed = list instanceof BlockEntityTickerList snapshot ? snapshot : null;
             }
         }
