@@ -1773,7 +1773,8 @@ public final class AsyncIslandPlayerTicks {
     /**
      * Vanilla's pre-tick packet phase at the head of {@code island}'s unit: replays queued packets in
      * arrival order before functions, scheduled ticks, block events, or entities. Cut once per unit;
-     * packets requiring Main stay queued for {@link #tryRunEarly}.
+     * packets known to require Main stay queued for {@link #tryRunEarly}. A refusal inside a
+     * reserved turn hands the packet, suffix and owed tick to Main together.
      */
     static void replayHeadPackets(RegionizedServer rs, IslandRegistry.PIsland island) {
         if (island.playerStates.isEmpty() || !enabledForAsync(rs)) return;
@@ -1836,8 +1837,9 @@ public final class AsyncIslandPlayerTicks {
         if (!stillCurrent(owner, player, rs, island, island.domain)
                 || rs.islandOwnerOfChunk(player.chunkPosition().pack()) != island
                 || !eligible(player, rs.level, owner.kind())
-                || AsyncIslandPacketPolicy.requiresMainInteraction(
-                        packets.next.packet().packet(), player, island)) {
+                // Inspect the held stack and the placement site only inside the reserved packet turn.
+                || !(packets.next.packet().packet() instanceof ServerboundUseItemOnPacket)
+                && AsyncIslandPacketPolicy.requiresMainInteraction(packets.next.packet().packet(), player, island)) {
             return false;
         }
         Optional<IslandPlayerTurnSession.EarlyPermit<InboundPacket>> reserved;
@@ -7390,7 +7392,9 @@ public final class AsyncIslandPlayerTicks {
                             new IllegalArgumentException("Expected packet sequence nr >= 0"));
                 } else if (inbound.listenerTick != null) {
                     if (!terminalDuringClaim) replayMainListenerTick(state, listener, body);
-                } else if (state.mainInteractionPacket == inbound) {
+                } else if (state.mainInteractionPacket == inbound
+                        && !(inbound.packet instanceof ServerboundUseItemOnPacket)) {
+                    // Block use retains its own target claim and spectator fence in PlayerInteractionOwnerMixin.
                     runFencedMainMutation("ordered interaction packet", body);
                 } else {
                     RegionScheduler.runSuccessBodyIfHealthy(body);
@@ -7477,8 +7481,8 @@ public final class AsyncIslandPlayerTicks {
 
     /**
      * Heads whose only island venue is the player or root vehicle: deferred listener ticks, vehicle control,
-     * movement, teleport ack, and hotbar selection. Movement/hotbar handlers have no owner wrapper when
-     * replayed on Main behind a Main-required packet; holding one claim across consecutive heads also avoids
+     * movement, teleport ack, hotbar selection and same-island block use. Movement/hotbar handlers have no
+     * owner wrapper on Main behind a Main-required packet; holding one claim across consecutive heads also avoids
      * letting the island start a new unit between them.
      */
     private static boolean isOwnVenueIngressHead(InboundPacket inbound, ServerGamePacketListenerImpl listener) {
@@ -7488,7 +7492,8 @@ public final class AsyncIslandPlayerTicks {
                 || packet instanceof ServerboundPaddleBoatPacket
                 || packet instanceof ServerboundMovePlayerPacket
                 || packet instanceof ServerboundAcceptTeleportationPacket
-                || packet instanceof ServerboundSetCarriedItemPacket;
+                || packet instanceof ServerboundSetCarriedItemPacket
+                || packet instanceof ServerboundUseItemOnPacket;
     }
 
     /** Keeps a held movement claim across client-tick-end without taking a new claim of its own. */
@@ -7502,8 +7507,14 @@ public final class AsyncIslandPlayerTicks {
         if (player == null || !(player.level() instanceof ServerLevel level)) return null;
         RegionizedServer runtime = RegionScheduler.forLevel(level);
         if (runtime == null || !runtime.asyncActive || runtime.currentThreadHoldsAllClaims()) return null;
-        Entity venue = inbound.listenerTick != null ? player : player.getRootVehicle();
+        Entity venue = inbound.listenerTick != null || inbound.packet instanceof ServerboundUseItemOnPacket
+                ? player : player.getRootVehicle();
         IslandRegistry.PIsland owner = runtime.islandOwnerOfChunk(venue.chunkPosition().pack());
+        // Keep one claim across a burst, but never take a second claim or pre-claim a spectator's fence.
+        if (inbound.packet instanceof ServerboundUseItemOnPacket use
+                && (player.isSpectator() || owner != runtime.islandOwnerOfChunk(ChunkPos.pack(use.hitResult().getBlockPos())))) {
+            return null;
+        }
         return owner == null || owner.retired ? null : owner;
     }
 

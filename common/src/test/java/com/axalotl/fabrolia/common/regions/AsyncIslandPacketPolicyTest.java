@@ -67,7 +67,7 @@ class AsyncIslandPacketPolicyTest {
             net.minecraft.network.protocol.game.ServerboundBlockEntityTagQueryPacket|M
             net.minecraft.network.protocol.game.ServerboundMovePlayerPacket|I
             net.minecraft.network.protocol.game.ServerboundPlayerActionPacket|I
-            net.minecraft.network.protocol.game.ServerboundUseItemOnPacket|M
+            net.minecraft.network.protocol.game.ServerboundUseItemOnPacket|I
             net.minecraft.network.protocol.game.ServerboundUseItemPacket|I
             net.minecraft.network.protocol.game.ServerboundTeleportToEntityPacket|M
             net.minecraft.network.protocol.game.ServerboundPaddleBoatPacket|I
@@ -181,8 +181,8 @@ class AsyncIslandPacketPolicyTest {
     }
 
     @Test
-    void blockUseRequiresSynchronousMainWhileAirUseRetainsIslandCooldown() {
-        assertSame(MAIN_FIFO,
+    void blockAndAirUseAreRefinedOnTheOwner() {
+        assertSame(ISLAND_FIFO,
                 AsyncIslandPacketPolicy.classifyType(ServerboundUseItemOnPacket.class));
         assertSame(ISLAND_FIFO,
                 AsyncIslandPacketPolicy.classifyType(ServerboundUseItemPacket.class));
