@@ -389,6 +389,23 @@ class BlockEntityRegistrationRaceTest {
     }
 
     @Test
+    void aTickerRemovedBeforeItIsListedIsPrunedEvenIfTheChunkNeverTicks() throws Exception {
+        try (Fixture f = new Fixture(); var active = enableTopology(f)) {
+            f.level.blockTicking = key -> false;
+            IslandBlockEntityTicks.preUnitMaintenance(f.level, f.runtime);
+            var ticker = new AnchoredTicker(new BlockPos(17, 64, 1), f.level.lock, new int[1]);
+            f.registerOnWorker(f.island, ticker);
+            ticker.removed = true;
+            IslandBlockEntityTicks.notePotentialRemoval(f.level, ticker.fabrolia$tickerChunk());
+            f.runtime.pruneAbsentDirtyBeChunks();
+            IslandBlockEntityTicks.preUnitMaintenance(f.level, f.runtime);
+            IslandBlockEntityTicks.tickIslandCells(f.level, f.runtime, f.island);
+            assertTrue(IslandBlockEntityTicks.tickPartitioned(f.level));
+            assertTrue(f.level.blockEntityTickers.isEmpty());
+        }
+    }
+
+    @Test
     void aRemovalBeforeTheSchedulerStartsIsPrunedEvenIfTheChunkNeverTicks() throws Exception {
         try (Fixture f = new Fixture()) {
             int[] ticks = {0};
