@@ -282,6 +282,8 @@ public final class AsyncIslandPlayerTicks {
         boolean headOpenedAtMainLoop;
         volatile IslandRegistry.PIsland listedIsland;
         volatile boolean eligible;
+        volatile long petDemandUntil = Long.MIN_VALUE;
+        volatile RegionScheduler.PetMiss petMiss;
         final TrackingPublicationBinding<IslandTrackedEntityAccess, IslandRegistry.PIsland>
                 trackingPublication = new TrackingPublicationBinding<>();
         /** Topology-gap tracker continuation owned by the current Main handoff. */
@@ -1647,6 +1649,9 @@ public final class AsyncIslandPlayerTicks {
             if (bodyEntered) {
                 if (!stillCurrent(owner, player, rs, context.island, domain)) {
                     throw new IllegalStateException("A5 player session changed before early body");
+                }
+                if (state.petDemandUntil != Long.MIN_VALUE && (state.petDemandUntil >= MainClock.tick() || state.petMiss != null)) {
+                    RegionScheduler.publishPetMiss(state, player, rs, context.island);
                 }
                 ParallelProcessor.tickEntityVanillaGuarded(rs.level, player, true);
                 if (!context.serverPlayerTickEntered) requireSkippedByMod(player);

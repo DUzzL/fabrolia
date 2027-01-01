@@ -3,20 +3,30 @@ package com.axalotl.fabrolia.common.regions;
 import com.axalotl.fabrolia.common.ParallelProcessor;
 import com.google.common.collect.ImmutableList;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+import it.unimi.dsi.fastutil.longs.LongArrayList;
 import net.minecraft.SharedConstants;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.Bootstrap;
+import net.minecraft.server.level.ServerChunkCache;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.TamableAnimal;
 import net.minecraft.world.entity.animal.pig.Pig;
 import net.minecraft.world.entity.animal.wolf.Wolf;
+import net.minecraft.world.level.BlockGetter;
 import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.EmptyBlockGetter;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.pathfinder.PathType;
+import net.minecraft.world.level.pathfinder.PathTypeCache;
 import net.minecraft.world.phys.Vec3;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+
+import java.util.List;
 
 import com.axalotl.fabrolia.common.testsupport.TestSources;
 
@@ -27,9 +37,7 @@ import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.field;
 import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.unsafe;
 
 /**
- * A pet whose owner stands on another island must leave the worker lane:
- * vanilla's TamableAnimal#tryToTeleportToOwner reads the landing blocks, snaps
- * the pet there and finishes its tick in that domain.
+ * A pet needs the landing island unless its player has proved that the whole search will miss.
  */
 final class PetOwnerTeleportFenceTest {
     @BeforeAll
@@ -77,6 +85,85 @@ final class PetOwnerTeleportFenceTest {
     }
 
     @Test
+    void openSpaceAndFluidsCannotSupportLandingButOneBlockAtAnyHeightCan() {
+        var centre = new BlockPos(-1, 70, 63);
+        var world = EmptyBlockGetter.INSTANCE;
+        assertTrue(RegionScheduler.noPetFloor(new PathTypeCache(), world, centre));
+        // The unit bootstrap doesn't load the server's fluid tags. Supply the classified layers.
+        var site = new PathTypeCache() {
+            BlockPos floor;
+            PathType fluid;
+            @Override public PathType getOrCompute(BlockGetter level, BlockPos pos) {
+                if (pos.equals(floor)) return PathType.BLOCKED;
+                return pos.getY() < 70 ? fluid : PathType.OPEN;
+            }
+        };
+        for (var fluid : List.of(PathType.LAVA, PathType.WATER)) {
+            site.fluid = fluid;
+            assertTrue(RegionScheduler.noPetFloor(site, world, centre));
+        }
+        site.fluid = PathType.OPEN;
+        for (int y = -2; y <= 0; y++) {
+            site.floor = centre.offset(-3, y, 3);
+            assertFalse(RegionScheduler.noPetFloor(site, world, centre));
+        }
+    }
+
+    @Test
+    void oneOwnerTurnExpiresOnMovementReplacementClockGapOrSurvivingMerge() throws Exception {
+        var f = new Fixture();
+        var registry = new IslandRegistry();
+        registry.applyRebuildCells(List.of(LongArrayList.of(0, 1), LongArrayList.of(5)), 100);
+        var target = registry.byCell(0);
+        var pos = new Vec3(8.5, 64, 8.5);
+        ServerPlayer player = f.at(ServerPlayer.class, pos);
+        target.domain.unitGameTime = 101;
+        var proof = new RegionScheduler.PetMiss(player, f.runtime, target, target.cells, player.blockPosition(), 100, 7);
+        assertTrue(proof.current(player, f.runtime, target, 8));
+        assertFalse(proof.current(f.at(ServerPlayer.class, pos), f.runtime, target, 8));
+        assertFalse(proof.current(player, f.runtime, target, 9));
+        target.domain.unitGameTime = 102;
+        assertFalse(proof.current(player, f.runtime, target, 8));
+        target.domain.unitGameTime = 101;
+        set(Entity.class, player, "blockPosition", proof.at().east());
+        assertFalse(proof.current(player, f.runtime, target, 8));
+        set(Entity.class, player, "blockPosition", proof.at());
+        set(Entity.class, player, "level", Fixture.level(Level.NETHER));
+        assertFalse(proof.current(player, f.runtime, target, 8));
+        set(Entity.class, player, "level", f.level);
+        registry.applyRebuildCells(List.of(LongArrayList.of(0, 1, 2, 3, 4, 5)), 101);
+        assertTrue(registry.byCell(0) == target);
+        assertFalse(proof.current(player, f.runtime, target, 8));
+    }
+
+    @Test
+    void twoClaimsCoverOnlyAnUnbrokenDestination() throws Exception {
+        Fixture f = new Fixture();
+        var chunks = (Chunks) unsafe().allocateInstance(Chunks.class);
+        set(ServerLevel.class, f.level, "chunkSource", chunks);
+        chunks.chunk = (LevelChunk) unsafe().allocateInstance(LevelChunk.class);
+        var middle = new BlockPos(1060, 64, 36);
+        assertTrue(RegionScheduler.ownsPetLanding(f.runtime, f.other, middle));
+        var edge = new BlockPos(1024, 64, 36);
+        assertFalse(RegionScheduler.ownsPetLanding(f.runtime, f.other, edge), "unowned west neighbour");
+        Region west = f.regionizer.regionForGridKey(f.regionizer.grid.keyFor(63, 2));
+        west.domain = new IslandRegistry.PIsland(3, 100).domain;
+        assertFalse(RegionScheduler.ownsPetLanding(f.runtime, f.other, edge), "third island");
+        west.domain = f.other.domain;
+        assertTrue(RegionScheduler.ownsPetLanding(f.runtime, f.other, edge), "one owner across a cell edge");
+        assertFalse(RegionScheduler.ownsPetLanding(f.runtime, f.other, new BlockPos(1024, 64, 0)),
+                "the north-west diagonal is not covered");
+        chunks.chunk = null;
+        assertFalse(RegionScheduler.ownsPetLanding(f.runtime, f.other, middle), "an unloaded destination is unknown");
+    }
+
+    private static final class Chunks extends ServerChunkCache {
+        LevelChunk chunk;
+        private Chunks() { super(null, null, null, null, null, null, 0, 0, false, null); }
+        @Override public LevelChunk getChunkNow(int x, int z) { return chunk; }
+    }
+
+    @Test
     void unableToMoveToOwnerKeepsTheWorkerLane() throws Exception {
         Fixture f = new Fixture();
         Pet sitting = f.pet(f.at(Pig.class, new Vec3(1032.5, 64, 8.5)));
@@ -94,7 +181,7 @@ final class PetOwnerTeleportFenceTest {
         int workerBody = text.indexOf("ParallelProcessor.tickEntity(lvl, e, true)", pet);
         assertTrue(sleeper >= 0 && pet > sleeper && fenced > pet
                         && plainMain > fenced && workerBody > plainMain,
-                "a cross-island pet teleport must take the globally fenced MAIN_SYNC lane before the worker tick");
+                "a cross-island pet teleport must reach the fenced MAIN_SYNC queue before the worker tick");
     }
 
     @Test

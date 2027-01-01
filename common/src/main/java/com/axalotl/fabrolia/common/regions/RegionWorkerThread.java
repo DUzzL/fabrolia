@@ -19,6 +19,8 @@ import java.util.function.IntConsumer;
  */
 public final class RegionWorkerThread extends Thread {
     public volatile Region currentRegion;
+    /** Only the pet whose current turn has a negative landing proof. */
+    public net.minecraft.world.entity.Entity petWithoutLanding;
 
     /** Island timeline this worker coordinates a tick unit for; secondary input to
      *  {@link RegionizedServer#domainForCreation} (claimed region wins) and anchor for island {@code getGameTime}. */

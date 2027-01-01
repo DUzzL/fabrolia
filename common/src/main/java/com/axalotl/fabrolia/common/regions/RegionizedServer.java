@@ -86,6 +86,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.concurrent.locks.LockSupport;
 import java.util.function.BiConsumer;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.LongPredicate;
 import java.util.function.LongSupplier;
@@ -2041,7 +2042,7 @@ public final class RegionizedServer {
         keyed.fabrolia$setRegionKey(RegionKeyed.NO_REGION);
     }
 
-    /** Main under global fence: re-key {@code e}'s tree and carry its tick mark so it is not re-ticked. */
+    /** Main holding source and destination: re-key the tree and carry its tick mark so it is not re-ticked. */
     void reindexMovedTree(Entity e) {
         if (!e.isRemoved() && e.level() == level) {
             long stored = ((RegionKeyed) e).fabrolia$getRegionKey();
@@ -2071,7 +2072,7 @@ public final class RegionizedServer {
         indexMove(e, from, newKey, false);
     }
 
-    /** {@code fenced}: no island of the level runs, and the entity may land on one with its own clock. */
+    /** {@code fenced}: both endpoints are held and the entity may land on an island with its own clock. */
     private void indexMove(Entity e, Region from, long newKey, boolean fenced) {
         removeFromIndex(from, e);
         Region to = regionizer.admitEntity(newKey, e);
@@ -3599,7 +3600,14 @@ public final class RegionizedServer {
                 || islandOwnerOfChunk(owner.chunkPosition().pack()) != hookIsland;
     }
 
-    /** Re-check live ticking admission after a global fence quiesced every island. */
+    /** Only this fence reason can be satisfied by a pair of claims. Keep the original source until admission. */
+    record PetLanding(RegionizedServer runtime, IslandRegistry.PIsland source, Entity pet) implements BooleanSupplier {
+        @Override public boolean getAsBoolean() {
+            return runtime.fabrolia$admitFencedTick(pet, runtime.level);
+        }
+    }
+
+    /** Re-check live ticking admission with the source held. The chunk pump may have moved either endpoint. */
     private boolean fabrolia$admitFencedTick(Entity entity, ServerLevel sourceLevel) {
         ServerChunkCache source = sourceLevel.getChunkSource();
         while (source.mainThreadProcessor.pollTask()) {
@@ -3727,8 +3735,9 @@ public final class RegionizedServer {
             return;
         }
         // A pet may teleport to its owner within its own tick, into another island.
-        if (ParallelProcessor.teleportsToOwnerOutsideIsland(e, this, region.domain.owner)) {
-            RegionScheduler.queueMainSyncFencedTick(e, () -> fabrolia$admitFencedTick(e, lvl), null);
+        boolean distantPet = ParallelProcessor.teleportsToOwnerOutsideIsland(e, this, region.domain.owner);
+        if (distantPet && !RegionScheduler.petWillMiss(e, this)) {
+            RegionScheduler.queueMainSyncFencedTick(e, new PetLanding(this, region.domain.owner, e), null);
             return;
         }
         if (ParallelProcessor.leashedOutsideIsland(e, this, region.domain.owner)) {
@@ -3775,6 +3784,15 @@ public final class RegionizedServer {
             dropFromRegion(region, e);
             return;
         }
-        ParallelProcessor.tickEntity(lvl, e, true);
+        if (distantPet) {
+            var worker = (RegionWorkerThread) Thread.currentThread();
+            var previous = worker.petWithoutLanding;
+            worker.petWithoutLanding = e;
+            try {
+                ParallelProcessor.tickEntity(lvl, e, true);
+            } finally {
+                worker.petWithoutLanding = previous;
+            }
+        } else ParallelProcessor.tickEntity(lvl, e, true);
     }
 }

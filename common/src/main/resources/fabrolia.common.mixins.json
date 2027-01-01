@@ -92,6 +92,7 @@
     "entity.InventoryMixin",
     "entity.ItemEntityMixin",
     "entity.LivingEntityMixin",
+    "entity.TamableAnimalMixin",
     "entity.LivingPortalReservationMixin",
     "entity.MobConversionPortalReservationMixin",
     "entity.PlayerEquipmentMixin",
