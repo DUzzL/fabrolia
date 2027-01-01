@@ -13,6 +13,7 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.permissions.PermissionSet;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.EntityTypes;
 import net.minecraft.world.entity.Marker;
 import net.minecraft.world.flag.FeatureFlagSet;
@@ -72,6 +73,49 @@ class RestingEntitiesTest {
         mob.setPos(x, 0, 8.5);
         RestingEntities.update(f.level, mob, true);
         return mob;
+    }
+
+    @Test
+    void whitespaceBeforeNegationDoesNotExcludeUntaggedEntities() throws Exception {
+        var plan = new FunctionPlanFixture().tag("minecraft:tick", "p:read")
+                .function("p:read", "execute as @e[tag=\t!ready] run tag @s add seen").plan();
+        var line = plan.tickRoots.getFirst().lines().getFirst();
+        Mob untagged = rest(8.5);
+        rest(10).addTag("ready");
+        var pass = island.open(1, false);
+        assertTrue(pass.maySelect(line));
+        assertEquals(List.of(untagged), pass.select(line.fanOut(), source(), line.requiredTag()));
+    }
+
+    @Test
+    void candidateHintsFollowChangesBetweenLinesWithoutChangingThePass() throws Exception {
+        FunctionPlan plan = new FunctionPlanFixture().tag("minecraft:tick", "p:read")
+                .function("p:read", "execute as @e[tag=ready] run tag @s add seen",
+                        "execute as @e[type=arrow] run tag @s add projectile").plan();
+        var tag = plan.tickRoots.getFirst().lines().getFirst();
+        var arrows = plan.tickRoots.getFirst().lines().getLast();
+        Mob a = rest(8.5), b = rest(10);
+        var pass = island.open(1, false);
+        assertFalse(pass.maySelect(tag));
+        assertFalse(pass.maySelect(arrows));
+        assertEquals(List.of(), pass.select(tag.fanOut(), source(), tag.requiredTag()));
+        a.entityTags().addAll(List.of("ready", "second"));
+        b.addTag("ready");
+        assertTrue(pass.maySelect(tag));
+        assertEquals(List.of(a, b), pass.select(tag.fanOut(), source(), tag.requiredTag()));
+        a.removeTag("ready");
+        set(Entity.class, b, "type", EntityTypes.ARROW);
+        assertTrue(pass.maySelect(arrows));
+        assertEquals(List.of(b), pass.select(arrows.fanOut(), source(), arrows.requiredTag()));
+        Mob born = rest(12);
+        born.addTag("ready");
+        pass.adopt(List.of(born));
+        assertEquals(List.of(b, born), pass.select(tag.fanOut(), source(), tag.requiredTag()));
+        b.setPos(FAR, 0, 8.5);
+        RestingEntities.update(f.level, b, true);
+        assertEquals(List.of(born), pass.select(tag.fanOut(), source(), tag.requiredTag()));
+        assertEquals(List.of(), pass.select(arrows.fanOut(), source(), arrows.requiredTag()));
+        assertEquals(List.of(), other.open(2, false).entities, "not again in the same logical tick");
     }
 
     @Test
@@ -218,14 +262,21 @@ class RestingEntitiesTest {
     }
 
     private static final class Mob extends Marker
-            implements RestingEntities.Rests, FunctionPassMark, RegionKeyed, ParallelProcessor.TickGuard {
+            implements RestingEntities.Rests, FunctionPassMark, RegionKeyed, ParallelProcessor.TickGuard, FunctionTags.Access {
         private final AtomicLong mark = FunctionPassMark.newMark(this);
         private final EntityTickLease lease = new EntityTickLease();
         private RestingEntities.Spot spot;
         private long restingHead = Long.MIN_VALUE;
         private long key = NO_REGION;
 
-        Mob(ServerLevel level) { super(EntityTypes.MARKER, level); }
+        Mob(ServerLevel level) {
+            super(EntityTypes.MARKER, level);
+            setUnchecked(Entity.class, this, "tags", new FunctionTags());
+        }
+
+        @Override public boolean fabrolia$mayMatch(EntityType<?> exact, long requiredTag) {
+            return (exact == null || getType() == exact) && ((FunctionTags) entityTags()).mayContain(requiredTag);
+        }
 
         @Override public long fabrolia$restingHead() { return restingHead; }
         @Override public void fabrolia$restingHead(long tick) { restingHead = tick; }

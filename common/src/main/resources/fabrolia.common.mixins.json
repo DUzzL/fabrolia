@@ -27,6 +27,7 @@
     "commands.CommandsMixin",
     "commands.DedicatedServerConsoleCommandMixin",
     "commands.EntityFunctionPassMixin",
+    "commands.EntitySelectorOptionsMixin",
     "commands.IslandFunctionScoreboardGuardMixin",
     "commands.IslandFunctionSelectorGuardMixin",
     "commands.IslandFunctionStorageGuardMixin",

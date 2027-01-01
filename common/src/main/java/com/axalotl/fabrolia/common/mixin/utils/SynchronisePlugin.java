@@ -15,6 +15,7 @@ import com.google.common.collect.Multimap;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.ClassNode;
+import org.objectweb.asm.tree.FieldInsnNode;
 import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
 import org.objectweb.asm.tree.TypeInsnNode;
@@ -193,6 +194,7 @@ public class SynchronisePlugin implements IMixinConfigPlugin {
         // The optional metadata mixins add no collection rewrites to their targets.
         if (mixinClassName.startsWith("com.axalotl.fabrolia.common.mixin.orderid.")) return;
         // Classes of other mods: only what the table names is changed.
+        if (mixinClassName.endsWith(".commands.EntityFunctionPassMixin")) trackCommandTags(targetClass);
         if (mixinClassName.equals(MOD_SHARED_STATE_MIXIN)) {
             ModSharedState.apply(targetClassName, targetClass, MixinCanceller::modLoaded);
         }
@@ -204,6 +206,18 @@ public class SynchronisePlugin implements IMixinConfigPlugin {
                 if ((method.access & SKIP_SYNTHETIC_ABSTRACT_NATIVE_BRIDGE_STATIC) == 0 && !method.name.equals("<init>") && !isExcluded(method.name, excludedMethods)) {
                     method.access |= SYNCHRONIZED;
                     logSynchronize(method.name, targetClassName, mixinClassName);
+                }
+            }
+        }
+        if (mixinClassName.endsWith(".entity.EntityLookupMixin") || mixinClassName.endsWith(".entity.EntityMixin")) {
+            // A foreign callback in the walk may observe even rejected entities, and
+            // a patched getter need not return the same type throughout visibility.
+            for (MethodNode method : targetClass.methods) {
+                if (!method.name.equals("getEntities") && !method.name.equals("getType")
+                        && !method.name.equals("typeHolder")) continue;
+                if (!plainTypeWalk(targetClass.name, method)) {
+                    targetClass.interfaces.add("com/axalotl/fabrolia/common/parallelised/utils/SelectorTypeTag$FullWalk");
+                    break;
                 }
             }
         }
@@ -237,6 +251,45 @@ public class SynchronisePlugin implements IMixinConfigPlugin {
         }
     }
 
+    /** Only the two iterator setup wrappers may differ from vanilla. In particular, an observer
+     * before tryCast need not be a method of the lookup class, or even an ordinary method call. */
+    private static boolean plainTypeWalk(String owner, MethodNode method) {
+        boolean lookup = method.name.equals("getEntities");
+        int step = 0;
+        for (AbstractInsnNode insn : method.instructions) {
+            if (insn.getOpcode() < 0) continue;
+            if (insn instanceof MethodInsnNode call) {
+                if (!lookup) {
+                    if (method.name.equals("typeHolder") && call.owner.equals("net/minecraft/world/entity/EntityType")
+                            && call.name.equals("builtInRegistryHolder")) continue;
+                    return false;
+                }
+                if (step == 0 && (call.owner.equals(owner) && (call.name.contains("fabrolia$oldestFirst")
+                        || call.name.contains("fabrolia$select"))
+                        || call.owner.startsWith("com/llamalad7/mixinextras/sugar/")
+                        || call.owner.equals("it/unimi/dsi/fastutil/ints/Int2ObjectMap") && call.name.equals("values")
+                        || call.owner.equals("it/unimi/dsi/fastutil/objects/ObjectCollection") && call.name.equals("iterator"))) continue;
+                String expected = switch (step++) {
+                    case 0 -> "java/util/Iterator.hasNext()Z";
+                    case 1 -> "java/util/Iterator.next()Ljava/lang/Object;";
+                    case 2 -> "net/minecraft/world/level/entity/EntityTypeTest.tryCast(Ljava/lang/Object;)Ljava/lang/Object;";
+                    case 3 -> "net/minecraft/util/AbortableIterationConsumer.accept(Ljava/lang/Object;)Lnet/minecraft/util/Continuation;";
+                    case 4 -> "net/minecraft/util/Continuation.shouldAbort()Z";
+                    default -> null;
+                };
+                if (!(call.owner + "." + call.name + call.desc).equals(expected)) return false;
+            } else if (step != 0 || !lookup) {
+                switch (insn.getOpcode()) {
+                    case Opcodes.ALOAD, Opcodes.ASTORE, Opcodes.CHECKCAST, Opcodes.IFEQ, Opcodes.IFNULL,
+                         Opcodes.GOTO, Opcodes.RETURN -> { }
+                    case Opcodes.GETFIELD, Opcodes.ARETURN -> { if (lookup) return false; }
+                    default -> { return false; }
+                }
+            }
+        }
+        return !lookup || step == 5;
+    }
+
     /**
      * Both locator loops consume ImmutableSet.copyOf(map.entrySet()).iterator() once.
      * Map keys already give uniqueness. Snapshot the very same entry objects, in order,
@@ -265,6 +318,46 @@ public class SynchronisePlugin implements IMixinConfigPlugin {
             copy.owner = list;
             copy.desc = (column ? "(Ljava/util/Iterator;)L" : "(Ljava/util/Collection;)L") + list + ";";
             iterator.owner = list;
+        }
+    }
+
+    /** Only the vanilla tag set and plain getters prove negative type and tag hints. */
+    private static void trackCommandTags(ClassNode entity) {
+        int plain = 0;
+        for (MethodNode method : entity.methods) {
+            String field = switch (method.name) {
+                case "entityTags" -> "tags";
+                case "getType" -> "type";
+                default -> null;
+            };
+            if (field == null) continue;
+            int step = 0;
+            for (AbstractInsnNode instruction : method.instructions) {
+                if (instruction.getOpcode() < 0) continue;
+                if (switch (step++) {
+                    case 0 -> instruction.getOpcode() != Opcodes.ALOAD;
+                    case 1 -> !(instruction instanceof FieldInsnNode read) || read.getOpcode() != Opcodes.GETFIELD
+                            || !read.owner.equals(entity.name) || !read.name.equals(field);
+                    case 2 -> instruction.getOpcode() != Opcodes.ARETURN;
+                    default -> true;
+                }) return;
+            }
+            if (step == 3) plain++;
+        }
+        if (plain != 2) return;
+        for (MethodNode method : entity.methods) {
+            if (!method.name.equals("<init>")) continue;
+            for (AbstractInsnNode node : method.instructions) {
+                if (node instanceof FieldInsnNode store && store.getOpcode() == Opcodes.PUTFIELD
+                        && store.owner.equals(entity.name) && store.name.equals("tags")
+                        && store.getPrevious() instanceof MethodInsnNode init && init.owner.equals("java/util/HashSet")
+                        && init.name.equals("<init>") && init.desc.equals("()V")
+                        && init.getPrevious().getOpcode() == Opcodes.DUP
+                        && init.getPrevious().getPrevious() instanceof TypeInsnNode make && make.getOpcode() == Opcodes.NEW
+                        && make.desc.equals(init.owner)) {
+                    make.desc = init.owner = "com/axalotl/fabrolia/common/regions/FunctionTags";
+                }
+            }
         }
     }
 

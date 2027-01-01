@@ -1,11 +1,16 @@
 package com.axalotl.fabrolia.common.mixin.commands;
 
 import com.axalotl.fabrolia.common.regions.FunctionPassMark;
+import com.axalotl.fabrolia.common.regions.FunctionTags;
 import com.axalotl.fabrolia.common.regions.RestingEntities;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.EntityType;
+import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -15,7 +20,18 @@ import java.util.concurrent.atomic.AtomicLong;
  * names may be remapped when merged.
  */
 @Mixin(Entity.class)
-public abstract class EntityFunctionPassMixin implements FunctionPassMark, RestingEntities.Rests {
+public abstract class EntityFunctionPassMixin implements FunctionPassMark, RestingEntities.Rests, FunctionTags.Access {
+
+    @Shadow @Final private Set<String> tags;
+    @Shadow @Final private EntityType<?> type;
+
+    @Unique private final boolean fabrolia$ordinaryTypeAndTags = FunctionTags.ordinary(getClass());
+
+    @Override
+    public boolean fabrolia$mayMatch(EntityType<?> exact, long requiredTag) {
+        if (!fabrolia$ordinaryTypeAndTags || !(tags instanceof FunctionTags tracked)) return true;
+        return (exact == null || type == exact) && tracked.mayContain(requiredTag);
+    }
 
     @Unique
     private final AtomicLong fabrolia$functionPass = FunctionPassMark.newMark(this);

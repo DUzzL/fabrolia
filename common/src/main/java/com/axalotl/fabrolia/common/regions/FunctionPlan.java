@@ -29,7 +29,7 @@ public final class FunctionPlan {
     public enum Role { TICK, LOOP }
 
     public record LinePlan(int index, int sourceLine, String text, LineKind kind, String reason,
-                           int fanOutStage, EntitySelector fanOut,
+                           int fanOutStage, EntitySelector fanOut, long requiredTag,
                            List<FunctionEffects.FakeScore> fakeReads, boolean playerSnapshot,
                            List<String> acceptedReads,
                            ContextChain<CommandSourceStack> chain,

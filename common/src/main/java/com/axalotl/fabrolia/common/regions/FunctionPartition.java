@@ -9,6 +9,7 @@ import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.phys.AABB;
@@ -141,8 +142,28 @@ public abstract class FunctionPartition {
             return false;
         }
 
+        /** Recheck on each line: the previous one may have created, retagged or moved a member. */
+        boolean maySelect(FunctionPlan.LinePlan line) {
+            if (line.fanOutStage() != 0) return true; // The prefix needs its turn even for an empty fork.
+            EntitySelector selector = line.fanOut();
+            if (!selector.includesEntities()) return !players.isEmpty();
+            Object type = selector.type;
+            EntityType<?> exact = type.getClass() == EntityType.class ? (EntityType<?>) type : null;
+            long tag = line.requiredTag();
+            if (tag == 0 && exact == null) return true;
+            for (Entity e : entities) {
+                if (!(e instanceof FunctionTags.Access hints) || hints.fabrolia$mayMatch(exact, tag)) return true;
+            }
+            return false;
+        }
+
         /** Vanilla {@code EntitySelector.findEntities} restricted to this pass (limit/sort-free selectors). */
         public List<Entity> select(EntitySelector selector, CommandSourceStack source)
+                throws CommandSyntaxException {
+            return select(selector, source, 0L);
+        }
+
+        List<Entity> select(EntitySelector selector, CommandSourceStack source, long requiredTag)
                 throws CommandSyntaxException {
             selector.checkPermissions(source);
             Vec3 pos = selector.position.apply(source.getPosition());
@@ -162,6 +183,8 @@ public abstract class FunctionPartition {
             }
             Predicate<Entity> predicate = selector.getPredicate(pos, box, source.enabledFeatures());
             for (Entity e : entities) {
+                if (requiredTag != 0 && e instanceof FunctionTags.Access hints
+                        && !hints.fabrolia$mayMatch(null, requiredTag)) continue;
                 if (e.isRemoved() || (worldLimited && e.level() != level)) continue;
                 if (selector.type.tryCast(e) == null) continue;
                 if (!stillOwned(e)) continue;
@@ -179,13 +202,20 @@ public abstract class FunctionPartition {
     public final Pass open(long passId, boolean acceptSame) {
         List<Entity> candidates = candidates();
         ArrayList<Entity> members = new ArrayList<>(candidates.size());
+        boolean orderedAlready = true;
+        long previous = Long.MIN_VALUE;
         for (Entity e : candidates) {
             FunctionPassMark.Claim c = claim(e, passId);
             if (c == FunctionPassMark.Claim.NEW || (acceptSame && c == FunctionPassMark.Claim.SAME)) {
                 members.add(e);
+                if (orderedAlready) {
+                    long number = visibleOrder(e);
+                    orderedAlready = number >= previous;
+                    previous = number;
+                }
             }
         }
-        ArrayList<Entity> ordered = inVanillaOrder(members);
+        ArrayList<Entity> ordered = orderedAlready ? members : inVanillaOrder(members);
         ArrayList<ServerPlayer> players = new ArrayList<>();
         for (Entity e : ordered) {
             if (e instanceof ServerPlayer p) players.add(p);
@@ -437,7 +467,8 @@ public abstract class FunctionPartition {
     private static boolean live(Entity e) {
         if (e.isRemoved()) return false;
         ParallelProcessor.TickGuard guard = (ParallelProcessor.TickGuard) e;
-        return !guard.fabrolia$tickLease().isArrivalPending() && !guard.fabrolia$isPortalPending();
+        return (!EntityTickLease.anyArrivalPending() || !guard.fabrolia$tickLease().isArrivalPending())
+                && !guard.fabrolia$isPortalPending();
     }
 
     static FunctionPartition mainSyncTree(Entity root, IslandRegistry.PIsland heldIsland) {
