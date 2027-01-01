@@ -9,6 +9,7 @@ import net.minecraft.network.protocol.ping.ServerboundPingRequestPacket;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.item.FishingRodItem;
+import net.minecraft.world.item.Items;
 import net.minecraft.world.level.ChunkPos;
 
 import java.util.Map;
@@ -78,10 +79,8 @@ public final class AsyncIslandPacketPolicy {
             Map.entry(ServerboundMovePlayerPacket.PosRot.class, I),
             Map.entry(ServerboundMovePlayerPacket.StatusOnly.class, I),
             Map.entry(ServerboundPlayerActionPacket.class, I),
-            // BlockItem.place must observe its setBlock synchronously before importing BE contents;
-            // neither clicked pos nor held item bounds multi-block/mod write footprints.
-            Map.entry(ServerboundUseItemOnPacket.class, M),
-            // Refined on the owner side by requiresMainInteraction before entering the handler.
+            // Both are refined on the owner side before entering the handler.
+            Map.entry(ServerboundUseItemOnPacket.class, I),
             Map.entry(ServerboundUseItemPacket.class, I),
 
             // Spectator/cross-world teleport can change spatial owner.
@@ -153,6 +152,8 @@ public final class AsyncIslandPacketPolicy {
     private AsyncIslandPacketPolicy() {}
 
     public static Lane classify(Packet<?> packet) {
+        // Disabling owner-side placement restores the original Main FIFO cut at ingress.
+        if (packet instanceof ServerboundUseItemOnPacket && IslandBlockUse.MAIN_ONLY) return M;
         return packet == null ? M : classifyType(packet.getClass());
     }
 
@@ -181,7 +182,14 @@ public final class AsyncIslandPacketPolicy {
             return leavesIsland(answer.x(), answer.z(), player, island);
         }
         if (MENU_PACKETS.contains(packet.getClass())) return PlayerRemoteState.remoteMenuOpen(player);
+        if (packet instanceof ServerboundUseItemOnPacket use) {
+            return !IslandBlockUse.local(use, player, island);
+        }
         if (packet instanceof ServerboundUseItemPacket use) {
+            if (!IslandBlockUse.MAIN_ONLY && AsyncIslandPlayerTicks.inPacketReplay(player)
+                    && player.getItemInHand(use.hand()).getItem() == Items.WATER_BUCKET) {
+                return !IslandBlockUse.localWater(player, island);
+            }
             return player.fishing != null && player.getItemInHand(use.hand()).getItem() instanceof FishingRodItem;
         }
         if (packet instanceof ServerboundInteractPacket interact) {

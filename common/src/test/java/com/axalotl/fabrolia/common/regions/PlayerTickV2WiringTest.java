@@ -165,6 +165,31 @@ class PlayerTickV2WiringTest {
     }
 
     @Test
+    void holdingShiftAndArmingTheWindowAreLocalButTheSecondReleaseCanSit() {
+        assertTrue(PlayerTickKnownModPoseState.localSneak(0, true));
+        assertTrue(PlayerTickKnownModPoseState.localSneak(5, false));
+        assertFalse(PlayerTickKnownModPoseState.localSneak(5, true));
+        assertFalse(PlayerTickKnownModPoseState.localSneak(2, true));
+        assertTrue(PlayerTickKnownModPoseState.localSneak(1, true));
+    }
+
+    @Test
+    void carpetCountdownMustAccountForInactiveActionsAndTheirLastTurn() {
+        assertTrue(PlayerTickKnownModEnvelope.localAction("ATTACK", 2, -1, false, false, 0));
+        assertFalse(PlayerTickKnownModEnvelope.localAction("ATTACK", 1, -1, false, false, 0));
+        assertFalse(PlayerTickKnownModEnvelope.localAction("ATTACK", 2, -1, true, false, 0));
+        assertFalse(PlayerTickKnownModEnvelope.localAction("USE", 2, -1, false, false, 2));
+        assertTrue(PlayerTickKnownModEnvelope.localAction("USE", 1, -1, false, true, 1));
+        assertFalse(PlayerTickKnownModEnvelope.localAction("USE", 1, -1, false, true, 0));
+        assertFalse(PlayerTickKnownModEnvelope.localAction("USE", 1, 1, false, true, 1));
+        assertFalse(PlayerTickKnownModEnvelope.localAction("JUMP", 1, 1, false, false, 0));
+        assertTrue(PlayerTickKnownModEnvelope.localAction("JUMP", 1, -1, false, false, 0));
+        assertTrue(PlayerTickKnownModEnvelope.localAction("DROP_STACK", 2, -1, false, false, 0));
+        assertFalse(PlayerTickKnownModEnvelope.localAction("DROP_STACK", 1, -1, false, false, 0));
+        assertFalse(PlayerTickKnownModEnvelope.localAction("NEW", 2, -1, false, false, 0));
+    }
+
+    @Test
     void freshFsitStandingPoseMayBeUnsentButActiveOrUnknownPosesFailClosed() {
         // Exact runtime shape from fsit 3.0.1-beta.2: PlayerMixin initialises the
         // current pose to STANDING, while ServerPlayerMixin leaves lastSentPose null
