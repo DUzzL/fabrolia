@@ -10,12 +10,21 @@ import net.minecraft.server.level.ServerPlayerGameMode;
 import net.minecraft.server.network.ServerGamePacketListenerImpl;
 import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.GameMasterBlockItem;
+import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.ButtonBlock;
+import net.minecraft.world.level.block.ComparatorBlock;
+import net.minecraft.world.level.block.DoorBlock;
+import net.minecraft.world.level.block.FenceGateBlock;
 import net.minecraft.world.level.block.GameMasterBlock;
+import net.minecraft.world.level.block.LeverBlock;
+import net.minecraft.world.level.block.NoteBlock;
+import net.minecraft.world.level.block.RepeaterBlock;
 import net.minecraft.world.level.block.SignBlock;
+import net.minecraft.world.level.block.TrapDoorBlock;
 
 /** The same ownership rule as breaking. Call vanilla, including its hooks, once on the chosen venue. */
 final class IslandBlockUse {
@@ -48,7 +57,10 @@ final class IslandBlockUse {
                 || player.connection.getClass() != ServerGamePacketListenerImpl.class
                 || player.gameMode.getClass() != ServerPlayerGameMode.class) return false;
         ItemStack stack = player.getItemInHand(packet.hand());
-        if (!placement(stack)) return false;
+        boolean placing = placement(stack);
+        if (!placing && !stack.isEmpty() && (stack.getItem().getClass() != Item.class
+                || stack.get(DataComponents.BLOCK_TRANSFORMER) != null
+                || !BuiltInRegistries.ITEM.getKey(stack.getItem()).getNamespace().equals("minecraft"))) return false;
         var level = player.level();
         RegionizedServer runtime = RegionScheduler.forLevel(level);
         if (runtime == null || island == null || island.retired || island.domainLevel() != level) return false;
@@ -59,7 +71,7 @@ final class IslandBlockUse {
         // piston push limit and dust range. Further updates use the same island halo as ticks.
         return !level.isOutsideBuildHeight(target)
                 && ownsFootprint(runtime, island, level.getChunkSource(), target)
-                && placeAgainst(level.getBlockState(clicked).getBlock(), player.isSecondaryUseActive())
+                && localClick(level.getBlockState(clicked).getBlock(), placing, player.isSecondaryUseActive())
                 && ordinary(level.getBlockState(target).getBlock());
     }
 
@@ -100,7 +112,11 @@ final class IslandBlockUse {
                 && BuiltInRegistries.BLOCK.getKey(block).getNamespace().equals("minecraft");
     }
 
-    static boolean placeAgainst(Block clicked, boolean secondaryUse) {
-        return ordinary(clicked) && (secondaryUse || PASSIVE.get(clicked.getClass()));
+    static boolean localClick(Block clicked, boolean placing, boolean secondaryUse) {
+        if (!ordinary(clicked)) return false;
+        if (placing && (secondaryUse || PASSIVE.get(clicked.getClass()))) return true;
+        return clicked instanceof LeverBlock || clicked instanceof ButtonBlock || clicked instanceof DoorBlock
+                || clicked instanceof TrapDoorBlock || clicked instanceof FenceGateBlock
+                || clicked instanceof RepeaterBlock || clicked instanceof ComparatorBlock || clicked instanceof NoteBlock;
     }
 }

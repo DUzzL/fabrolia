@@ -11,6 +11,7 @@ import net.minecraft.server.level.ServerChunkCache;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
+import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.chunk.LevelChunk;
 import org.junit.jupiter.api.BeforeAll;
@@ -49,14 +50,27 @@ class IslandBlockUseTest {
 
     @Test
     void aSecondaryUsePlacesAgainstTheMachineInsteadOfOpeningItsMenu() {
-        assertTrue(IslandBlockUse.placeAgainst(Blocks.STONE, false));
-        assertTrue(IslandBlockUse.placeAgainst(Blocks.OBSERVER, false));
-        assertFalse(IslandBlockUse.placeAgainst(Blocks.HOPPER, false));
-        assertFalse(IslandBlockUse.placeAgainst(Blocks.CHEST, false));
-        assertTrue(IslandBlockUse.placeAgainst(Blocks.HOPPER, true));
-        assertFalse(IslandBlockUse.placeAgainst(Blocks.OAK_SIGN, true));
-        assertFalse(IslandBlockUse.placeAgainst(Blocks.COMMAND_BLOCK, true));
-        assertFalse(IslandBlockUse.placeAgainst(Blocks.BED.red(), false));
+        assertTrue(IslandBlockUse.localClick(Blocks.STONE, true, false));
+        assertTrue(IslandBlockUse.localClick(Blocks.OBSERVER, true, false));
+        assertFalse(IslandBlockUse.localClick(Blocks.HOPPER, true, false));
+        assertFalse(IslandBlockUse.localClick(Blocks.CHEST, true, false));
+        assertTrue(IslandBlockUse.localClick(Blocks.HOPPER, true, true));
+        assertFalse(IslandBlockUse.localClick(Blocks.OAK_SIGN, true, true));
+        assertFalse(IslandBlockUse.localClick(Blocks.COMMAND_BLOCK, true, true));
+        assertFalse(IslandBlockUse.localClick(Blocks.BED.red(), true, false));
+    }
+
+    @Test
+    void controlsCanRunWithoutAPlacementButMenusAndBedsCannot() {
+        for (Block block : new Block[]{Blocks.LEVER, Blocks.STONE_BUTTON, Blocks.OAK_DOOR, Blocks.OAK_TRAPDOOR,
+                Blocks.OAK_FENCE_GATE, Blocks.REPEATER, Blocks.COMPARATOR, Blocks.NOTE_BLOCK}) {
+            assertTrue(IslandBlockUse.localClick(block, false, false), block.toString());
+        }
+        for (Block block : new Block[]{Blocks.HOPPER, Blocks.CHEST, Blocks.CRAFTING_TABLE, Blocks.BED.red(),
+                Blocks.COMMAND_BLOCK, Blocks.OAK_SIGN, Blocks.LECTERN}) {
+            assertFalse(IslandBlockUse.localClick(block, false, false), block.toString());
+            assertFalse(IslandBlockUse.localClick(block, false, true), block.toString());
+        }
     }
 
     @Test
