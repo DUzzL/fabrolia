@@ -9,7 +9,7 @@ import java.util.Map;
 
 /**
  * Fail-closed idle probes for known external player-tick injectors (Carpet, FSit) absent from the
- * common compile classpath; unknown or active state keeps the player on Main.
+ * common compile classpath; unknown or potentially non-local work keeps the player on Main.
  */
 final class PlayerTickKnownModEnvelope {
 
@@ -37,29 +37,29 @@ final class PlayerTickKnownModEnvelope {
             Method getActionPack = playerInterface.getMethod("getActionPack");
             Field actions = field(actionPackClass, "actions");
             Field currentBlock = field(actionPackClass, "currentBlock");
-            Field blockHitDelay = field(actionPackClass, "blockHitDelay");
-            Field hittingBlock = field(actionPackClass, "isHittingBlock");
-            Field blockDamage = field(actionPackClass, "curBlockDamageMP");
-            Field sneaking = field(actionPackClass, "sneaking");
-            Field sprinting = field(actionPackClass, "sprinting");
-            Field forward = field(actionPackClass, "forward");
-            Field strafing = field(actionPackClass, "strafing");
             Field itemUseCooldown = field(actionPackClass, "itemUseCooldown");
+            Class<?> actionClass = Class.forName(actionPackClass.getName() + "$Action", false, loader);
+            Field done = field(actionClass, "done");
+            Field next = field(actionClass, "next");
+            Field limit = field(actionClass, "limit");
+            Field continuous = field(actionClass, "isContinuous");
             return player -> {
                 if (!playerInterface.isInstance(player)) return true;
                 try {
                     Object pack = getActionPack.invoke(player);
-                    return pack != null
-                            && ((Map<?, ?>) actions.get(pack)).isEmpty()
-                            && currentBlock.get(pack) == null
-                            && blockHitDelay.getInt(pack) == 0
-                            && !hittingBlock.getBoolean(pack)
-                            && blockDamage.getFloat(pack) == 0.0F
-                            && !sneaking.getBoolean(pack)
-                            && !sprinting.getBoolean(pack)
-                            && forward.getFloat(pack) == 0.0F
-                            && strafing.getFloat(pack) == 0.0F
-                            && itemUseCooldown.getInt(pack) == 0;
+                    if (pack == null || pack.getClass() != actionPackClass) return false;
+                    // Without a vehicle, onUpdate's movement controls only write the player's input.
+                    // Mining state and cooldowns aren't consumed at all without their action.
+                    Map<?, ?> pending = (Map<?, ?>) actions.get(pack);
+                    if (pending.isEmpty()) return true;
+                    // A successful attack may retry USE in the same turn. Don't predict combinations.
+                    if (pending.size() != 1) return false;
+                    var entry = pending.entrySet().iterator().next();
+                    Object action = entry.getValue();
+                    if (action.getClass() != actionClass) return false;
+                    return done.getBoolean(action) || localAction(((Enum<?>) entry.getKey()).name(),
+                            next.getInt(action), limit.getInt(action), currentBlock.get(pack) != null,
+                            continuous.getBoolean(action), itemUseCooldown.getInt(pack));
                 } catch (ReflectiveOperationException | RuntimeException failure) {
                     return false;
                 }
@@ -69,6 +69,19 @@ final class PlayerTickKnownModEnvelope {
         } catch (ReflectiveOperationException | LinkageError | RuntimeException incompatible) {
             return player -> false;
         }
+    }
+
+    /** Action.tick decrements next first. Even a waiting action can run inactiveTick. */
+    static boolean localAction(String type, int next, int limit, boolean mining, boolean continuous, int cooldown) {
+        return switch (type) {
+            case "ATTACK" -> next > 1 && !mining; // inactiveTick aborts a pending block break
+            case "DROP_ITEM", "DROP_STACK", "SWAP_HANDS" -> next > 1;
+            case "JUMP" -> next > 1 || limit != 1; // only a one-shot can fire the elytra event
+            // Inactive use can release an item (even one just started by packet replay). Only
+            // uninterrupted use on cooldown does nothing but decrement the player's own timer.
+            case "USE" -> next == 1 && continuous && limit == -1 && cooldown > 0;
+            default -> false;
+        };
     }
 
     private static Probe fsitProbe() {
@@ -87,9 +100,8 @@ final class PlayerTickKnownModEnvelope {
                 try {
                     return PlayerTickKnownModPoseState.idle(
                                     getPose.invoke(player), lastSentPose.get(player))
-                            && sneakTrigger.getInt(player) == 0
-                            && !lastShift.getBoolean(player)
-                            && !player.isShiftKeyDown()
+                            && PlayerTickKnownModPoseState.localSneak(
+                                    sneakTrigger.getInt(player), lastShift.getBoolean(player))
                             && attached.get(player) == null
                             && pendingRider.get(player) == null;
                 } catch (ReflectiveOperationException | RuntimeException failure) {
@@ -134,6 +146,12 @@ final class PlayerTickKnownModPoseState {
     static boolean idle(Object currentPose, Object lastSentPose) {
         return enumName(currentPose).equals("STANDING")
                 && (lastSentPose == null || enumName(lastSentPose).equals("STANDING"));
+    }
+
+    // sneakWindow decrements the timer before testing it. Only a second release can
+    // start a pose. Don't predict the current input: packet replay can still change it.
+    static boolean localSneak(int window, boolean previouslyDown) {
+        return !previouslyDown || window <= 1;
     }
 
     private static String enumName(Object value) {
