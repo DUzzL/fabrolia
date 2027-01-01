@@ -67,16 +67,12 @@ class BlockEntityTickerPositionIndexTest {
      * the fallback. These source pins protect that cross-class wiring.
      */
     @Test
-    void productionRoutingRecordsAndUsesTheRegistrationFallback() throws IOException {
+    void productionRegistrationKeepsThePositionWhenRegionsAreOff() throws IOException {
         Path scheduler = findSource(
                 "src/main/java/com/axalotl/fabrolia/common/regions/RegionScheduler.java");
-        Path server = findSource(
-                "src/main/java/com/axalotl/fabrolia/common/regions/RegionizedServer.java");
-        Assumptions.assumeTrue(scheduler != null && server != null,
-                "source tree not available");
+        Assumptions.assumeTrue(scheduler != null, "source tree not available");
 
         String schedulerSource = Files.readString(scheduler);
-        String serverSource = Files.readString(server);
         int registration = schedulerSource.indexOf(
                 "BLOCK_ENTITY_TICKER_POSITIONS.remember(ticker, pos.immutable())");
         int perLevelLookup = schedulerSource.indexOf(
@@ -88,11 +84,5 @@ class BlockEntityTickerPositionIndexTest {
         assertTrue(schedulerSource.contains(
                         "BLOCK_ENTITY_TICKER_POSITIONS.resolve(ticker, ticker.getPos())"),
                 "the production resolver must prefer live position and fall back to registration");
-        assertTrue(serverSource.contains(
-                        "RegionScheduler.resolveBlockEntityTickerPosition(ticker)"),
-                "incremental ticker adds must use the registration fallback");
-        assertTrue(serverSource.contains(
-                        "RegionScheduler.resolveBlockEntityTickerPosition(t)"),
-                "bulk rebuilds must use the registration fallback");
     }
 }

@@ -503,6 +503,7 @@ public final class IslandRegistry {
 
         /** Persistent entity trackers whose sendChanges clock is this island's L. */
         public final Set<IslandTrackedEntityAccess> pendingEntityUpdates = new ConcurrentIdentitySet<>();
+        MainTrackerSkip.Basis mainTrackerBasis;
 
         /** Serial lane for ItemEntity ticks here; avoids A->B / B->A monitor deadlock during item merges.
          *  Islands are farther apart than merge reach, so each may have its own lane. */

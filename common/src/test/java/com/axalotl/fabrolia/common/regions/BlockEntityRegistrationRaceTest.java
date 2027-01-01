@@ -5,6 +5,8 @@ import net.minecraft.core.Direction;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.ServerTickRateManager;
 import net.minecraft.server.dedicated.DedicatedServer;
+import net.minecraft.server.level.ChunkLevel;
+import net.minecraft.server.level.FullChunkStatus;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.ChunkPos;
@@ -13,6 +15,7 @@ import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.entity.TickingBlockEntity;
 import net.minecraft.world.level.block.piston.PistonMovingBlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.phys.AABB;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -177,12 +180,13 @@ class BlockEntityRegistrationRaceTest {
                 f.register(tickers[i]);
             }
             IslandBlockEntityTicks.preUnitMaintenance(f.level, f.runtime);
-            ArrayList<BlockEntityTickerList> captured = new ArrayList<>(f.runtime.beCells.values());
+            var captured = new ArrayList<BlockEntityTickerList>();
+            var gates = IslandBlockEntityTicks.ChunkTickGate.forLevel(f.level);
+            IslandBlockEntityTicks.collectUnitLists(f.runtime, new long[]{0L, 1L}, captured);
             sleeping.sleeping = true;
             removed.removed = true;
             java.util.Queue<TickingBlockEntity> dead = new java.util.ArrayDeque<>();
-            var gates = IslandBlockEntityTicks.ChunkTickGate.forLevel(f.level);
-            IslandBlockEntityTicks.tickMerged(f.runtime, captured, dead, gates, null);
+            IslandBlockEntityTicks.tickMerged(f.runtime, captured, dead, gates);
             assertEquals(java.util.List.of(0, 3), order);
             assertEquals(java.util.List.of(removed), new ArrayList<>(dead));
 
@@ -193,20 +197,21 @@ class BlockEntityRegistrationRaceTest {
             sleeping.sleeping = false; // same registered wrapper, rebound to its live ticker
             order.clear();
             gates = IslandBlockEntityTicks.ChunkTickGate.forLevel(f.level);
-            IslandBlockEntityTicks.tickMerged(f.runtime, captured, dead, gates, null);
+            IslandBlockEntityTicks.tickMerged(f.runtime, captured, dead, gates);
             assertEquals(java.util.List.of(0, 1, 3), order);
             order.clear();
             // The pass snapshot gates by the ticker's CHUNK: (65,64,1) and
             // (66,64,1) share chunk (4,0); only that chunk leaves block-ticking.
             f.level.blockTicking = chunkKey -> chunkKey != net.minecraft.world.level.ChunkPos.pack(4, 0);
             IslandBlockEntityTicks.tickMerged(f.runtime, captured, dead,
-                    IslandBlockEntityTicks.ChunkTickGate.forLevel(f.level), null);
+                    IslandBlockEntityTicks.ChunkTickGate.forLevel(f.level));
             assertEquals(java.util.List.of(0), order,
                     "a non-block-ticking chunk skips exactly its own tickers");
             f.level.blockTicking = null;
             order.clear();
-            IslandBlockEntityTicks.tickMerged(f.runtime,
-                    new ArrayList<>(f.runtime.beCells.values()), dead, gates, null);
+            captured.clear();
+            IslandBlockEntityTicks.collectUnitLists(f.runtime, new long[]{0L, 1L}, captured);
+            IslandBlockEntityTicks.tickMerged(f.runtime, captured, dead, gates);
             assertEquals(java.util.List.of(0, 1, 3), order);
         }
     }
@@ -234,11 +239,292 @@ class BlockEntityRegistrationRaceTest {
             f.runtime.drainPendingBeAdds();
             sleeper.sleeping = false;
             IslandBlockEntityTicks.tickMerged(f.runtime,
-                    java.util.List.of(f.runtime.beCells.get(Long.MIN_VALUE)),
+                    java.util.List.of(f.runtime.beCells.get(Long.MIN_VALUE).positionless()),
                     new java.util.ArrayDeque<>(),
-                    IslandBlockEntityTicks.ChunkTickGate.forLevel(f.level), null);
+                    IslandBlockEntityTicks.ChunkTickGate.forLevel(f.level));
             assertEquals(1, sleeper.ticks, "the unresolved registration must survive for Main");
         }
+    }
+
+    @Test
+    void inactiveChunkHasOneGateReadAndNoTickerReadsEvenWithThousandsOfWrappers() throws Exception {
+        try (Fixture f = new Fixture()) {
+            int[] gateReads = {0};
+            int[] tickerReads = {0};
+            int[] usefulTicks = {0};
+            f.level.blockTicking = key -> {
+                gateReads[0]++;
+                return key == 0;
+            };
+            f.register(new AnchoredTicker(new BlockPos(1, 64, 1), f.level.lock, usefulTicks));
+            for (int i = 0; i < 4096; i++) {
+                f.register(new AnchoredTicker(new BlockPos(16 + (i & 15), i >> 8, (i >> 4) & 15),
+                        f.level.lock, tickerReads) {
+                    @Override public boolean isRemoved() {
+                        tickerReads[0]++;
+                        return super.isRemoved();
+                    }
+                });
+            }
+            IslandBlockEntityTicks.preUnitMaintenance(f.level, f.runtime);
+            IslandBlockEntityTicks.tickIslandCells(f.level, f.runtime, f.island);
+            // A cold reconstruction owes one disposal probe for wrappers removed before the scheduler started.
+            gateReads[0] = tickerReads[0] = usefulTicks[0] = 0;
+            IslandBlockEntityTicks.tickIslandCells(f.level, f.runtime, f.island);
+            assertEquals(2, gateReads[0], "one read per indexed chunk; no second read for admitted wrappers");
+            assertEquals(0, tickerReads[0], "inactive wrappers must not enter the merge or even be probed");
+            assertEquals(1, usefulTicks[0]);
+        }
+    }
+
+    @Test
+    void selectedChunksKeepTheEnteredGateAndOrderWhileTickersChange() throws Exception {
+        try (Fixture f = new Fixture()) {
+            List<Integer> order = new ArrayList<>();
+            int[] ignored = {0};
+            var first = new AnchoredTicker(new BlockPos(1, 64, 1), f.level.lock, ignored);
+            var removed = new AnchoredTicker(new BlockPos(17, 64, 1), f.level.lock, ignored);
+            var sleeping = new AnchoredTicker(new BlockPos(33, 64, 1), f.level.lock, ignored);
+            var last = new AnchoredTicker(new BlockPos(2, 64, 1), f.level.lock, ignored);
+            var added = new AnchoredTicker(new BlockPos(18, 64, 1), f.level.lock, ignored);
+            first.body = () -> {
+                order.add(1);
+                f.level.blockTicking = key -> key == 0;
+                removed.removed = true;
+                sleeping.sleeping = false;
+                f.register(added);
+            };
+            removed.body = () -> order.add(2);
+            sleeping.body = () -> order.add(3);
+            last.body = () -> order.add(4);
+            added.body = () -> order.add(5);
+            for (var ticker : List.of(first, removed, sleeping, last)) f.register(ticker);
+            sleeping.sleeping = true;
+            IslandBlockEntityTicks.preUnitMaintenance(f.level, f.runtime);
+            IslandBlockEntityTicks.tickIslandCells(f.level, f.runtime, f.island);
+            assertEquals(List.of(1, 3, 4), order,
+                    "a wake uses its entered chunk gate; a removed ticker is skipped and an add waits");
+            assertSame(removed, f.runtime.unitRemovedBes.poll());
+            first.body = () -> order.add(1);
+            IslandBlockEntityTicks.preUnitMaintenance(f.level, f.runtime);
+            IslandBlockEntityTicks.tickIslandCells(f.level, f.runtime, f.island);
+            assertEquals(List.of(1, 3, 4, 1, 4), order, "only the next pass sees the stopped chunks");
+            f.level.blockTicking = null;
+            IslandBlockEntityTicks.tickIslandCells(f.level, f.runtime, f.island);
+            assertEquals(List.of(1, 3, 4, 1, 4, 1, 3, 4, 5), order);
+        }
+    }
+
+    @Test
+    void inactiveChunkRetainsLiveWrappersAndShipsDeadOnesToMainSweep() throws Exception {
+        try (Fixture f = new Fixture(); var active = enableTopology(f)) {
+            f.runtime.asyncActive = true;
+            int[] ticks = {0};
+            Region extra = f.runtime.regionizer().regionForChunk(ChunkPos.pack(4, 0));
+            extra.domain = f.island.domain;
+            f.island.cells.add(extra.gridKey);
+            var dead = new AnchoredTicker(new BlockPos(65, 64, 1), f.level.lock, ticks) {
+                @Override public BlockPos getPos() { return removed ? BlockPos.ZERO : super.getPos(); }
+            };
+            var live = new AnchoredTicker(new BlockPos(1, 64, 1), f.level.lock, ticks);
+            f.register(dead);
+            f.register(live);
+            dead.removed = true;
+            IslandBlockEntityTicks.notePotentialRemoval(f.level, dead.fabrolia$tickerChunk());
+            IslandBlockEntityTicks.preUnitMaintenance(f.level, f.runtime);
+            f.level.blockTicking = key -> false;
+            IslandBlockEntityTicks.tickIslandCells(f.level, f.runtime, f.island);
+            assertTrue(IslandBlockEntityTicks.tickPartitioned(f.level));
+            assertEquals(List.of(live), f.level.blockEntityTickers);
+            assertEquals(0, ticks[0]);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void inactiveRemovalObservesRevivalInRegistrationOrder(boolean revivesBeforeVisit) throws Exception {
+        try (Fixture f = new Fixture(); var active = enableTopology(f)) {
+            int[] reviveTicks = {0};
+            int[] targetTicks = {0};
+            var reviver = new AnchoredTicker(new BlockPos(1, 64, 1), f.level.lock, reviveTicks);
+            var target = new AnchoredTicker(new BlockPos(17, 64, 1), f.level.lock, targetTicks);
+            reviver.body = () -> target.removed = false;
+            for (var ticker : revivesBeforeVisit ? List.of(reviver, target) : List.of(target, reviver)) {
+                f.register(ticker);
+            }
+            IslandBlockEntityTicks.preUnitMaintenance(f.level, f.runtime);
+            f.level.blockTicking = chunk -> chunk == 0L;
+            target.removed = true;
+            IslandBlockEntityTicks.notePotentialRemoval(f.level, target.fabrolia$tickerChunk());
+
+            IslandBlockEntityTicks.tickIslandCells(f.level, f.runtime, f.island);
+            assertTrue(IslandBlockEntityTicks.tickPartitioned(f.level));
+            assertEquals(revivesBeforeVisit ? List.of(reviver, target) : List.of(reviver), f.level.blockEntityTickers);
+            assertEquals(0, targetTicks[0], "an inactive ticker must never run its body");
+
+            f.level.blockTicking = null;
+            IslandBlockEntityTicks.tickIslandCells(f.level, f.runtime, f.island);
+            assertEquals(revivesBeforeVisit ? 1 : 0, targetTicks[0]);
+        }
+    }
+
+    @Test
+    void removedIslandRegistrationCannotResurfaceAfterAnInactiveChunkFold() throws Exception {
+        try (Fixture f = new Fixture(); var active = enableTopology(f)) {
+            int[] ticks = {0};
+            var original = new AnchoredTicker(new BlockPos(17, 64, 1), f.level.lock, ticks);
+            var fresh = new AnchoredTicker(new BlockPos(18, 64, 1), f.level.lock, ticks);
+            f.level.blockTicking = key -> false;
+            f.register(original);
+            IslandBlockEntityTicks.preUnitMaintenance(f.level, f.runtime);
+
+            f.registerOnWorker(f.island, fresh);
+            fresh.removed = true;
+            IslandBlockEntityTicks.notePotentialRemoval(f.level, fresh.fabrolia$tickerChunk());
+            IslandBlockEntityTicks.tickIslandCells(f.level, f.runtime, f.island);
+            assertTrue(IslandBlockEntityTicks.tickPartitioned(f.level));
+            assertEquals(List.of(original), f.level.blockEntityTickers);
+            assertEquals(0, ticks[0]);
+        }
+    }
+
+    @Test
+    void aRemovalBeforeTheSchedulerStartsIsPrunedEvenIfTheChunkNeverTicks() throws Exception {
+        try (Fixture f = new Fixture()) {
+            int[] ticks = {0};
+            var ticker = new AnchoredTicker(new BlockPos(17, 64, 1), f.level.lock, ticks);
+            f.runtimes.remove(f.level);
+            f.register(ticker);
+            ticker.removed = true;
+            IslandBlockEntityTicks.notePotentialRemoval(f.level, ticker.fabrolia$tickerChunk());
+            f.runtimes.put(f.level, f.runtime);
+            try (var active = enableTopology(f)) {
+                f.level.blockTicking = key -> false;
+                IslandBlockEntityTicks.preUnitMaintenance(f.level, f.runtime);
+                IslandBlockEntityTicks.tickIslandCells(f.level, f.runtime, f.island);
+                assertTrue(IslandBlockEntityTicks.tickPartitioned(f.level));
+                assertTrue(f.level.blockEntityTickers.isEmpty());
+                assertEquals(0, ticks[0]);
+            }
+        }
+    }
+
+    @Test
+    void duplicateRegistrationRetainsItsPlaceAcrossChunkSequences() throws Exception {
+        try (Fixture f = new Fixture()) {
+            List<String> order = new ArrayList<>();
+            var repeated = new CounterTicker(new BlockPos(1, 64, 1), f.level.lock);
+            var between = new AnchoredTicker(new BlockPos(17, 64, 1), f.level.lock, new int[1]);
+            var last = new CounterTicker(new BlockPos(2, 64, 1), f.level.lock);
+            repeated.body = () -> order.add("A");
+            between.body = () -> order.add("B");
+            last.body = () -> order.add("C");
+            f.register(repeated);
+            f.register(between);
+            f.register(repeated);
+            f.register(last);
+            IslandBlockEntityTicks.preUnitMaintenance(f.level, f.runtime);
+            IslandBlockEntityTicks.tickIslandCells(f.level, f.runtime, f.island);
+            assertEquals(List.of("A", "B", "A", "C"), order);
+            order.clear();
+            f.runtime.beCellsValid = false;
+            IslandBlockEntityTicks.preUnitMaintenance(f.level, f.runtime);
+            IslandBlockEntityTicks.tickIslandCells(f.level, f.runtime, f.island);
+            assertEquals(List.of("A", "B", "A", "C"), order);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void aForeignRebindUsesTheNewPositionAtTheRegistrationsOriginalPlace(boolean startsTicking) throws Exception {
+        try (Fixture f = new Fixture(); var active = enableTopology(f)) {
+            int[] ignored = {0};
+            List<String> order = new ArrayList<>();
+            BlockPos oldPos = new BlockPos(17, 64, 1);
+            BlockPos newPos = new BlockPos(33, 64, 1);
+            BlockPos[] delegate = {oldPos};
+            var first = new AnchoredTicker(new BlockPos(1, 64, 1), f.level.lock, ignored);
+            var rebound = new AnchoredTicker(oldPos, f.level.lock, ignored) {
+                @Override public BlockPos getPos() { return delegate[0]; }
+            };
+            var last = new AnchoredTicker(new BlockPos(2, 64, 1), f.level.lock, ignored);
+            first.body = () -> {
+                order.add("first");
+                delegate[0] = newPos;
+                IslandBlockEntityTicks.useLiveTickerPositions(f.level);
+            };
+            rebound.body = () -> order.add("rebound");
+            last.body = () -> order.add("last");
+            long secondTicking = ChunkPos.pack(startsTicking ? oldPos : newPos);
+            f.level.blockTicking = key -> key == 0 || key == secondTicking;
+            for (var ticker : List.of(first, rebound, last)) f.register(ticker);
+            IslandBlockEntityTicks.preUnitMaintenance(f.level, f.runtime);
+            IslandBlockEntityTicks.tickIslandCells(f.level, f.runtime, f.island);
+            assertEquals(startsTicking ? List.of("first", "last") : List.of("first", "rebound", "last"), order);
+        }
+    }
+
+    @Test
+    void retainedLowTicketChunkResumesItsOriginalTickerAndOnlyUnticketingRemovesIt() throws Exception {
+        try (Fixture f = new Fixture(); var active = enableTopology(f)) {
+            long chunk = ChunkPos.pack(4, 0);
+            LevelChunk retained = TestUnsafe.allocate(LevelChunk.class);
+            int unticketed = ChunkLevel.MAX_LEVEL + 1;
+            int lowTicket = ChunkLevel.byStatus(FullChunkStatus.FULL) + 1;
+            int ticking = ChunkLevel.byStatus(FullChunkStatus.BLOCK_TICKING);
+            var levels = new CompletedChunkLevels.Builder((byte) unticketed);
+            int[] ticks = {0};
+            int[] probes = {0};
+            var ticker = new AnchoredTicker(new BlockPos(65, 64, 1), f.level.lock, ticks) {
+                @Override public boolean isRemoved() {
+                    probes[0]++;
+                    return super.isRemoved();
+                }
+            };
+
+            setBlockTickingLevel(f, levels, chunk, ticking);
+            f.runtime.onChunkFullTransition(chunk, true, retained);
+            f.runtime.rebuildIslandsIfDirty();
+            f.register(ticker);
+            IslandBlockEntityTicks.preUnitMaintenance(f.level, f.runtime);
+            IslandBlockEntityTicks.tickIslandCells(f.level, f.runtime, f.runtime.islandOwnerOfChunk(chunk));
+            assertEquals(1, ticks[0]);
+            int activeProbes = probes[0];
+
+            // A lower ticket keeps the same loaded LevelChunk and ticker, but takes it out of the FULL topology.
+            setBlockTickingLevel(f, levels, chunk, lowTicket);
+            f.runtime.onChunkFullTransition(chunk, false, retained);
+            f.level.gameTime += 128;
+            f.runtime.rebuildIslandsIfDirty();
+            assertNull(f.runtime.islandOwnerOfChunk(chunk));
+            assertTrue(IslandBlockEntityTicks.tickPartitioned(f.level));
+            assertEquals(activeProbes, probes[0], "Main must not visit below-FULL tickers");
+            assertEquals(1, ticks[0]);
+            assertEquals(List.of(ticker), f.level.blockEntityTickers);
+
+            setBlockTickingLevel(f, levels, chunk, ticking);
+            f.runtime.onChunkFullTransition(chunk, true, retained);
+            f.runtime.rebuildIslandsIfDirty();
+            IslandBlockEntityTicks.tickIslandCells(f.level, f.runtime, f.runtime.islandOwnerOfChunk(chunk));
+            assertEquals(2, ticks[0], "returning to FULL must not need a second registration");
+
+            setBlockTickingLevel(f, levels, chunk, unticketed);
+            f.runtime.onChunkFullTransition(chunk, false, retained);
+            ticker.removed = true;
+            IslandBlockEntityTicks.notePotentialRemoval(f.level, chunk);
+            f.level.gameTime += 128;
+            f.runtime.rebuildIslandsIfDirty();
+            assertNull(f.runtime.islandOwnerOfChunk(chunk));
+            assertTrue(IslandBlockEntityTicks.tickPartitioned(f.level));
+            assertTrue(f.level.blockEntityTickers.isEmpty(), "a genuine unload must still discard the wrapper");
+            assertEquals(2, ticks[0]);
+        }
+    }
+
+    private static void setBlockTickingLevel(Fixture f, CompletedChunkLevels.Builder levels, long chunk, int level) {
+        levels.set(chunk, (byte) level);
+        var snapshot = levels.publish();
+        f.level.blockTicking = position -> ChunkLevel.isBlockTicking(snapshot.get(position));
     }
 
     @ParameterizedTest
@@ -580,6 +866,15 @@ class BlockEntityRegistrationRaceTest {
             return sleeping ? null : pos;
         }
         @Override public String getType() { return "test:registry"; }
+    }
+
+    private static class AnchoredTicker extends CounterTicker implements BlockEntityTickerChunk {
+        AnchoredTicker(BlockPos pos, Object registryLock, int[] ticks) {
+            super(pos, registryLock);
+            body = () -> ticks[0]++;
+        }
+
+        @Override public long fabrolia$tickerChunk() { return ChunkPos.pack(pos); }
     }
 
     private static final class TestLevel extends TickDomainsProductionPathTest.TestLevel

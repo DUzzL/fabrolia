@@ -1,5 +1,6 @@
 package com.axalotl.fabrolia.common.regions;
 
+import com.axalotl.fabrolia.common.regions.BlockEntityTickerList.Admission;
 import it.unimi.dsi.fastutil.longs.LongIterator;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import net.minecraft.core.BlockPos;
@@ -11,10 +12,8 @@ import net.minecraft.world.level.block.entity.TickingBlockEntity;
 
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collections;
-import java.util.HashSet;
-import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -45,28 +44,36 @@ public final class IslandBlockEntityTicks {
         private final ServerLevel timeLevel;
         /** Pass game time for Lithium's wrapper tick time ({@link LithiumBlockEntityTickTime}). */
         private long passTime;
+        final boolean preselectChunks;
 
-        private ChunkTickGate(LongPredicate blockTicking, ServerLevel timeLevel, long passTime) {
+        private ChunkTickGate(LongPredicate blockTicking, ServerLevel timeLevel, long passTime,
+                              boolean preselectChunks) {
             this.blockTicking = blockTicking;
             this.timeLevel = timeLevel;
             this.passTime = passTime;
+            this.preselectChunks = preselectChunks;
         }
 
         /** Gate without a pass time: no Lithium tick time is written (tests). */
         static ChunkTickGate forLevel(ServerLevel level) {
             return new ChunkTickGate(((BlockTickingPassAccess) level).fabrolia$blockTickingPass(), null,
-                    LithiumBlockEntityTickTime.NONE);
+                    LithiumBlockEntityTickTime.NONE, true);
         }
 
         /** Gate whose pass time is {@code level.getGameTime()} on the pass's own thread, read lazily. */
-        static ChunkTickGate forLevelOwnClock(ServerLevel level) {
+        static ChunkTickGate forLevelOwnClock(ServerLevel level, boolean preselectChunks) {
             return new ChunkTickGate(((BlockTickingPassAccess) level).fabrolia$blockTickingPass(), level,
-                    LithiumBlockEntityTickTime.NONE);
+                    LithiumBlockEntityTickTime.NONE, preselectChunks);
+        }
+
+        ChunkTickGate fork() {
+            return new ChunkTickGate(blockTicking, timeLevel, timeLevel == null ? passTime
+                    : LithiumBlockEntityTickTime.NONE, preselectChunks);
         }
 
         /** Tests: gate with fixed predicate and pass time, without a level. */
         static ChunkTickGate forTest(LongPredicate blockTicking, long passTime) {
-            return new ChunkTickGate(blockTicking, null, passTime);
+            return new ChunkTickGate(blockTicking, null, passTime, true);
         }
 
         long passTime() {
@@ -84,6 +91,20 @@ public final class IslandBlockEntityTicks {
 
     private static Object registryLock(Level level) {
         return ((BlockEntityTickerAccess) level).fabrolia$blockEntityTickerLock();
+    }
+
+    /** Dead or possibly dead wrappers bypass the chunk admission gate on their owner's next pass. */
+    public static void notePotentialRemoval(Level level, long chunk) {
+        if (!(level instanceof ServerLevel sl)) return;
+        RegionizedServer rs = RegionScheduler.forLevel(sl);
+        if (rs != null) rs.dirtyBeChunks.put(chunk, Boolean.TRUE);
+    }
+
+    /** A rebinding that cannot prove the registered chunk keeps the live-position pass. */
+    public static void useLiveTickerPositions(Level level) {
+        if (!(level instanceof ServerLevel sl)) return;
+        RegionizedServer rs = RegionScheduler.forLevel(sl);
+        if (rs != null) rs.beChunkSkipping = false;
     }
 
     /** Registration and its derived-index receipt share one lock transaction. */
@@ -164,6 +185,7 @@ public final class IslandBlockEntityTicks {
             } else {
                 rs.drainPendingBeAdds();
             }
+            rs.pruneAbsentDirtyBeChunks();
         }
     }
 
@@ -186,29 +208,27 @@ public final class IslandBlockEntityTicks {
         System.arraycopy(owned, 0, keys, 0, owned.length);
         System.arraycopy(halo, 0, keys, owned.length, halo.length);
         Arrays.sort(keys);
-        final ChunkTickGate tickable = ChunkTickGate.forLevelOwnClock(level);
+        final ChunkTickGate tickable = ChunkTickGate.forLevelOwnClock(level, rs.beChunkSkipping);
         // Main may already have folded a fresh registration. Visit indexed wrappers in their original
         // order with all the other cells, and run only registrations missing from this pass at the tail.
         island.foldPendingUnitBes();
         var pendingTail = island.carryBes;
-        Set<TickingBlockEntity> unindexed = pendingTail.isEmpty()
-                ? null : Collections.newSetFromMap(new IdentityHashMap<>());
-        for (var receipt : pendingTail) unindexed.add(receipt.ticker());
         ArrayList<BlockEntityTickerList> unitLists = new ArrayList<>(keys.length);
-        if (unindexed == null || keys.length == 1) {
+        if (pendingTail.isEmpty()) {
             collectUnitLists(rs, keys, unitLists);
         } else {
-            // A fold between two cell reads could expose the later ticker but leave the earlier one at the tail.
+            // Fold and list capture share one cut, including chunks excluded from this tick's merge.
             synchronized (registryLock(level)) {
+                pendingTail.removeIf(p -> rs.beRegistrationFolded(p));
                 collectUnitLists(rs, keys, unitLists);
             }
         }
-        tickMerged(rs, unitLists, rs.unitRemovedBes, tickable, unindexed);
-        if (unindexed != null) {
-            pendingTail.removeIf(p -> !unindexed.remove(p.ticker()) || p.ticker().isRemoved()
-                    || rs.islandOwnerOfCell(p.cellKey()) != island);
-            for (var receipt : pendingTail) tickOne(receipt.ticker(), rs.unitRemovedBes, tickable, null);
-            pendingTail.removeIf(p -> p.ticker().isRemoved());
+        tickMerged(rs, unitLists, rs.unitRemovedBes, tickable);
+        if (!pendingTail.isEmpty()) {
+            pendingTail.removeIf(p -> rs.islandOwnerOfCell(p.cellKey()) != island
+                    || queueRemoval(p.ticker(), rs.unitRemovedBes));
+            for (var receipt : pendingTail) tickOne(receipt.ticker(), rs.unitRemovedBes, tickable, false);
+            pendingTail.removeIf(p -> queueRemoval(p.ticker(), rs.unitRemovedBes));
         }
     }
 
@@ -232,19 +252,20 @@ public final class IslandBlockEntityTicks {
         setTickingBlockEntities(level, true);
         try {
             preUnitMaintenance(sl, rs);
+            final ChunkTickGate tickable = ChunkTickGate.forLevelOwnClock(sl, rs.beChunkSkipping);
 
-            int islandCount = rs.islands().size();
+            int islandCount = rs.asyncActive ? 0 : rs.islands().size();
             @SuppressWarnings("unchecked")
             ArrayList<BlockEntityTickerList>[] perIsland = new ArrayList[islandCount];
             int[] perIslandSize = new int[islandCount];
             ArrayList<BlockEntityTickerList> isolatedCells = null;
             final ConcurrentLinkedQueue<TickingBlockEntity> removed = new ConcurrentLinkedQueue<>();
-            BlockEntityTickerList posless = null;
+            BlockEntityTickerCell posless = null;
             var cells = rs.beCells;
             long[] cellKeys = cells.keySet().toLongArray();
             Arrays.sort(cellKeys);
             for (long cellKey : cellKeys) {
-                BlockEntityTickerList cell = cells.get(cellKey);
+                BlockEntityTickerCell cell = cells.get(cellKey);
                 if (cell == null || cell.isEmpty()) continue;
                 if (cellKey == Long.MIN_VALUE) {
                     posless = cell;
@@ -258,19 +279,19 @@ public final class IslandBlockEntityTicks {
                         continue;
                     }
                 }
-                int island = rs.islandForCell(cellKey);
+                int island = islandCount == 0 ? -1 : rs.islandForCell(cellKey);
                 if (island >= 0 && island < islandCount) {
                     ArrayList<BlockEntityTickerList> lists = perIsland[island];
                     if (lists == null) {
                         perIsland[island] = lists = new ArrayList<>(4);
                     }
-                    lists.add(cell);
+                    cell.collect(lists);
                     perIslandSize[island] += cell.size();
                 } else {
                     if (isolatedCells == null) {
                         isolatedCells = new ArrayList<>(4);
                     }
-                    isolatedCells.add(cell);
+                    cell.collect(isolatedCells);
                 }
             }
             ArrayList<Slice> slices = new ArrayList<>(islandCount);
@@ -281,11 +302,9 @@ public final class IslandBlockEntityTicks {
             }
             if (slices.isEmpty()) {
                 if (isolatedCells != null) {
-                    tickCells(sl, rs, isolatedCells, removed);
+                    tickMerged(rs, isolatedCells, removed, tickable);
                 }
-                if (posless != null) {
-                    tickSlice(posless, removed, ChunkTickGate.forLevelOwnClock(sl));
-                }
+                tickPositionless(posless, removed, tickable);
                 sweepRemoved(level, rs, removed);
                 return true;
             }
@@ -324,7 +343,7 @@ public final class IslandBlockEntityTicks {
                 int idx;
                 while ((idx = gate.claimSlice()) >= 0) {
                     try {
-                        tickCells(sl, rs, slices.get(idx).cells(), removed);
+                        tickMerged(rs, slices.get(idx).cells(), removed, tickable.fork());
                         RegionScheduler.throwWorkerFailureIfAny();
                     } catch (Throwable th) {
                         Throwable winner = gate.failAndSelect(th);
@@ -352,7 +371,7 @@ public final class IslandBlockEntityTicks {
             }
             if (isolatedFinal != null && gate.claimMainLane()) {
                 try {
-                    tickCells(sl, rs, isolatedFinal, removed);
+                    tickMerged(rs, isolatedFinal, removed, tickable.fork());
                     RegionScheduler.throwWorkerFailureIfAny();
                 } catch (Throwable th) {
                     gate.failAndSelect(th);
@@ -382,9 +401,7 @@ public final class IslandBlockEntityTicks {
             if (failure != null) {
                 FailStops.rethrow(failure);
             }
-            if (posless != null) {
-                tickSlice(posless, removed, ChunkTickGate.forLevelOwnClock(sl));
-            }
+            tickPositionless(posless, removed, tickable);
             sweepRemoved(level, rs, removed);
             return true;
         } finally {
@@ -392,26 +409,25 @@ public final class IslandBlockEntityTicks {
         }
     }
 
-    private static void collectUnitLists(RegionizedServer rs, long[] keys, ArrayList<BlockEntityTickerList> lists) {
+    static void collectUnitLists(RegionizedServer rs, long[] keys, List<BlockEntityTickerList> lists) {
         var cells = rs.beCells;
         for (long key : keys) {
-            BlockEntityTickerList cell = cells.get(key);
-            if (cell != null && !cell.isEmpty()) lists.add(cell);
+            BlockEntityTickerCell cell = cells.get(key);
+            if (cell != null) cell.collect(lists);
         }
     }
 
-    /** K-way merge cells in registration sequence order under one pinned chunk-tick gate. */
-    private static void tickCells(ServerLevel level, RegionizedServer rs,
-                                  ArrayList<BlockEntityTickerList> cells,
-                                  Queue<TickingBlockEntity> removed) {
-        tickMerged(rs, cells, removed, ChunkTickGate.forLevelOwnClock(level), null);
+    private static void tickPositionless(BlockEntityTickerCell positionless,
+                                         Queue<TickingBlockEntity> removed, ChunkTickGate tickable) {
+        if (positionless == null) return;
+        tickSlice(null, positionless.positionless(), removed, tickable.fork());
     }
 
+    /** K-way merge admitted chunk lists in registration sequence order. */
     static void tickMerged(RegionizedServer rs,
                            List<? extends List<TickingBlockEntity>> lists,
                            Queue<TickingBlockEntity> removed,
-                           ChunkTickGate tickable,
-                           Set<TickingBlockEntity> unindexed) {
+                           ChunkTickGate tickable) {
         int live = 0;
         List<TickingBlockEntity> only = null;
         for (int i = 0, n = lists.size(); i < n; i++) {
@@ -423,39 +439,83 @@ public final class IslandBlockEntityTicks {
         }
         if (live == 0) return;
         if (live == 1) {
-            tickSlice(only, removed, tickable, unindexed);
+            tickSlice(rs, only, removed, tickable);
             return;
         }
-        BlockEntityTickerList.Merge merge = new BlockEntityTickerList.Merge(lists, rs.beSeqOf);
-        while (merge.advance()) {
-            tickOne(merge.ticker(), removed, tickable, unindexed);
+        boolean preselect = canPreselect(rs, tickable);
+        BlockEntityTickerList.Merge merge = preselect
+                ? new BlockEntityTickerList.Merge(lists, Map.of(), l -> admit(rs, l, tickable), Long.MIN_VALUE)
+                : new BlockEntityTickerList.Merge(lists, Map.of());
+        long last = Long.MIN_VALUE;
+        for (;;) {
+            // An unproven foreign rebind can occur inside an earlier ticker. Reopen the same
+            // immutable cut after that occurrence, including previously excluded chunks.
+            if (preselect && !rs.beChunkSkipping) {
+                preselect = false;
+                merge = new BlockEntityTickerList.Merge(lists, Map.of(), l -> Admission.TICK, last);
+            }
+            if (!merge.advance()) return;
+            last = merge.sequence();
+            if (merge.removalOnly()) {
+                queueRemoval(merge.ticker(), removed);
+            } else {
+                tickOne(merge.ticker(), removed, tickable, preselect && indexedChunk(merge.list()));
+            }
         }
     }
 
-    private static void tickSlice(List<TickingBlockEntity> slice,
+    private static boolean canPreselect(RegionizedServer rs, ChunkTickGate gate) {
+        return rs != null && gate.preselectChunks && rs.beChunkSkipping;
+    }
+
+    private static boolean indexedChunk(List<TickingBlockEntity> list) {
+        return list instanceof BlockEntityTickerList indexed && indexed.chunk != BlockEntityTickerChunk.LIVE_POSITION;
+    }
+
+    private static Admission admit(RegionizedServer rs, List<TickingBlockEntity> list, ChunkTickGate gate) {
+        if (!indexedChunk(list)) return Admission.TICK;
+        var indexed = (BlockEntityTickerList) list;
+        boolean ticking = gate.ticks(indexed.chunk);
+        boolean check = indexed.checkAfterRebuild;
+        if (check) indexed.checkAfterRebuild = false;
+        if (!rs.dirtyBeChunks.isEmpty()) check |= rs.dirtyBeChunks.remove(indexed.chunk) != null;
+        // An earlier ticker may still clear a removal. Inspect the wrapper at its normal visit.
+        if (ticking) return Admission.TICK;
+        return check ? Admission.REMOVAL_ONLY : Admission.SKIP;
+    }
+
+    private static void tickSlice(RegionizedServer rs, List<TickingBlockEntity> slice,
                                   Queue<TickingBlockEntity> removed,
                                   ChunkTickGate tickable) {
-        tickSlice(slice, removed, tickable, null);
+        boolean admitted = canPreselect(rs, tickable) && indexedChunk(slice);
+        if (admitted) {
+            Admission admission = admit(rs, slice, tickable);
+            if (admission != Admission.TICK) {
+                if (admission == Admission.REMOVAL_ONLY) {
+                    for (int i = 0, m = slice.size(); i < m; i++) queueRemoval(slice.get(i), removed);
+                }
+                return;
+            }
+        }
+        for (int i = 0, m = slice.size(); i < m; i++) {
+            tickOne(slice.get(i), removed, tickable, admitted && rs.beChunkSkipping);
+        }
     }
 
-    private static void tickSlice(List<TickingBlockEntity> slice,
-                                  Queue<TickingBlockEntity> removed,
-                                  ChunkTickGate tickable,
-                                  Set<TickingBlockEntity> unindexed) {
-        for (int i = 0, m = slice.size(); i < m; i++) {
-            tickOne(slice.get(i), removed, tickable, unindexed);
-        }
+    private static boolean queueRemoval(TickingBlockEntity ticker, Queue<TickingBlockEntity> removed) {
+        if (!ticker.isRemoved()) return false;
+        removed.add(ticker);
+        return true;
     }
 
     private static void tickOne(TickingBlockEntity t,
                                 Queue<TickingBlockEntity> removed,
                                 ChunkTickGate tickable,
-                                Set<TickingBlockEntity> unindexed) {
-        if (unindexed != null) unindexed.remove(t);
-        if (t.isRemoved()) { removed.add(t); return; }
+                                boolean admitted) {
+        if (queueRemoval(t, removed)) return;
         BlockPos pos = t.getPos();
         if (pos == null) return; // positionless ticker: not admitted, not removed
-        if (tickable.ticks(ChunkPos.pack(pos))) {
+        if (admitted || tickable.ticks(ChunkPos.pack(pos))) {
             RegionScheduler.runSuccessBodyIfHealthy(() -> {
                 // Mirror Lithium's Level.tickBlockEntities hook, including sleeping wrappers.
                 LithiumBlockEntityTickTime.stamp(t, tickable);
@@ -471,7 +531,7 @@ public final class IslandBlockEntityTicks {
      */
     private static void sweepRemoved(Level level, RegionizedServer rs,
                                      Queue<TickingBlockEntity> removed) {
-        HashSet<TickingBlockEntity> pending = rs.pendingBeSweep;
+        Set<TickingBlockEntity> pending = rs.pendingBeSweep;
         TickingBlockEntity t;
         while ((t = removed.poll()) != null) {
             pending.add(t);
@@ -483,9 +543,11 @@ public final class IslandBlockEntityTicks {
         if (pending.size() < 256 && (level.getGameTime() & 63) != 0) return;
         synchronized (registryLock(level)) {
         level.blockEntityTickers.removeIf(pending::contains);
+        level.pendingBlockEntityTickers.removeIf(pending::contains);
+        rs.discardRemovedBeAdds(pending);
         LongOpenHashSet touched = new LongOpenHashSet(Math.min(64, pending.size()));
         for (TickingBlockEntity dead : pending) {
-            rs.beSeqOf.remove(dead);
+            rs.forgetBeSequences(dead);
             long cell = rs.beCellOf.removeLong(dead);
             if (cell != Long.MAX_VALUE) {
                 touched.add(cell);
@@ -493,10 +555,10 @@ public final class IslandBlockEntityTicks {
         }
         for (LongIterator it = touched.iterator(); it.hasNext(); ) {
             long cell = it.nextLong();
-            BlockEntityTickerList list = rs.beCells.get(cell);
+            BlockEntityTickerCell list = rs.beCells.get(cell);
             if (list != null) {
                 // Copy-on-write: running units keep their old list and skip dead wrappers via isRemoved.
-                BlockEntityTickerList next = list.without(pending);
+                BlockEntityTickerCell next = list.without(pending);
                 if (next.isEmpty()) {
                     rs.beCells.remove(cell);
                 } else {

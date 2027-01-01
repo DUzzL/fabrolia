@@ -14,46 +14,45 @@ import org.spongepowered.asm.mixin.injection.At;
 
 import java.util.List;
 import java.util.Queue;
-import java.util.Set;
 
 @Mixin(value = IslandBlockEntityTicks.class, remap = false)
 abstract class IslandBlockEntityOrderMixin {
     private static final String TICK_ONE = "Lcom/axalotl/fabrolia/common/regions/IslandBlockEntityTicks;tickOne("
             + "Lnet/minecraft/world/level/block/entity/TickingBlockEntity;Ljava/util/Queue;"
-            + "Lcom/axalotl/fabrolia/common/regions/IslandBlockEntityTicks$ChunkTickGate;Ljava/util/Set;)V";
+            + "Lcom/axalotl/fabrolia/common/regions/IslandBlockEntityTicks$ChunkTickGate;Z)V";
 
     @WrapOperation(method = "tickMerged", at = @At(value = "INVOKE", target = TICK_ONE), require = 1, allow = 1)
     private static void fabrolia$mergedSource(TickingBlockEntity ticker, Queue<TickingBlockEntity> removed,
-            ChunkTickGate gate, Set<TickingBlockEntity> unindexed, Operation<Void> original,
+            ChunkTickGate gate, boolean admitted, Operation<Void> original,
             @Local BlockEntityTickerList.Merge merge) {
-        fabrolia$tickWithSource(merge.sequence(), ticker, removed, gate, unindexed, original);
+        fabrolia$tickWithSource(merge.sequence(), ticker, removed, gate, admitted, original);
     }
 
-    @WrapOperation(method = "tickSlice(Ljava/util/List;Ljava/util/Queue;Lcom/axalotl/fabrolia/common/regions/IslandBlockEntityTicks$ChunkTickGate;Ljava/util/Set;)V",
+    @WrapOperation(method = "tickSlice",
             at = @At(value = "INVOKE", target = TICK_ONE), require = 1, allow = 1)
     private static void fabrolia$sliceSource(TickingBlockEntity ticker, Queue<TickingBlockEntity> removed,
-            ChunkTickGate gate, Set<TickingBlockEntity> unindexed, Operation<Void> original,
+            ChunkTickGate gate, boolean admitted, Operation<Void> original,
             @Local(argsOnly = true) List<TickingBlockEntity> slice, @Local(name = "i") int index) {
         long sequence = slice instanceof BlockEntityTickerList indexed ? indexed.sequenceAt(index) : Long.MIN_VALUE;
-        fabrolia$tickWithSource(sequence, ticker, removed, gate, unindexed, original);
+        fabrolia$tickWithSource(sequence, ticker, removed, gate, admitted, original);
     }
 
     @WrapOperation(method = "tickIslandCells", at = @At(value = "INVOKE", target = TICK_ONE), require = 1, allow = 1)
     private static void fabrolia$freshSource(TickingBlockEntity ticker, Queue<TickingBlockEntity> removed,
-            ChunkTickGate gate, Set<TickingBlockEntity> unindexed, Operation<Void> original) {
-        fabrolia$tickWithSource(Long.MAX_VALUE, ticker, removed, gate, unindexed, original);
+            ChunkTickGate gate, boolean admitted, Operation<Void> original) {
+        fabrolia$tickWithSource(Long.MAX_VALUE, ticker, removed, gate, admitted, original);
     }
 
     private static void fabrolia$tickWithSource(long sequence, TickingBlockEntity ticker,
-            Queue<TickingBlockEntity> removed, ChunkTickGate gate, Set<TickingBlockEntity> unindexed,
+            Queue<TickingBlockEntity> removed, ChunkTickGate gate, boolean admitted,
             Operation<Void> original) {
         if (!(Thread.currentThread() instanceof RegionWorkerThread)) {
-            original.call(ticker, removed, gate, unindexed);
+            original.call(ticker, removed, gate, admitted);
             return;
         }
         long previous = OrderIds.enterSource(sequence == Long.MIN_VALUE ? Long.MAX_VALUE : sequence);
         try {
-            original.call(ticker, removed, gate, unindexed);
+            original.call(ticker, removed, gate, admitted);
         } finally {
             OrderIds.leaveSource(previous);
         }

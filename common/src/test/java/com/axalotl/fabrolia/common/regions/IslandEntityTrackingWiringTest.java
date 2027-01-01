@@ -1153,8 +1153,7 @@ class IslandEntityTrackingWiringTest {
         String checkDesc = "(L" + P_ISLAND + ";ILnet/minecraft/world/entity/Entity;)Z";
         int check = callIndex(range, TRACKING, "ownerPublishesForMainPass", checkDesc);
         assertTrue(owner >= 0 && state > owner && check > state, "the owner is read before the state");
-        // The owner passed is the one read: stored once and loaded as the first argument,
-        // right before this tracker's state.
+        // The hint and its live fallback must both receive the originally sampled owner and state.
         AbstractInsnNode store = nextReal(range.instructions.get(owner));
         assertTrue(store instanceof VarInsnNode kept && kept.getOpcode() == Opcodes.ASTORE,
                 "the owner read is kept in a local");
@@ -1164,12 +1163,20 @@ class IslandEntityTrackingWiringTest {
             if (insn instanceof VarInsnNode local && local.var == slot && local.getOpcode() == Opcodes.ASTORE) stores++;
         }
         assertEquals(1, stores, "the owner local is never reassigned");
-        AbstractInsnNode receiver = previousReal(range.instructions.get(state));
-        AbstractInsnNode first = previousReal(receiver);
-        assertTrue(receiver instanceof VarInsnNode self && self.getOpcode() == Opcodes.ALOAD && self.var == 0
-                        && first instanceof VarInsnNode load && load.getOpcode() == Opcodes.ALOAD
-                        && load.var == slot,
-                "the check gets the owner read, then this tracker's state");
+        AbstractInsnNode stateStore = nextReal(range.instructions.get(state));
+        assertTrue(stateStore instanceof VarInsnNode written && written.getOpcode() == Opcodes.ISTORE);
+        int stateSlot = ((VarInsnNode) stateStore).var;
+        int hint = callIndex(range, "com/axalotl/fabrolia/common/regions/MainTrackerSkip$Proof", "allows");
+        int entityRead = fieldIndex(range, Opcodes.GETFIELD, TRACKED_ENTITY_MIXIN, "entity");
+        assertTrue(state < hint && hint < entityRead && entityRead < check,
+                "a positive hint never reads the entity; the live path does");
+        AbstractInsnNode fallbackState = previousReal(previousReal(range.instructions.get(entityRead)));
+        for (AbstractInsnNode argument : List.of(previousReal(range.instructions.get(hint)), fallbackState)) {
+            assertTrue(argument instanceof VarInsnNode load && load.getOpcode() == Opcodes.ILOAD
+                    && load.var == stateSlot, "each decision gets the sampled state");
+            assertTrue(previousReal(argument) instanceof VarInsnNode load && load.getOpcode() == Opcodes.ALOAD
+                    && load.var == slot, "each decision gets the sampled owner");
+        }
         ClassNode tracking = readClass(TRACKING);
         MethodNode unlocked = method(tracking, "ownerPublishesForMainPass", checkDesc);
         assertTrue((unlocked.access & Opcodes.ACC_STATIC) != 0);

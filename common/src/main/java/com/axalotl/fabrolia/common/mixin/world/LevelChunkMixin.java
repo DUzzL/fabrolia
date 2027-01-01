@@ -1,5 +1,6 @@
 package com.axalotl.fabrolia.common.mixin.world;
 
+import com.axalotl.fabrolia.common.regions.BlockEntityTickerChunk;
 import com.axalotl.fabrolia.common.utils.CopyOnWriteInt2ObjectMap;
 import com.axalotl.fabrolia.common.regions.ChunkPostProcessing;
 import com.axalotl.fabrolia.common.regions.ChunkRegionKeyed;
@@ -18,6 +19,7 @@ import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.entity.TheEndPortalBlockEntity;
+import net.minecraft.world.level.block.entity.TickingBlockEntity;
 import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.gameevent.GameEventListenerRegistry;
@@ -35,6 +37,13 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 @Mixin(LevelChunk.class)
 public abstract class LevelChunkMixin implements ChunkRegionKeyed, EndPortalChunk {
+
+    @Shadow @Final private static TickingBlockEntity NULL_TICKER;
+
+    @Inject(method = "<clinit>", at = @At("RETURN"))
+    private static void fabrolia$bindRemovedTicker(CallbackInfo ci) {
+        BlockEntityTickerChunk.bindRemovedDelegate(NULL_TICKER);
+    }
 
     @Mutable
     @Shadow
