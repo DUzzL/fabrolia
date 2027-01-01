@@ -149,7 +149,7 @@ public abstract class ServerFunctionManagerMixin implements FunctionTickTagAcces
             boolean runs = this.server.tickRateManager().runsNormally();
             boolean islands = IslandCommands.requiresMainFence();
             FunctionPlan plan = FunctionAnalyzer.plan();
-            boolean whole = runs && islands && IslandFunctionHead.beginTickFunctions(plan, this.server, this.postReload);
+            boolean whole = runs && islands && IslandFunctionHead.beginTickFunctions(plan, this.server);
             boolean functionsQueued = runs
                     && (this.postReload || whole || fabrolia$mainResidentTicking(plan, islands));
             boolean mainRoots = runs && islands && (whole || fabrolia$anyMainResidentRoot(plan));
@@ -161,7 +161,6 @@ public abstract class ServerFunctionManagerMixin implements FunctionTickTagAcces
             RegionScheduler.runSuccessBodyIfHealthy(() -> window[0] =
                     com.axalotl.fabrolia.common.parallelised.advancement
                             .AdvancementBuffer.beginTickHeadWindow(functionsQueued));
-            if (runs && islands && !whole) IslandFunctionHead.recheckAfterSettlement(plan, this.server);
             fabrolia$inTickTag = true;
             // Admit the tick-tag body independently of an empty advancement-drain fast path.
             RegionScheduler.runSuccessBodyIfHealthy(() -> {

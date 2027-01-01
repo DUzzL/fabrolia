@@ -11,7 +11,6 @@ import net.minecraft.commands.functions.PlainTextFunction;
 import net.minecraft.core.Holder;
 import net.minecraft.resources.Identifier;
 
-import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -115,10 +114,8 @@ public final class FunctionPlanner {
         for (Identifier id : tickSet) drafts.put(id, draftRoot(id, FunctionPlan.Role.TICK));
         for (Identifier id : loopIds) drafts.putIfAbsent(id, draftRoot(id, FunctionPlan.Role.LOOP));
 
-        Set<Identifier> live = liveFunctions(tickSet);
-        for (Draft d : drafts.values()) d.live = live.contains(d.id);
         ArrayList<String> notes = new ArrayList<>();
-        Map<String, Set<Identifier>> timerLoops = keepVanillaOrder(drafts.values(), live, notes);
+        Map<String, Set<Identifier>> timerLoops = keepVanillaOrder(drafts.values(), notes);
 
         // Main-resident code: #load, non-partitioned roots, schedule targets, non-owner-local rewards.
         LinkedHashMap<String, String> mainWrites = new LinkedHashMap<>();
@@ -126,8 +123,8 @@ public final class FunctionPlanner {
         LinkedHashSet<Identifier> mainResident = new LinkedHashSet<>();
         List<Identifier> load = sources.tag(LOAD);
         if (load != null) mainResident.addAll(load);
-        for (Draft d : drafts.values()) if (d.live && !d.partitioned) mainResident.add(d.id);
-        for (Identifier id : live) {
+        for (Draft d : drafts.values()) if (!d.partitioned) mainResident.add(d.id);
+        for (Identifier id : sources.functionIds()) {
             FunctionIR.Function ir = sources.ir(id);
             if (ir == null) continue;
             for (FunctionIR.Line line : ir.lines()) {
@@ -180,42 +177,11 @@ public final class FunctionPlanner {
     }
 
     /**
-     * Only automatic entry points can make a schedule a standing constraint. In particular,
-     * a cycle of schedules cannot start itself. A manual call runs under the command fence;
-     * the timers it starts (also saved timers and dynamic calls) enter the plan at the tick
-     * head from the actual queue, before the tag runs. Keep their ordering proofs below.
-     */
-    private Set<Identifier> liveFunctions(Set<Identifier> tick) {
-        ArrayDeque<Identifier> open = new ArrayDeque<>(tick);
-        List<Identifier> load = sources.tag(LOAD);
-        if (load != null) open.addAll(load);
-        open.addAll(sources.rewards().values());
-        open.addAll(sources.enchantmentFunctions().keySet());
-        Set<Identifier> live = new LinkedHashSet<>();
-        while (!open.isEmpty()) {
-            Identifier id = open.removeFirst();
-            if (!live.add(id)) continue;
-            FunctionIR.Function ir = sources.ir(id);
-            if (ir == null) continue;
-            for (FunctionIR.Line line : ir.lines()) {
-                for (FunctionIR.Stage stage : line.stages()) {
-                    if (!stage.hasLiteral("function")) continue;
-                    // function, execute if/unless function, and schedule function.
-                    FunctionIR.Node target = stage.arg("schedule".equals(stage.head()) ? "function" : "name");
-                    if (target != null) open.addAll(members(sources, target.text()));
-                }
-            }
-        }
-        return live;
-    }
-
-    /**
      * Keeps any root on Main whose lines depend on self or cross-island side effects of another function
      * (vanilla executes one line across all entities before the next). For each timer independent of
      * the tick tag, returns the loops that must precede it when due together.
      */
-    private Map<String, Set<Identifier>> keepVanillaOrder(Iterable<Draft> drafts, Set<Identifier> live,
-                                                          List<String> notes) {
+    private Map<String, Set<Identifier>> keepVanillaOrder(Iterable<Draft> drafts, List<String> notes) {
         List<Draft> islands = new ArrayList<>();
         for (Draft d : drafts) if (d.partitioned) islands.add(d);
         if (islands.isEmpty()) return Map.of();
@@ -238,12 +204,8 @@ public final class FunctionPlanner {
             if (ir == null) continue;
             for (FunctionIR.Line line : ir.lines()) {
                 for (Timer timer : timers(line)) {
-                    // The due-tick plan is independent of who armed the timer. A manual
-                    // start or reload must not need a new generation or disarm any loops.
                     timers.add(timer.target);
-                    if (timer.ticks <= 1 && live.contains(id)) {
-                        for (Identifier next : members(sources, timer.target)) everyTick.put(next, null);
-                    }
+                    if (timer.ticks <= 1) for (Identifier next : members(sources, timer.target)) everyTick.put(next, null);
                 }
             }
         }
@@ -257,7 +219,7 @@ public final class FunctionPlanner {
                 d.blocking = outOfOrder(d, islands, everyTick, scratch);
                 if (d.blocking == null) continue;
                 d.partitioned = false;
-                if (d.live) everyTick.put(d.id, footprints.of(d.id));
+                everyTick.put(d.id, footprints.of(d.id));
                 changed = true;
             }
         }
@@ -308,16 +270,9 @@ public final class FunctionPlanner {
                 if (why != null) return where + why + " " + other.getKey();
             }
             for (Draft other : islands) {
-                if (d.live && !other.live) continue;
                 for (DraftLine line : other.lines) {
                     if (line == dl || line.touched == null || !other.partitioned) continue;
                     String why = dl.touched.farDependsOn(line.touched, scratch);
-                    // Charge a conflict in either direction to the dormant loop. Its
-                    // callback will order both roots on Main only when it actually fires.
-                    if (why == null && !d.live && other.live
-                            && line.touched.farDependsOn(dl.touched, scratch) != null) {
-                        return where + "must follow " + other.id + ":" + line.line.sourceLine();
-                    }
                     if (why != null) return where + why + " " + other.id + ":" + line.line.sourceLine();
                 }
             }
@@ -342,7 +297,6 @@ public final class FunctionPlanner {
         FunctionPlan.Role role;
         CommandFunction<CommandSourceStack> function;
         boolean partitioned;
-        boolean live;
         String blocking;
         final ArrayList<DraftLine> lines = new ArrayList<>();
     }

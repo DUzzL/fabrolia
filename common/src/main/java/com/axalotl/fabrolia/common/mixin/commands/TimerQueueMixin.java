@@ -122,7 +122,6 @@ public abstract class TimerQueueMixin<T> implements IslandFunctionHead.Timers {
     public boolean fabrolia$orderedFunctionDue(FunctionPlan plan, long time) {
         TimerQueue.Event<T> head = this.queue.peek();
         if (head == null || head.triggerTime() > time) return false;
-        boolean sawLoop = false;
         Set<Identifier> dueLoops = null;
         for (TimerQueue.Event<T> event : this.queue) {
             if (event.triggerTime() > time) continue;
@@ -130,27 +129,18 @@ public abstract class TimerQueueMixin<T> implements IslandFunctionHead.Timers {
             Identifier id;
             if (event.callback() instanceof FunctionCallback fc) id = fc.functionId();
             else if (event.callback() instanceof FunctionTagCallback tc) id = tc.tagId();
-            else return true; // An opaque callback can invoke even a dormant function.
-            boolean islandLoop = !tag && plan.partitionedLoop(id) != null;
-            if (islandLoop) {
-                if (dueLoops != null) continue;
-                if (!sawLoop) {
-                    sawLoop = true;
-                    continue;
-                }
-            } else if (plan.looseTimer(id, tag)) continue;
+            else continue;
+            if (plan.looseTimer(id, tag)) continue;
             if (!plan.partitionedLoops) return true;
             if (dueLoops == null) {
-                // The heap is unordered. Collect once at the first conflict or second loop.
-                // Distinct event names can call the same loop twice; an island pass runs it only once.
+                // Heap iteration is unordered. Collect once, only for a potentially conflicting timer.
                 dueLoops = new HashSet<>();
                 for (TimerQueue.Event<T> other : this.queue) {
                     if (other.triggerTime() <= time && other.callback() instanceof FunctionCallback loop
-                            && plan.partitionedLoop(loop.functionId()) != null
-                            && !dueLoops.add(loop.functionId())) return true;
+                            && plan.partitionedLoop(loop.functionId()) != null) dueLoops.add(loop.functionId());
                 }
             }
-            if (!islandLoop && plan.orderedWith(id, tag, dueLoops)) return true;
+            if (plan.orderedWith(id, tag, dueLoops)) return true;
         }
         return false;
     }

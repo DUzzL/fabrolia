@@ -132,7 +132,6 @@ class FunctionPlanVerdictTest {
                         "execute as @a[gamemode=!spectator,advancements={blazeandcave:technical/return_from_void=true},scores={bac_eventhorizon=1}] run advancement grant @s only blazeandcave:end/event_horizon",
                         "execute as @a[scores={bac_divers_dozen_count=1..}] if predicate blazeandcave:in_liquid run scoreboard players set @s bac_divers_dozen_count 0")
                 .tag("minecraft:tick", "blazeandcave:tick_timer")
-                .tag("minecraft:load", "blazeandcave:one_second_timer")
                 .predicate("blazeandcave:is_on_ground", ON_GROUND)
                 .predicate("blazeandcave:is_flying", FLYING)
                 .predicate("blazeandcave:in_liquid", IN_LIQUID)

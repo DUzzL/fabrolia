@@ -108,8 +108,6 @@ public final class IslandFunctionHead {
 
     /** Main-confined: server tick whose functions all run on Main ({@link #beginTickFunctions}). */
     private static long wholeTick = Long.MIN_VALUE;
-    /** Main only: a callback was armed after the initial ordering check. */
-    private static boolean scheduledSinceCheck;
 
     /** Server timer queue query for functions ordered after island tick functions. */
     public interface Timers {
@@ -118,23 +116,16 @@ public final class IslandFunctionHead {
     }
 
     /**
-     * Run the tag and timers in vanilla order on Main when a due callback could overtake
-     * the tag. The first tick after a reload already takes the fence: a macro in #load
-     * can still arm a timer for this very tick, after the queue check.
+     * Head of the tick tag: returns true when a due timer conflicts with island tick functions,
+     * forcing all functions of this tick to run on Main in vanilla order (tag, then timers).
      */
-    public static boolean beginTickFunctions(FunctionPlan plan, MinecraftServer server, boolean loading) {
+    public static boolean beginTickFunctions(FunctionPlan plan, MinecraftServer server) {
         born = null;
-        scheduledSinceCheck = false;
         boolean whole = (plan.partitionedLoops || plan.anyPartitionedTickRoot())
-                && (loading || ((Timers) server.getScheduledEvents())
-                        .fabrolia$orderedFunctionDue(plan, server.overworld().getGameTime() + 1L));
+                && ((Timers) server.getScheduledEvents())
+                        .fabrolia$orderedFunctionDue(plan, server.overworld().getGameTime() + 1L);
         wholeTick = whole ? server.getTickCount() : Long.MIN_VALUE;
         return whole;
-    }
-
-    /** Settlement can run a reward (including a macro) which schedules a writer for this very tick. */
-    public static void recheckAfterSettlement(FunctionPlan plan, MinecraftServer server) {
-        if (scheduledSinceCheck) beginTickFunctions(plan, server, false);
     }
 
     public static boolean wholeTick(MinecraftServer server) {
@@ -267,7 +258,6 @@ public final class IslandFunctionHead {
 
     /** Re-arms a loop immediately re-scheduled by vanilla {@code schedule ... replace}. */
     public static void timerEventScheduled(String id) {
-        scheduledSinceCheck = true;
         FunctionPlan.RootPlan root = lastDisarmed;
         lastDisarmed = null;
         if (root == null || rearming || !root.id().toString().equals(id)) return;
