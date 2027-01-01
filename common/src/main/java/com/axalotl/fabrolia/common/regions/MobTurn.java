@@ -269,6 +269,14 @@ public final class MobTurn {
         contact.include(box, velocity, speed, reach);
     }
 
+    /** A command of a later turn moved it to another island, which may publish it before this wave ends. */
+    static void forget(Entity member) {
+        if (!(member instanceof Participant actor && actor.fabrolia$mobState() instanceof State state) || state.turn == null) return;
+        state.turn.members.remove(member);
+        state.clear(member);
+        if (member instanceof EnderDragon dragon) for (var part : dragon.getSubEntities()) forget(part);
+    }
+
     void clear() {
         // Use the original tree: an ordered turn may have changed or removed it.
         for (int i = 0; i < members.size(); i++) {

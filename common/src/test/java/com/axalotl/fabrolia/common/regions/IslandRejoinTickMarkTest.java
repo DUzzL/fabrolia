@@ -21,10 +21,10 @@ class IslandRejoinTickMarkTest {
         net.minecraft.server.Bootstrap.bootStrap();
     }
 
-    private static final class Tnt extends PrimedTnt implements RegionKeyed {
+    static final class Tnt extends PrimedTnt implements RegionKeyed {
         private long mark = Long.MIN_VALUE;
         private long key;
-        private ChunkPos chunk;
+        ChunkPos chunk;
 
         private Tnt() {
             super(null, 0, 0, 0, null);
@@ -249,7 +249,7 @@ class IslandRejoinTickMarkTest {
         return region;
     }
 
-    private static Tnt tnt(RegionizedServer server, int id, int chunkX) throws Exception {
+    static Tnt tnt(RegionizedServer server, int id, int chunkX) throws Exception {
         Tnt tnt = TestUnsafe.allocate(Tnt.class);
         TestUnsafe.setUnchecked(Entity.class, tnt, "passengers", ImmutableList.of());
         TestUnsafe.setUnchecked(Entity.class, tnt, "level", server.level);

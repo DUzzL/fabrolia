@@ -41,6 +41,7 @@ import net.minecraft.world.entity.monster.Creeper;
 import net.minecraft.world.entity.monster.Ravager;
 import net.minecraft.world.entity.projectile.arrow.AbstractArrow;
 import net.minecraft.world.entity.projectile.Projectile;
+import net.minecraft.world.entity.vehicle.minecart.MinecartCommandBlock;
 import net.minecraft.world.entity.vehicle.minecart.MinecartTNT;
 import net.minecraft.world.entity.animal.golem.CopperGolem;
 import net.minecraft.world.entity.item.PrimedTnt;
@@ -1433,6 +1434,7 @@ public final class RegionizedServer {
                 else topologyBlockEvents.addAll(unstashedEvs);
             }
             if (unstashedOps != null) replayIslandOpsUnderQuiesce(unstashedOps);
+            for (IslandRegistry.PIsland p : arrivalCarryIslands) reindexBeforeSplit(p);
         }
 
         ArrayList<Region> topologyRebaseBatch = new ArrayList<>();
@@ -1547,6 +1549,15 @@ public final class RegionizedServer {
         // level's islands are touched only under a try-claim. Runs on the OFF collapse too, to drop the links.
         CrossDimLinks.onRebuild(this);
         routeFreshBesAfterRebuild();
+    }
+
+    /** A pet that teleported is listed where it came from until its next tick. After a split, both parts would run it. */
+    private void reindexBeforeSplit(IslandRegistry.PIsland island) {
+        if (island.cells.longStream().map(cell -> gridToIsland.get(cell)).distinct().count() < 2) return;
+        for (long cell : island.cells) {
+            Region region = regionizer.peekByGridKey(cell);
+            if (region != null) for (Entity entity : region.entities) reindexMovedTree(entity);
+        }
     }
 
     /** Commit target domains for a drained slice without creation WRITE (migration FIFO may create Regions). */
@@ -2084,6 +2095,7 @@ public final class RegionizedServer {
             if (fenced && !(e instanceof ServerPlayer)) {
                 long lag = target.tickMarkLagFrom(source);
                 EpochDomain.carryTickMark(keyed, fromToken, toToken, lag);
+                MobTurn.forget(e);
             } else {
                 keyed.fabrolia$carryRegionTickMark(fromToken, toToken);
             }
@@ -3296,6 +3308,7 @@ public final class RegionizedServer {
                 case PrimedTnt tnt -> tnt.getFuse() <= 1;
                 // Without a lit fuse, a crash or a deep fall sets it off.
                 case MinecartTNT cart -> cart.isPrimed() && cart.getFuse() <= 1 || cart.getDeltaMovement().lengthSqr() >= .005;
+                case MinecartCommandBlock _ -> true;
                 case AbstractArrow arrow -> arrow.getDeltaMovement().lengthSqr() > 0;
                 case FallingBlockEntity block -> lands(block);
                 // The pickup gate looks two blocks out. Leave one block for acceleration before the move.
