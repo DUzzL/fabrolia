@@ -2,9 +2,11 @@ package com.axalotl.fabrolia.common.regions;
 
 import com.axalotl.fabrolia.common.mixin.commands.TimerQueueMixin;
 import com.axalotl.fabrolia.common.testsupport.TestUnsafe;
+import com.mojang.serialization.MapCodec;
 import net.minecraft.resources.Identifier;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.world.level.timers.FunctionCallback;
+import net.minecraft.world.level.timers.TimerCallback;
 import net.minecraft.world.level.timers.TimerQueue;
 import org.junit.jupiter.api.Test;
 
@@ -326,6 +328,7 @@ class FunctionOrderRulesTest {
         FunctionPlan plan = pack("p:detect", "p:slow")
                 .function("p:detect", "execute as @a[scores={used=1..}] run scoreboard players add @s hits 1")
                 .function("p:slow", "execute as @a[scores={died=1..}] run scoreboard players add @s deaths 1")
+                .tag("minecraft:load", "p:ping")
                 .function("p:ping", "scoreboard players set @a used 0", "schedule function p:pong 1t")
                 .function("p:pong", "schedule function p:ping 1t")
                 .function("p:second", "scoreboard players set @a died 0", "schedule function p:second 1s")
@@ -341,6 +344,77 @@ class FunctionOrderRulesTest {
         assertFalse(plan.looseTimer(Identifier.parse("p:unknown"), false));
         assertTrue(plan.notes.contains("Scheduled functions that must follow the tick functions (all of these run on Main"
                 + " in their ticks): p:second, #p:group"), String.join("\n", plan.notes));
+    }
+
+    @Test
+    void twoDueEventsForTheSameLoopNeedTwoExecutionsOnMain() throws Exception {
+        FunctionPlan plan = new FunctionPlanFixture()
+                .function("p:count", "execute as @a run scoreboard players add @s n 1", "schedule function p:count 1t")
+                .function("p:clear", "scoreboard players set @a n 0", "schedule function p:clear 1t").plan();
+        islands(plan, "p:count");
+        TimerQueue<MinecraftServer> queue = new TimerQueue<>();
+        TimerQueueMixin<MinecraftServer> timers = new TimerQueueMixin<>() {};
+        TestUnsafe.set(TimerQueueMixin.class, timers, "queue", TestUnsafe.get(TimerQueue.class, queue, "queue"));
+        queue.schedule("first", 2, new FunctionCallback(Identifier.parse("p:count")));
+        queue.schedule("future", 3, new FunctionCallback(Identifier.parse("p:count")));
+        assertFalse(timers.fabrolia$orderedFunctionDue(plan, 2));
+        queue.schedule("second", 2, new FunctionCallback(Identifier.parse("p:count")));
+        assertTrue(timers.fabrolia$orderedFunctionDue(plan, 2));
+    }
+
+    @Test
+    void aDueForeignCallbackCanCallADormantWriter() throws Exception {
+        FunctionPlan plan = pack("p:read")
+                .function("p:read", "execute as @a[scores={used=1..}] run tag @s add found")
+                .function("p:clear", "scoreboard players set @a used 0", "schedule function p:clear 1t").plan();
+        islands(plan, "p:read");
+        TimerQueue<MinecraftServer> queue = new TimerQueue<>();
+        TimerQueueMixin<MinecraftServer> timers = new TimerQueueMixin<>() {};
+        TestUnsafe.set(TimerQueueMixin.class, timers, "queue", TestUnsafe.get(TimerQueue.class, queue, "queue"));
+        queue.schedule("external", 2, new TimerCallback<>() {
+            @Override public void handle(MinecraftServer server, TimerQueue<MinecraftServer> timers, long time) {
+                new FunctionCallback(Identifier.parse("p:clear")).handle(server, timers, time);
+            }
+            @Override public MapCodec<? extends TimerCallback<MinecraftServer>> codec() {
+                return MapCodec.unit(this);
+            }
+        });
+        assertFalse(timers.fabrolia$orderedFunctionDue(plan, 1));
+        assertTrue(timers.fabrolia$orderedFunctionDue(plan, 2));
+    }
+
+    @Test
+    void aDormantWritersOwnRearmDoesNotMakeItLive() {
+        FunctionPlanFixture f = pack("p:read")
+                .function("p:read", "execute as @a[scores={used=1..}] run tag @s add found")
+                .function("p:clear", "scoreboard players set @a used 0", "schedule function p:clear 1t");
+        FunctionPlan idle = f.plan();
+        islands(idle, "p:read");
+        assertFalse(idle.looseTimer(Identifier.parse("p:clear"), false));
+        main(f.enchantmentFunction("p:clear", "mainhand").plan(), "p:read", "p:clear");
+    }
+
+    @Test
+    void aManualStartOrdersTheWriterOnlyWhenItsTimerCanFire() throws Exception {
+        FunctionPlanFixture f = pack("p:read")
+                .function("p:read", "execute as @a at @s if block ~ ~ ~ stone run tag @s add seen")
+                .function("p:start", "function #p:debug")
+                .tag("p:debug", "p:arm")
+                .function("p:arm", "schedule function p:write 1t")
+                .function("p:write", "setblock 0 70 0 air", "schedule function p:write 10t");
+        FunctionPlan plan = f.plan();
+        islands(plan, "p:read");
+        TimerQueue<MinecraftServer> queue = new TimerQueue<>();
+        TimerQueueMixin<MinecraftServer> timers = new TimerQueueMixin<>() {};
+        TestUnsafe.set(TimerQueueMixin.class, timers, "queue", TestUnsafe.get(TimerQueue.class, queue, "queue"));
+        assertFalse(timers.fabrolia$orderedFunctionDue(plan, 1));
+        queue.schedule("p:write", 2, new FunctionCallback(Identifier.parse("p:write")));
+        assertFalse(timers.fabrolia$orderedFunctionDue(plan, 1));
+        assertTrue(timers.fabrolia$orderedFunctionDue(plan, 2));
+        assertTrue(timers.fabrolia$orderedFunctionDue(f.plan(), 2), "still ordered after reload");
+        queue.remove("p:write");
+        assertFalse(timers.fabrolia$orderedFunctionDue(plan, 2));
+        main(f.reward("p:start").plan(), "p:read", "p:write");
     }
 
     @Test

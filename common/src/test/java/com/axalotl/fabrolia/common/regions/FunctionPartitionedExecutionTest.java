@@ -1,5 +1,10 @@
 package com.axalotl.fabrolia.common.regions;
 
+import com.axalotl.fabrolia.common.mixin.commands.ServerFunctionManagerMixin;
+import com.axalotl.fabrolia.common.mixin.commands.TimerQueueMixin;
+import com.axalotl.fabrolia.common.parallelised.advancement.AdvancementRewardRouting;
+import com.axalotl.fabrolia.common.testsupport.TestUnsafe;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import net.minecraft.commands.CommandSource;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.functions.CommandFunction;
@@ -16,6 +21,7 @@ import net.minecraft.world.entity.EntityTypes;
 import net.minecraft.world.flag.FeatureFlagSet;
 import net.minecraft.world.flag.FeatureFlags;
 import net.minecraft.world.level.gamerules.GameRules;
+import net.minecraft.world.level.timers.TimerCallback;
 import net.minecraft.world.level.timers.TimerQueue;
 import net.minecraft.world.phys.Vec2;
 import net.minecraft.world.phys.Vec3;
@@ -374,6 +380,66 @@ class FunctionPartitionedExecutionTest {
     }
 
     @Test
+    void aRewardArmingTheResetAtSettlementMustNotOvertakeTheTickDetector() throws Exception {
+        FunctionPlanFixture pack = new FunctionPlanFixture()
+                .tag("minecraft:tick", "p:detect")
+                .function("p:detect", "execute as @a[scores={used=1..}] run tag @s add found")
+                .function("p:clear", "scoreboard players set @a used 0", "schedule function p:clear 1t")
+                .function("p:expanded", "schedule function p:clear 1t");
+        FunctionPlan plan = pack.plan();
+        assertTrue(plan.anyPartitionedTickRoot());
+        FunctionAnalyzer.activateInitial(FunctionAnalyzer.emptyPrepared(), plan);
+        Object armed = TestUnsafe.getStatic(IslandFunctionHead.class, "ARMED");
+        Object wholeTick = TestUnsafe.getStatic(IslandFunctionHead.class, "wholeTick");
+        Object born = TestUnsafe.getStatic(IslandFunctionHead.class, "born");
+        try (var f = new RegionPreparationRoutedCommandTest.Fixture(TestLevel.class)) {
+            f.pool.start();
+            ((TestLevel) f.level).rules = new GameRules(FeatureFlagSet.of());
+            set(MinecraftServer.class, f.server, "levels", Map.of(net.minecraft.world.level.Level.OVERWORLD, f.level));
+            set(ServerLevel.class, f.level, "entityTickList", new net.minecraft.world.level.entity.EntityTickList());
+            var players = TestUnsafe.allocate(net.minecraft.server.dedicated.DedicatedPlayerList.class);
+            set(net.minecraft.server.players.PlayerList.class, players, "players", List.of());
+            set(MinecraftServer.class, f.server, "playerList", players);
+            installFunctions(f.server, Map.of(Identifier.parse("p:clear"), pack.fn("p:clear")));
+            var ordering = new TimerQueueMixin<MinecraftServer>() {};
+            class Queue extends TimerQueue<MinecraftServer> implements IslandFunctionHead.Timers {
+                @Override public void schedule(String id, long time, TimerCallback<MinecraftServer> callback) {
+                    IslandFunctionHead.timerEventScheduled(id);
+                    super.schedule(id, time, callback);
+                }
+                @Override public boolean fabrolia$orderedFunctionDue(FunctionPlan current, long time) {
+                    return ordering.fabrolia$orderedFunctionDue(current, time);
+                }
+            }
+            Queue queue = new Queue();
+            set(TimerQueueMixin.class, ordering, "queue", TestUnsafe.get(TimerQueue.class, queue, "queue"));
+            set(MinecraftServer.class, f.server, "scheduledEvents", queue);
+            var source = new CommandSourceStack(CommandSource.NULL, Vec3.ZERO, Vec2.ZERO, f.level,
+                    PermissionSet.ALL_PERMISSIONS, Component.literal("Server"), f.server).withSuppressedOutput();
+            IslandFunctionScope.run(new ListPartition(List.of(), new HashMap<>()), () ->
+                    AdvancementRewardRouting.dispatchRewardFunction(pack.fn("p:expanded"), source,
+                            () -> { throw new AssertionError("reward escaped its pass"); }));
+            assertFalse(queue.fabrolia$orderedFunctionDue(plan, 11));
+            var manager = new ServerFunctionManagerMixin() {};
+            set(ServerFunctionManagerMixin.class, manager, "server", f.server);
+            set(ServerFunctionManagerMixin.class, manager, "ticking", List.of(pack.fn("p:detect")));
+            boolean[] whole = {false};
+            Operation<Void> dispatch = args -> {
+                whole[0] = IslandFunctionHead.wholeTick(f.server);
+                return null;
+            };
+            TestUnsafe.invoke(TestUnsafe.method(ServerFunctionManagerMixin.class, "fabrolia$markTickTag", Operation.class),
+                    manager, dispatch);
+            assertTrue(queue.fabrolia$orderedFunctionDue(plan, 11));
+            assertTrue(whole[0], "tag must detect the score before the newly scheduled reset");
+        } finally {
+            TestUnsafe.setStatic(IslandFunctionHead.class, "ARMED", armed);
+            TestUnsafe.setStatic(IslandFunctionHead.class, "wholeTick", wholeTick);
+            TestUnsafe.setStatic(IslandFunctionHead.class, "born", born);
+        }
+    }
+
+    @Test
     void aMainOnlyLoopDoesNotInspectTheTimerQueueAtTheHead() throws Exception {
         World world = new World(0);
         FunctionPlan plan = new FunctionPlanFixture()
@@ -385,7 +451,7 @@ class FunctionPartitionedExecutionTest {
         }
         set(MinecraftServer.class, world.server, "levels", Map.of(net.minecraft.world.level.Level.OVERWORLD, world.level));
         set(MinecraftServer.class, world.server, "scheduledEvents", new ServerQueue());
-        assertFalse(IslandFunctionHead.beginTickFunctions(plan, world.server));
+        assertFalse(IslandFunctionHead.beginTickFunctions(plan, world.server, false));
     }
 
     @Test
