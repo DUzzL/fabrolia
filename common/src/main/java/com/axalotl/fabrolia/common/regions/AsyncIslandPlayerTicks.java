@@ -1676,6 +1676,8 @@ public final class AsyncIslandPlayerTicks {
                 && (replayDisposition == ReplayDisposition.LIFECYCLE_HANDOFF
                 || replayDisposition == ReplayDisposition.PACKET_HANDOFF)) {
             try {
+                // Main acknowledges these clicks before the island sends their blocks.
+                sendPredictedBlockCorrections(state, player, player.connection, owner);
                 synchronized (state) {
                     if (state.mainDisconnectPending) {
                         replayDisposition = ReplayDisposition.DISCONNECT;
@@ -2092,7 +2094,7 @@ public final class AsyncIslandPlayerTicks {
                         pending.state.lastIslandListenerPlayer = pending.player;
                     }
                     tickListenerAsConnectionLoop(pending.state, pending.listener, turnTick, pending.unitL, () -> {
-                        sendPredictedBlockCorrections(pending);
+                        sendPredictedBlockCorrections(pending.state, pending.player, pending.listener, pending.owner);
                         runUnderConnectionLoop(pending.listener, pending.listener::tick);
                     });
                     // Complete tick-local departure before post-physics source tracking sees the live player.
@@ -2166,7 +2168,7 @@ public final class AsyncIslandPlayerTicks {
         ListenerTurnAdmission admission = beginListenerOutsideLoop(pending.state, listener, turnTick, pending.unitL);
         if (admission != ListenerTurnAdmission.SKIP) {
             // Finish predicted-block ACKs while we still hold source island block access.
-            sendPredictedBlockCorrections(pending);
+            sendPredictedBlockCorrections(pending.state, pending.player, pending.listener, pending.owner);
         }
         synchronized (pending.state) {
             PlayerState state = pending.state;
@@ -2865,19 +2867,21 @@ public final class AsyncIslandPlayerTicks {
      * Polls and sends block updates journaled by this exact owner before {@code listener.tick()} emits the prediction
      * ACK.
      */
-    private static void sendPredictedBlockCorrections(PendingLate pending) {
+    private static void sendPredictedBlockCorrections(PlayerState state, ServerPlayer player,
+                                                      ServerGamePacketListenerImpl listener,
+                                                      IslandPlayerTurnSession.OwnerStamp owner) {
         Set<Long> sent = null;
         PredictedBlockChange correction;
-        while ((correction = pending.state.predictedBlockChanges.poll()) != null) {
-            if (!correction.owner.matchesExactly(pending.owner)) continue;
-            if (pending.listener.player != pending.player || pending.player.connection != pending.listener
-                    || pending.player.level() != ((IslandRegistry.PIsland) pending.owner.islandIdentity()).level) {
+        while ((correction = state.predictedBlockChanges.poll()) != null) {
+            if (!correction.owner.matchesExactly(owner)) continue;
+            if (listener.player != player || player.connection != listener
+                    || player.level() != ((IslandRegistry.PIsland) owner.islandIdentity()).level) {
                 continue;
             }
             if (sent == null) sent = new HashSet<>();
             if (!sent.add(correction.position)) continue;
             BlockPos pos = BlockPos.of(correction.position);
-            pending.listener.send(new ClientboundBlockUpdatePacket(pending.player.level(), pos));
+            listener.send(new ClientboundBlockUpdatePacket(player.level(), pos));
         }
     }
 

@@ -32,6 +32,11 @@ final class IslandBlockUse {
 
     private IslandBlockUse() {}
 
+    /** Other mods' listeners expect the server thread. */
+    private static boolean onMain() {
+        return MAIN_ONLY || ForeignMainWork.listensToBlockUse.getAsBoolean();
+    }
+
     // A clicked block can consume the click before placement. Do not call its menu or use methods
     // speculatively: even asking for a menu provider can open a chest or run foreign code.
     private static final ClassValue<Boolean> PASSIVE = new ClassValue<>() {
@@ -53,10 +58,12 @@ final class IslandBlockUse {
     };
 
     static boolean local(ServerboundUseItemOnPacket packet, ServerPlayer player, IslandRegistry.PIsland island) {
-        if (MAIN_ONLY || player.isSpectator() || player.containerMenu != player.inventoryMenu
+        if (onMain() || player.isSpectator() || player.containerMenu != player.inventoryMenu
                 || player.connection.getClass() != ServerGamePacketListenerImpl.class
                 || player.gameMode.getClass() != ServerPlayerGameMode.class) return false;
         ItemStack stack = player.getItemInHand(packet.hand());
+        // The items of a stack share the cache of what they can be placed on in adventure mode.
+        if (!stack.isEmpty() && !player.mayBuild()) return false;
         boolean placing = placement(stack);
         if (!placing && !stack.isEmpty() && (stack.getItem().getClass() != Item.class
                 || stack.get(DataComponents.BLOCK_TRANSFORMER) != null
@@ -101,7 +108,7 @@ final class IslandBlockUse {
     static boolean localWater(ServerPlayer player, IslandRegistry.PIsland island) {
         // This ray follows the rotation in use-in-air, not the previous click. Leave room for
         // the adjacent fluid cell and its neighbours even from the very edge of the chunk.
-        if (MAIN_ONLY || !(player.blockInteractionRange() <= 14)) return false;
+        if (onMain() || !(player.blockInteractionRange() <= 14)) return false;
         RegionizedServer runtime = RegionScheduler.forLevel(player.level());
         return runtime != null && ownsFootprint(runtime, island, player.level().getChunkSource(), player.blockPosition());
     }

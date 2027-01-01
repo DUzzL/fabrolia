@@ -4,8 +4,10 @@ import com.axalotl.fabrolia.common.FabroliaCommon;
 import com.axalotl.fabrolia.common.ParallelProcessor;
 import com.axalotl.fabrolia.common.commands.FabroliaCommand;
 import com.axalotl.fabrolia.common.config.OptimizationStatuses;
+import com.axalotl.fabrolia.common.regions.ForeignMainWork;
 import com.axalotl.fabrolia.common.regions.FreshBlockEntities;
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
+import com.axalotl.fabrolia.neoforge.compat.BlockUseListeners;
 import com.axalotl.fabrolia.neoforge.world.NeoForgeFreshBlockEntities;
 import com.mojang.brigadier.CommandDispatcher;
 import com.mojang.logging.LogUtils;
@@ -41,6 +43,7 @@ public class FabroliaNeoForge extends FabroliaCommon {
         this.initialize();
         FreshBlockEntities.install(new NeoForgeFreshBlockEntities());
         NeoForge.EVENT_BUS.register(this);
+        ForeignMainWork.listensToBlockUse = BlockUseListeners.find();
         LOGGER.info("Initializing Fabrolia Config...");
         // ModConfig.Type.LOCAL is both sides, not synced.
         container.registerConfig(ModConfig.Type.LOCAL, SPEC, FILE_NAME);

@@ -31,7 +31,6 @@ class PredictedBlockCorrectionWiringTest {
     private static final String A5 =
             "com/axalotl/fabrolia/common/regions/AsyncIslandPlayerTicks";
     private static final String PLAYER_STATE = A5 + "$PlayerState";
-    private static final String PENDING_LATE = A5 + "$PendingLate";
     private static final String CORRECTION = A5 + "$PredictedBlockChange";
     private static final String OWNER_STAMP =
             "com/axalotl/fabrolia/common/regions/IslandPlayerTurnSession$OwnerStamp";
@@ -121,7 +120,8 @@ class PredictedBlockCorrectionWiringTest {
     void correctionDrainPollsExactOwnerDeduplicatesAndDirectlySends()
             throws Exception {
         MethodNode drain = method(readClass(A5), "sendPredictedBlockCorrections",
-                "(L" + PENDING_LATE + ";)V");
+                "(L" + PLAYER_STATE + ";Lnet/minecraft/server/level/ServerPlayer;L" + LISTENER
+                        + ";L" + OWNER_STAMP + ";)V");
 
         int poll = callIndex(drain, "java/util/concurrent/ConcurrentLinkedQueue",
                 "poll", "()Ljava/lang/Object;");
@@ -149,7 +149,13 @@ class PredictedBlockCorrectionWiringTest {
         assertEquals(1, callCount(drain, LISTENER, "send"));
     }
 
-    
+    @Test
+    void refusedPacketSendsTheBlocksOfTheClicksBeforeItAheadOfMain() throws Exception {
+        MethodNode turn = method(readClass(A5), "runReservedTurn",
+                "(L" + A5 + "$TurnContext;L" + REGIONIZED_SERVER + ";)V");
+        int blocks = callIndex(turn, A5, "sendPredictedBlockCorrections", null);
+        assertTrue(blocks >= 0 && callIndex(turn, A5, "schedulePacketPrefixMainHandoffLocked", null) > blocks);
+    }
 
     @Test
     void targetProofAuthenticatesReplayThenComparesExactCurrentIslandIdentity()

@@ -24,6 +24,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.BooleanSupplier;
 import java.util.function.LongConsumer;
 
 /**
@@ -76,6 +77,9 @@ public final class ForeignMainWork {
     };
 
     private ForeignMainWork() {}
+
+    /** Set by the loader: does another mod listen to clicks on blocks or to their placement? */
+    public static volatile BooleanSupplier listensToBlockUse = () -> false;
 
     /** One piece of foreign code: the class of a listener or task, a mixin handler, an event, a packet. */
     private static final class Source {
