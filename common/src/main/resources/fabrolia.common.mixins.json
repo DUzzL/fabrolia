@@ -60,6 +60,7 @@
     "entity.EntityLevelCallbackAccessor",
     "entity.EnchantmentMixin",
     "entity.EntityMixin",
+    "entity.EntityMainTrackerSkipMixin",
     "entity.EntityFluidInteractionMixin",
     "entity.EntityNetherPortalInvoker",
     "entity.NetherSpectatorCandidatesMixin",

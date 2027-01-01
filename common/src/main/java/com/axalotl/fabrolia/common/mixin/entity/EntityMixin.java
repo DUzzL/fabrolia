@@ -9,6 +9,7 @@ import com.axalotl.fabrolia.common.regions.FailStops;
 import com.axalotl.fabrolia.common.regions.ForeignEntityEffects;
 import com.axalotl.fabrolia.common.regions.ForeignMainWork;
 import com.axalotl.fabrolia.common.regions.IslandMainCall;
+import com.axalotl.fabrolia.common.regions.MainTrackerSkip;
 import com.axalotl.fabrolia.common.regions.CrowdRandom;
 import com.axalotl.fabrolia.common.regions.MobTurn;
 import com.axalotl.fabrolia.common.regions.NetherPortalPlayerAccess;
@@ -101,6 +102,7 @@ public abstract class EntityMixin implements ParallelProcessor.TickGuard, Region
     @Override
     public void fabrolia$setPortalPending(boolean pending) {
         // Visibility marker only; main's teleport resolver owns the actual lifecycle mutation.
+        if (pending) MainTrackerSkip.invalidate((Entity) (Object) this);
         fabrolia$portalPending = pending;
     }
 

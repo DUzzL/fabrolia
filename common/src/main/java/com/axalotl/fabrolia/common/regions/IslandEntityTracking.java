@@ -883,6 +883,7 @@ public final class IslandEntityTracking {
                 scheduleMainPublication(tracker);
                 return false;
             }
+            MainTrackerSkip.prove(tracker, entity, runtime, island);
             return publishAndPairHeld(tracker, null);
         }
     }

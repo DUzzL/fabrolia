@@ -84,7 +84,7 @@ public final class RegionScheduler {
     private static volatile LifecycleState lifecycleState = LifecycleState.STOPPED;
     private static volatile boolean retiring;
     private static Thread lifecycleOwner;
-    private static long lifecycleGeneration;
+    private static volatile long lifecycleGeneration;
 
     /** Failure published while no pool reference is available (startup/teardown edge). */
     private static volatile Throwable orphanFatalFailure;
@@ -270,6 +270,8 @@ public final class RegionScheduler {
     }
 
     public static boolean isActive() { return active; }
+
+    static long activeTrackingGeneration() { return active ? lifecycleGeneration : 0L; }
 
     /** True once no island holds world state and Main has finished any failure write-back. */
     public static boolean isGone() {

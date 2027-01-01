@@ -7,6 +7,7 @@ import com.axalotl.fabrolia.common.regions.IslandPendingPairing;
 import com.axalotl.fabrolia.common.regions.IslandPendingPairing.Removal;
 import com.axalotl.fabrolia.common.regions.IslandRegistry;
 import com.axalotl.fabrolia.common.regions.IslandTrackedEntityAccess;
+import com.axalotl.fabrolia.common.regions.MainTrackerSkip;
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
 import com.axalotl.fabrolia.common.regions.ServerEntityTrackerAccess;
 import com.axalotl.fabrolia.common.regions.TrackedEntityPassAccess;
@@ -41,9 +42,16 @@ import java.util.function.Consumer;
 
 @Mixin(value = ChunkMap.TrackedEntity.class)
 public abstract class ChunkMapTrackedEntityMixin
-        implements IslandTrackedEntityAccess, TrackedEntityPassAccess, ConcurrentIdentitySet.Keyed {
+        implements IslandTrackedEntityAccess, TrackedEntityPassAccess, ConcurrentIdentitySet.Keyed, MainTrackerSkip.Access {
 
     @Unique private ConcurrentIdentitySet.IdentityKey<?> fabrolia$identityKey;
+    @Unique private volatile MainTrackerSkip.Proof fabrolia$mainTrackerProof;
+
+    @Override
+    public MainTrackerSkip.Proof fabrolia$mainTrackerProof() { return this.fabrolia$mainTrackerProof; }
+
+    @Override
+    public void fabrolia$mainTrackerProof(MainTrackerSkip.Proof proof) { this.fabrolia$mainTrackerProof = proof; }
 
     @Override
     public ConcurrentIdentitySet.IdentityKey<?> fabrolia$identityKey() {
@@ -402,6 +410,7 @@ public abstract class ChunkMapTrackedEntityMixin
 
     @Override
     public synchronized void fabrolia$setIslandTrackingOwner(IslandRegistry.PIsland island) {
+        MainTrackerSkip.invalidate(this.fabrolia$mainTrackerProof);
         this.fabrolia$islandTrackingOwner = island;
     }
 
@@ -472,8 +481,12 @@ public abstract class ChunkMapTrackedEntityMixin
     private boolean fabrolia$islandPublishedBeforeRangeRead(@Coerce Object distanceManager,
                                                            long chunk, Operation<Boolean> original) {
         IslandRegistry.PIsland owner = this.fabrolia$islandTrackingOwner;
-        if (owner != null && IslandEntityTracking.ownerPublishesForMainPass(
-                owner, this.fabrolia$islandTrackingState, this.entity)) return false;
+        if (owner != null) {
+            int state = this.fabrolia$islandTrackingState;
+            MainTrackerSkip.Proof proof = this.fabrolia$mainTrackerProof;
+            if (proof != null && proof.allows(owner, state)) return false;
+            if (IslandEntityTracking.ownerPublishesForMainPass(owner, state, this.entity)) return false;
+        }
         return original.call(distanceManager, chunk);
     }
 
