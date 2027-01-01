@@ -1,12 +1,14 @@
 package com.axalotl.fabrolia.common.parallelised.utils;
 
 import com.axalotl.fabrolia.common.mixin.entity.EntityLookupMixin;
+import com.axalotl.fabrolia.common.mixin.utils.SynchronisePlugin;
 import com.axalotl.fabrolia.common.regions.FunctionPassMark;
 import com.axalotl.fabrolia.common.testsupport.TestAsm;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import it.unimi.dsi.fastutil.ints.Int2ObjectMap;
 import it.unimi.dsi.fastutil.objects.ObjectCollection;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Holder;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.entity.EntityAccess;
 import net.minecraft.world.level.entity.EntityInLevelCallback;
@@ -17,6 +19,7 @@ import org.junit.jupiter.api.Timeout;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.tree.ClassNode;
 import org.objectweb.asm.tree.FieldInsnNode;
+import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
@@ -71,6 +74,54 @@ class VisibleEntityOrderTest {
             walk.next();
             walk.remove();
         });
+    }
+
+    @Test
+    void replacingALaterIdCanIntroduceAMatchBeyondTheLastSelectedSlot() {
+        VisibleEntityOrder<String> order = new VisibleEntityOrder<>();
+        Object arrow = new Object(), pig = new Object();
+        order.enter(7, "first", arrow);
+        order.enter(3, "pig", pig);
+        var exact = order.ofType(arrow);
+        var tagged = order.ofTypes(List.of(Holder.direct(arrow)));
+        for (var walk : List.of(exact, tagged)) assertEquals("first", walk.next());
+        order.enter(3, "replacement", arrow);
+        order.enter(9, "new arrival", arrow);
+        for (var walk : List.of(exact, tagged)) {
+            assertEquals("replacement", walk.next());
+            assertFalse(walk.hasNext());
+        }
+    }
+
+    @Test
+    void tagUnionKeepsOrderAcrossReplacementCompactionAndReentry() {
+        VisibleEntityOrder<Integer> order = new VisibleEntityOrder<>();
+        Object arrow = new Object(), spectral = new Object(), other = new Object();
+        for (int i = 0; i < 300; i++) order.enter(i, i, i % 2 == 0 ? other : arrow);
+        order.enter(4, 400, spectral);
+        var both = List.of(Holder.direct(spectral), Holder.direct(arrow));
+        var walk = order.ofTypes(both);
+        var exact = order.ofType(arrow);
+        assertEquals(1, walk.next());
+        for (int i = 5; i < 299; i++) order.leave(i);
+        order.leave(1);
+        order.enter(1, 100, arrow);
+        List<Integer> seen = new ArrayList<>();
+        walk.forEachRemaining(seen::add);
+        assertEquals(List.of(3, 400, 299), seen);
+        seen.clear();
+        exact.forEachRemaining(seen::add);
+        assertEquals(List.of(3, 299), seen);
+        seen.clear();
+        order.ofTypes(both).forEachRemaining(seen::add);
+        assertEquals(List.of(3, 400, 299, 100), seen);
+        seen.clear();
+        order.ofType(arrow).forEachRemaining(seen::add);
+        assertEquals(List.of(3, 299, 100), seen);
+        order.enter(5, 500);
+        seen.clear();
+        order.ofType(spectral).forEachRemaining(seen::add);
+        assertEquals(List.of(400, 500), seen);
     }
 
     /** The mixin beside vanilla's own lookup, through the same life of a level. */
@@ -220,6 +271,21 @@ class VisibleEntityOrderTest {
             if (method.instructions.get(i) instanceof FieldInsnNode f && f.getOpcode() == opcode && f.name.equals(field)) return i;
         }
         throw new AssertionError(method.name + " has no such access of " + field);
+    }
+
+    @Test
+    void anExternalObserverBeforeTryCastMustSeeRejectedEntities() throws Exception {
+        var plugin = new SynchronisePlugin();
+        String full = org.objectweb.asm.Type.getInternalName(SelectorTypeTag.FullWalk.class);
+        ClassNode lookup = TestAsm.readClass(EntityLookup.class);
+        plugin.postApply(EntityLookup.class.getName(), lookup, EntityLookupMixin.class.getName(), null);
+        assertFalse(lookup.interfaces.contains(full));
+        MethodNode walk = TestAsm.method(lookup, "getEntities");
+        var cast = TestAsm.calls(walk).stream().filter(call -> call.name.equals("tryCast")).findFirst().orElseThrow();
+        walk.instructions.insertBefore(cast, new MethodInsnNode(Opcodes.INVOKESTATIC,
+                "other/Observer", "visit", "()V", false));
+        plugin.postApply(EntityLookup.class.getName(), lookup, EntityLookupMixin.class.getName(), null);
+        assertTrue(lookup.interfaces.contains(full));
     }
 
     /** Vanilla walks its map in these two methods, and both on both loaders are led to the order. */
