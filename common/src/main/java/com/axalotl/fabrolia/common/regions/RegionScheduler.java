@@ -1591,6 +1591,19 @@ public final class RegionScheduler {
                 turnTaken(level, entity);
                 return;
             }
+            Entity currentVehicle = entity.getVehicle();
+            if (currentVehicle != null) {
+                // Keep portal-pending rides intact; otherwise match vanilla's root-loop passenger skip.
+                if (currentVehicle instanceof ParallelProcessor.TickGuard vg && vg.fabrolia$isPortalPending()) {
+                    return;
+                }
+                if (!currentVehicle.isRemoved() && currentVehicle.hasPassenger(entity)) {
+                    if (!(entity instanceof ServerPlayer)) entity.checkDespawn();
+                    return;
+                }
+                entity.stopRiding();
+                if (entity.getVehicle() != null) return;
+            }
             IslandFunctionHead.runMainSyncEntityPass(entity, mainClaimOwnerOf(entity), level.getServer());
             entity.checkDespawn();
             if (!entity.isRemoved()) {
