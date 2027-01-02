@@ -14,6 +14,7 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.raid.Raid;
 import net.minecraft.world.level.BlockEventData;
 import net.minecraft.world.level.LocalMobCapCalculator;
+import net.minecraft.world.level.PotentialCalculator;
 import net.minecraft.world.level.block.entity.BlockEntity;
 
 import java.time.Instant;
@@ -466,6 +467,8 @@ public final class IslandRegistry {
         public long purgeLastAdvanceWall;
         /** Last published global-cap census ({@link SpawnCapLanes}), written once per unit. */
         public volatile int[] spawnCapSlot;
+        /** Mob spawn charges of the same census; immutable after publication. */
+        public volatile List<PotentialCalculator.PointCharge> spawnCharges = List.of();
         /** Per-player local mob counts from the last chunk pass; immutable after publication. */
         public volatile Map<ServerPlayer, LocalMobCapCalculator.MobCounts> spawnLocalMobCounts;
         /** ServerCore random-tick chunks, replaced whole by Main because its ChunkTickManager is Main-mutated.

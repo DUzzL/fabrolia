@@ -6,6 +6,7 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.MobCategory;
 import net.minecraft.world.level.LocalMobCapCalculator;
 import net.minecraft.world.level.NaturalSpawner;
+import net.minecraft.world.level.PotentialCalculator;
 
 import java.util.HashMap;
 import java.util.List;
@@ -27,6 +28,7 @@ public final class SpawnCapLanes {
     public record PublishedState(NaturalSpawner.SpawnState source, NaturalSpawner.SpawnState view) {}
 
     private volatile int[] globalLane;
+    private volatile List<PotentialCalculator.PointCharge> globalCharges = List.of();
 
     public static int[] slot(Object2IntMap<MobCategory> counts, int spawnableChunks) {
         int[] slot = new int[CATEGORIES + 1];
@@ -44,6 +46,25 @@ public final class SpawnCapLanes {
 
     public void publishGlobalLane(int[] slot) {
         this.globalLane = slot;
+    }
+
+    public void publishGlobalCharges(List<PotentialCalculator.PointCharge> charges) {
+        this.globalCharges = charges;
+    }
+
+    /** Appends every live island's charges except {@code exclude}, plus the global lane when requested. */
+    public void addCharges(PotentialCalculator target, List<IslandRegistry.PIsland> islands,
+                           IslandRegistry.PIsland exclude, boolean includeGlobalLane) {
+        for (int i = 0, n = islands.size(); i < n; i++) {
+            IslandRegistry.PIsland island = islands.get(i);
+            if (island == exclude || island.retired) continue;
+            List<PotentialCalculator.PointCharge> lane = island.spawnCharges;
+            if (lane != null && !lane.isEmpty()) target.charges.addAll(lane);
+        }
+        if (includeGlobalLane) {
+            List<PotentialCalculator.PointCharge> global = this.globalCharges;
+            if (global != null && !global.isEmpty()) target.charges.addAll(global);
+        }
     }
 
     /** Sum of every live island slot except {@code exclude}, plus the global lane when requested. */

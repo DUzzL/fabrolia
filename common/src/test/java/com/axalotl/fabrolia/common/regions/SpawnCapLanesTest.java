@@ -4,13 +4,16 @@ import com.axalotl.fabrolia.common.testsupport.TestSources;
 import com.axalotl.fabrolia.common.testsupport.TestUnsafe;
 import it.unimi.dsi.fastutil.objects.Object2IntOpenHashMap;
 import net.minecraft.SharedConstants;
+import net.minecraft.core.BlockPos;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.MobCategory;
 import net.minecraft.world.level.LocalMobCapCalculator;
+import net.minecraft.world.level.PotentialCalculator;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -168,5 +171,82 @@ class SpawnCapLanesTest {
         assertTrue(readMethod.contains("SpawnCapLanes.sumLocalCounts(")
                         && readMethod.contains("this.fabrolia$publishedState"),
                 "getLastSpawnState must cache the combined SpawnState on demand without altering spawning");
+    }
+
+    @Test
+    void addChargesMatchesSingleVanillaPotentialAcrossIslandsAndGlobalLane() {
+        IslandRegistry.PIsland islandA = new IslandRegistry.PIsland(1L, 0L);
+        IslandRegistry.PIsland islandB = new IslandRegistry.PIsland(2L, 0L);
+        IslandRegistry.PIsland retired = new IslandRegistry.PIsland(3L, 0L);
+        IslandRegistry.PIsland unpublished = new IslandRegistry.PIsland(4L, 0L);
+
+        // 110 endermen on island B at x=770 exceed warped forest's 0.12 budget at island A (x=0).
+        List<PotentialCalculator.PointCharge> bCharges = new ArrayList<>();
+        for (int i = 0; i < 110; i++) {
+            bCharges.add(new PotentialCalculator.PointCharge(new BlockPos(770, 64, i % 16), 1.0));
+        }
+        islandB.spawnCharges = List.copyOf(bCharges);
+        // Stale charge on island A must not be duplicated when A supplies its own fresh calculator.
+        islandA.spawnCharges = List.of(new PotentialCalculator.PointCharge(new BlockPos(5, 64, 0), 1.0));
+        retired.spawnCharges = List.of(new PotentialCalculator.PointCharge(new BlockPos(1, 64, 0), 100.0));
+        retired.retired = true;
+
+        SpawnCapLanes lanes = new SpawnCapLanes();
+        List<PotentialCalculator.PointCharge> global = List.of(
+                new PotentialCalculator.PointCharge(new BlockPos(500, 64, 0), 0.7));
+        lanes.publishGlobalCharges(global);
+
+        PotentialCalculator islandAPotential = new PotentialCalculator();
+        BlockPos ownMob = new BlockPos(40, 64, 0);
+        islandAPotential.addCharge(ownMob, 1.0);
+        List<IslandRegistry.PIsland> islands = List.of(islandA, islandB, retired, unpublished);
+
+        BlockPos testPos = new BlockPos(0, 64, 0);
+        assertTrue(islandAPotential.getPotentialEnergyChange(testPos, 1.0) <= 0.12,
+                "without other islands' charges, warped forest spawning at x=0 looks open");
+
+        lanes.addCharges(islandAPotential, islands, islandA, true);
+
+        PotentialCalculator vanilla = new PotentialCalculator();
+        vanilla.addCharge(ownMob, 1.0);
+        for (int i = 0; i < 110; i++) vanilla.addCharge(new BlockPos(770, 64, i % 16), 1.0);
+        vanilla.addCharge(new BlockPos(500, 64, 0), 0.7);
+
+        double combined = islandAPotential.getPotentialEnergyChange(testPos, 1.0);
+        double expected = vanilla.getPotentialEnergyChange(testPos, 1.0);
+        assertEquals(expected, combined, 1e-12);
+        assertTrue(combined > 0.12, "other islands' charges must block warped forest spawning as in vanilla");
+
+        // Later afterSpawn additions on island A must not mutate any published lane snapshot.
+        islandAPotential.addCharge(new BlockPos(2, 64, 0), 1.0);
+        assertEquals(110, islandB.spawnCharges.size());
+        assertEquals(1, global.size());
+
+        // Main's lane (exclude=null, includeGlobalLane=false) adds all live islands to its own global charges.
+        PotentialCalculator mainPotential = new PotentialCalculator();
+        mainPotential.addCharge(new BlockPos(500, 64, 0), 0.7);
+        lanes.addCharges(mainPotential, islands, null, false);
+        PotentialCalculator mainVanilla = new PotentialCalculator();
+        mainVanilla.addCharge(new BlockPos(500, 64, 0), 0.7);
+        mainVanilla.addCharge(new BlockPos(5, 64, 0), 1.0);
+        for (int i = 0; i < 110; i++) mainVanilla.addCharge(new BlockPos(770, 64, i % 16), 1.0);
+        assertEquals(mainVanilla.getPotentialEnergyChange(testPos, 1.0),
+                mainPotential.getPotentialEnergyChange(testPos, 1.0), 1e-12);
+    }
+
+    @Test
+    void spawnChargesArePublishedBeforeAddingOtherLanes() throws Exception {
+        String cache = TestSources.fabroliaSourceOrThrow("common/mixin/server/ServerChunkCacheMixin.java");
+        String tickIsland = TestSources.section(cache, "fabrolia$tickIslandChunks(", "\n    @Unique\n");
+        int islandPublish = tickIsland.indexOf("island.spawnCharges = List.copyOf(");
+        int islandCombine = tickIsland.indexOf("rs.spawnCapLanes.addCharges(census.potential(),", islandPublish);
+        assertTrue(islandPublish >= 0 && islandCombine > islandPublish,
+                "island.spawnCharges must be published before appending other lanes' charges");
+
+        String mainLane = TestSources.section(cache, "fabrolia$laneCensusPassthrough(", "\n    @Inject(");
+        int mainPublish = mainLane.indexOf("rs.spawnCapLanes.publishGlobalCharges(List.copyOf(");
+        int mainCombine = mainLane.indexOf("rs.spawnCapLanes.addCharges(state.spawnPotential,", mainPublish);
+        assertTrue(mainPublish >= 0 && mainCombine > mainPublish,
+                "globalCharges must be published before appending island charges to Main's SpawnState");
     }
 }

@@ -947,6 +947,7 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
         NaturalSpawner.ChunkGetter getter = chunkGetter;
         int stateChunkCount = spawnableChunkCount;
         int laneChunkCount = spawnableChunkCount;
+        List<IslandRegistry.PIsland> islands = null;
         int[] islandSlots = null;
         if (lanes) {
             if (!ParallelSpawnHelper.incrementalCensusActive()
@@ -961,7 +962,8 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
                 if (rs.islandOwnerOfChunk(chunkKey) == null) lanePlayerChunks.add(chunkKey);
             });
             laneChunkCount = NaturalSpawnChunks.count(lanePlayerChunks);
-            islandSlots = rs.spawnCapLanes.sum(rs.islandRegistry().identitySnapshot(), null, false);
+            islands = rs.islandRegistry().identitySnapshot();
+            islandSlots = rs.spawnCapLanes.sum(islands, null, false);
             stateChunkCount = laneChunkCount + islandSlots[SpawnCapLanes.CHUNKS];
         }
         NaturalSpawner.SpawnState state =
@@ -972,6 +974,8 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
             for (int i = 0; i < SpawnCapLanes.CATEGORIES; i++) {
                 if (islandSlots[i] != 0) counts.addAndGet(i, islandSlots[i]);
             }
+            rs.spawnCapLanes.publishGlobalCharges(List.copyOf(state.spawnPotential.charges));
+            rs.spawnCapLanes.addCharges(state.spawnPotential, islands, null, false);
         }
         return state;
     }
@@ -1549,8 +1553,7 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
      * Vanilla {@code ServerChunkCache.tickChunks} scoped to one island, committed in order by the
      * island coordinator (inhabited time, lane census + summed {@link SpawnCapLanes} global cap,
      * shuffled spawning/thunder chunks, and random/fluid ticks). {@code customSpawners} stay
-     * level-wide on Main. The local cap is exact; the potential calculator sees only this island's
-     * charges, a deliberate approximation (others are at least 128 blocks away).
+     * level-wide on Main. The local cap is exact, and spawn charges are combined across all lanes.
      */
     @Override
     public void fabrolia$tickIslandChunks(RegionizedServer rs, IslandRegistry.PIsland island,
@@ -1589,8 +1592,11 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
 
         int[] own = SpawnCapLanes.slot(census.counts(), candidates.size());
         island.spawnCapSlot = own;
-        int[] total = rs.spawnCapLanes.sum(rs.islandRegistry().identitySnapshot(), island, true);
+        island.spawnCharges = List.copyOf(census.potential().charges);
+        List<IslandRegistry.PIsland> islands = rs.islandRegistry().identitySnapshot();
+        int[] total = rs.spawnCapLanes.sum(islands, island, true);
         SpawnCapLanes.add(total, own);
+        rs.spawnCapLanes.addCharges(census.potential(), islands, island, true);
         NaturalSpawner.SpawnState state = new NaturalSpawner.SpawnState(
                 total[SpawnCapLanes.CHUNKS], SpawnCapLanes.counts(total),
                 census.potential(), localMobCap);

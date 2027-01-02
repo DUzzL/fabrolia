@@ -14,6 +14,7 @@ accessible method net/minecraft/server/level/ServerLevel doBlockEvent (Lnet/mine
 accessible class net/minecraft/server/level/ServerLevel$EntityCallbacks
 accessible class net/minecraft/server/level/ThreadedLevelLightEngine$TaskType
 accessible class net/minecraft/world/level/PotentialCalculator$PointCharge
+accessible field net/minecraft/world/level/PotentialCalculator charges Ljava/util/List;
 accessible class net/minecraft/world/level/block/entity/BeehiveBlockEntity$BeeData
 accessible class net/minecraft/world/level/entity/PersistentEntitySectionManager$Callback
 accessible field net/minecraft/world/level/LocalMobCapCalculator playerMobCounts Ljava/util/Map;
