@@ -84,6 +84,9 @@ public class SynchronisePlugin implements IMixinConfigPlugin {
         mixin2MethodsExcludeMap.put("com.axalotl.fabrolia.common.mixin.utils.SyncAllMixin", "getNodeEvaluator");
         mixin2MethodsExcludeMap.put("com.axalotl.fabrolia.common.mixin.utils.SyncAllMixin", "stop");
         mixin2MethodsExcludeMap.put("com.axalotl.fabrolia.common.mixin.utils.SyncAllMixin", "fabrolia$routedStop");
+        // equals and compareTo ask the other list too: two threads comparing a pair both ways would deadlock.
+        mixin2MethodsExcludeMap.put(FASTUTIL_MIXIN, "equals");
+        mixin2MethodsExcludeMap.put(FASTUTIL_MIXIN, "compareTo");
         syncAllSet.add(FASTUTIL_MIXIN);
         syncAllSet.add("com.axalotl.fabrolia.common.mixin.utils.SyncAllMixin");
     }
