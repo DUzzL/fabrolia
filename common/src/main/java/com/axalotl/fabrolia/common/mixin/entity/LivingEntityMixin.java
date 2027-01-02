@@ -12,6 +12,7 @@ import com.axalotl.fabrolia.common.regions.RaidOwnership;
 import com.axalotl.fabrolia.common.utils.EffectMap;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import net.minecraft.core.Holder;
 import net.minecraft.network.syncher.EntityDataAccessor;
 import net.minecraft.server.level.ServerLevel;
@@ -23,6 +24,7 @@ import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.TamableAnimal;
 import net.minecraft.world.entity.ai.attributes.AttributeInstance;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
@@ -76,6 +78,17 @@ public abstract class LivingEntityMixin extends Entity {
 
     public LivingEntityMixin(EntityType<?> type, Level world) {
         super(type, world);
+    }
+
+    /** Damage, a snapped leash or deep water frees a pet only after its island let the tick begin. */
+    @WrapOperation(method = "tick", at = @At(value = "INVOKE",
+            target = "Lnet/minecraft/world/entity/LivingEntity;aiStep()V"))
+    private void fabrolia$freedPetMayLandElsewhere(LivingEntity self, Operation<Void> original) {
+        if (self instanceof TamableAnimal pet && IslandMainCall.petLeavesIsland(pet)) {
+            if (CrowdRandom.ENABLED) MobTurn.gate("teleport");
+            if (IslandMainCall.runHere("a pet's teleport", () -> original.call(self))) return;
+        }
+        original.call(self);
     }
 
     /** Damage that the tick of another island deals, such as a mod that links the health of two mobs. */

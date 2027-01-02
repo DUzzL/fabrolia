@@ -2,6 +2,7 @@ package com.axalotl.fabrolia.common.regions;
 
 import com.axalotl.fabrolia.common.ParallelProcessor;
 import net.minecraft.server.MinecraftServer;
+import net.minecraft.world.entity.TamableAnimal;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -54,6 +55,14 @@ public final class IslandMainCall {
         EpochDomain domain = worker.currentDomain;
         if (domain == null && worker.currentRegion != null) domain = worker.currentRegion.domain;
         return domain == null ? null : domain.owner;
+    }
+
+    /** True if {@code pet} may now teleport out of the running island, which ticks it without a hold on its owner's. */
+    public static boolean petLeavesIsland(TamableAnimal pet) {
+        if (!inIslandTick() || ((RegionWorkerThread) Thread.currentThread()).petWithoutLanding == pet) return false;
+        IslandRegistry.PIsland island = runningIsland();
+        return island != null && ParallelProcessor.teleportsToOwnerOutsideIsland(
+                pet, RegionScheduler.forLevel(island.domainLevel()), island);
     }
 
     /** Runs {@code vanillaCall} on Main (or defers it and returns {@code unanswered} if this thread cannot park). */
