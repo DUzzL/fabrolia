@@ -3,8 +3,6 @@ package com.axalotl.fabrolia.common.regions;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.ChunkPos;
 
-import java.util.Iterator;
-import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.LongAdder;
 
@@ -13,23 +11,18 @@ import java.util.concurrent.atomic.LongAdder;
  * and scheduled-tick ({@link #schedTicksAt}) phases may see them, preventing island workers from
  * ticking a newly loaded chunk one tick ahead of Main's corresponding phase.
  *
- * <p>Only start of ticking is delayed; stopping takes effect immediately. Stamps are pruned once
- * every island is past them ({@link #atMainSlot}), or oldest entries dropped past {@link #CAP}.
+ * <p>Only start of ticking is delayed; stopping takes effect immediately. Stamps are pruned once every
+ * island is past them or {@link MainClock#OVERLOAD_LAG} ticks behind them ({@link #atMainSlot}).
  * Limit: a change Main makes between publishing T and the level's block-entity phase can reach an island that
  * already ran T; the first tick is then T+1.
  */
 public final class NewlyTickingChunks {
 
-    static final int CAP = 65_536;
-    static final long CAP_KEEP_TICKS = 1_200L;
-
     static final LongAdder STAMPED = new LongAdder();
     static final LongAdder HELD = new LongAdder();
     static final LongAdder PRUNED = new LongAdder();
-    static final LongAdder DROPPED = new LongAdder();
     static final LongAdder SCHED_HELD = new LongAdder();
     static final LongAdder SCHED_PRUNED = new LongAdder();
-    static final LongAdder SCHED_DROPPED = new LongAdder();
 
     /** Owned by the level's chunk map ({@code ChunkMapMixin}). */
     public interface Access {
@@ -89,19 +82,24 @@ public final class NewlyTickingChunks {
     }
 
     boolean ticksAt(long chunkKey, long tick) {
-        if (since.isEmpty()) return true;
-        Long from = since.get(chunkKey);
-        if (from == null || from <= tick) return true;
-        HELD.increment();
-        return false;
+        return reached(since, chunkKey, tick, HELD);
     }
 
     /** Whether an island scheduled-tick lane may collect containers of {@code chunkKey} at {@code tick}. */
     public boolean schedTicksAt(long chunkKey, long tick) {
-        if (schedSince.isEmpty()) return true;
-        Long from = schedSince.get(chunkKey);
+        return reached(schedSince, chunkKey, tick, SCHED_HELD);
+    }
+
+    private static boolean reached(ConcurrentHashMap<Long, Long> stamps, long chunkKey, long tick, LongAdder held) {
+        if (stamps.isEmpty()) return true;
+        Long from = stamps.get(chunkKey);
         if (from == null || from <= tick) return true;
-        SCHED_HELD.increment();
+        // An island far behind Main would leave the chunk standing until it has caught up.
+        if (from - tick >= MainClock.OVERLOAD_LAG) {
+            stamps.remove(chunkKey, from);
+            return true;
+        }
+        held.increment();
         return false;
     }
 
@@ -123,7 +121,9 @@ public final class NewlyTickingChunks {
     void mainSlot(long now, long nextIslandTick) {
         lastMainSlot = now;
         if (since.isEmpty() && schedSince.isEmpty()) return;
-        prune(Math.min(now, nextIslandTick), now);
+        long reached = Math.max(Math.min(now, nextIslandTick), now - MainClock.OVERLOAD_LAG);
+        prune(since, reached, PRUNED);
+        prune(schedSince, reached, SCHED_PRUNED);
     }
 
     private static long nextIslandTick(ServerLevel level) {
@@ -136,28 +136,12 @@ public final class NewlyTickingChunks {
         return min;
     }
 
-    void prune(long reached, long now) {
-        prune(since, reached, now, PRUNED, DROPPED);
-        prune(schedSince, reached, now, SCHED_PRUNED, SCHED_DROPPED);
-    }
-
-    private static void prune(ConcurrentHashMap<Long, Long> stamps, long reached, long now,
-                              LongAdder pruned, LongAdder dropped) {
-        if (stamps.isEmpty()) return;
-        for (Iterator<Map.Entry<Long, Long>> it = stamps.entrySet().iterator(); it.hasNext(); ) {
-            if (it.next().getValue() <= reached) {
-                it.remove();
-                pruned.increment();
-            }
-        }
-        if (stamps.size() <= CAP) return;
-        long floor = now - CAP_KEEP_TICKS;
-        for (Iterator<Map.Entry<Long, Long>> it = stamps.entrySet().iterator(); it.hasNext(); ) {
-            if (it.next().getValue() <= floor) {
-                it.remove();
-                dropped.increment();
-            }
-        }
+    private static void prune(ConcurrentHashMap<Long, Long> stamps, long reached, LongAdder pruned) {
+        stamps.values().removeIf(from -> {
+            if (from > reached) return false;
+            pruned.increment();
+            return true;
+        });
     }
 
     int size() {
@@ -176,9 +160,7 @@ public final class NewlyTickingChunks {
         return " newlyTickingStamped=" + STAMPED.sum()
                 + " newlyTickingHeld=" + HELD.sum()
                 + " newlyTickingPruned=" + PRUNED.sum()
-                + " newlyTickingDropped=" + DROPPED.sum()
                 + " newlyTickingSchedHeld=" + SCHED_HELD.sum()
-                + " newlyTickingSchedPruned=" + SCHED_PRUNED.sum()
-                + " newlyTickingSchedDropped=" + SCHED_DROPPED.sum();
+                + " newlyTickingSchedPruned=" + SCHED_PRUNED.sum();
     }
 }

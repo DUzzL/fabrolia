@@ -50,6 +50,19 @@ final class NewlyTickingChunksTest {
     }
 
     @Test
+    void anIslandFarBehindDoesNotWaitForMainsTick() {
+        NewlyTickingChunks chunks = new NewlyTickingChunks(null);
+        chunks.entered(CHUNK, 100);
+        chunks.entered(OTHER, 100);
+        assertFalse(chunks.ticksAt(CHUNK, 96));
+        assertFalse(chunks.schedTicksAt(CHUNK, 96));
+        assertTrue(chunks.ticksAt(OTHER, 95));
+        assertTrue(chunks.schedTicksAt(OTHER, 95));
+        assertTrue(chunks.ticksAt(OTHER, 96), "once it ticks, it keeps ticking");
+        assertTrue(chunks.schedTicksAt(OTHER, 96));
+    }
+
+    @Test
     void theNewestStampOfAChunkCounts() {
         NewlyTickingChunks chunks = new NewlyTickingChunks(null);
         chunks.mainSlot(705, Long.MAX_VALUE);
@@ -79,17 +92,14 @@ final class NewlyTickingChunksTest {
     }
 
     @Test
-    void pastTheCapOnlyOldStampsAreDroppedAndCounted() {
+    void anIslandFarBehindKeepsNoStamps() {
         NewlyTickingChunks chunks = new NewlyTickingChunks(null);
-        chunks.mainSlot(100, Long.MAX_VALUE);
-        for (int i = 0; i <= NewlyTickingChunks.CAP; i++) chunks.entered(NewlyTickingChunks.key(i, 1_000), 100);
-        chunks.entered(CHUNK, 5_000);               // a fresh stamp (5000: before the slot of 5000)
-        long dropped = NewlyTickingChunks.DROPPED.sum();
-        chunks.mainSlot(5_001, 0);                  // an island far behind keeps every stamp...
-        assertEquals(1, chunks.size(), "...but the cap drops the stamps older than CAP_KEEP_TICKS");
-        assertEquals(dropped + NewlyTickingChunks.CAP + 1, NewlyTickingChunks.DROPPED.sum());
-        assertFalse(chunks.ticksAt(CHUNK, 4_999));
-        assertTrue(chunks.ticksAt(CHUNK, 5_000));
+        chunks.entered(CHUNK, 100);
+        chunks.mainSlot(104, 50);
+        assertEquals(1, chunks.size());
+        chunks.mainSlot(105, 50);
+        assertEquals(0, chunks.size());
+        assertEquals(0, chunks.schedSize());
     }
 
     /**
