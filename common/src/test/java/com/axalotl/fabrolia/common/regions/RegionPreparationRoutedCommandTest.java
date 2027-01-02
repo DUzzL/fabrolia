@@ -276,6 +276,53 @@ class RegionPreparationRoutedCommandTest {
         }
     }
 
+    /** A command block's /reload runs the server's queue under the fence, and with it another island's drain. */
+    @Test
+    void reloadUnderTheRoutedFenceLeavesALaterBodyForTheNextDrain() throws Throwable {
+        reloadUnderRoutedFenceLeavesLaterBody(true);
+    }
+
+    /** Pre-entity routed bodies (function head, command block, raid) are never held by player order. */
+    @Test
+    void reloadUnderTheRoutedFenceLeavesALaterFencedBodyForTheNextDrain() throws Throwable {
+        reloadUnderRoutedFenceLeavesLaterBody(false);
+    }
+
+    private static void reloadUnderRoutedFenceLeavesLaterBody(boolean riddenOrdinal) throws Throwable {
+        try (Fixture f = new Fixture(ServerLevel.class, 2, new long[]{3L})) {
+            var other = f.extra.getFirst();
+            var failure = new AtomicReference<Throwable>();
+            var claimed = new CountDownLatch(1);
+            var done = new CountDownLatch(2);
+            var order = new CopyOnWriteArrayList<String>();
+            f.pool.start();
+            assertTrue(f.pool.enqueueUnit(() -> islandUnit(f, f.island, 9_100L, failure, done, () ->
+                    IslandCommands.routeFencedIslandBody(f.runtime, f.island, "reload", () -> {
+                        var reloaded = new AtomicBoolean();
+                        f.server.schedule(new TickTask(0, () -> reloaded.set(true)));
+                        f.server.managedBlock(reloaded::get); // The end of MinecraftServer.reloadResources.
+                        return order.add("reload");
+                    }))));
+            await(f.published, "the reload was not routed");
+            assertTrue(f.pool.enqueueUnit(() -> islandUnit(f, other, 9_100L, failure, done, () -> {
+                claimed.countDown();
+                while (IslandCommands.hasRoutedPending()) Thread.onSpinWait(); // Until Main's fence waits for this unit.
+                if (riddenOrdinal) {
+                    IslandCommands.routeEntityOrdinal(f.runtime, other, () -> order.add("ridden boat"));
+                } else {
+                    IslandCommands.routeFencedIslandBody(f.runtime, other, "raid tick", () -> order.add("raid tick"));
+                }
+            })));
+            await(claimed, "the second unit never began");
+            IslandCommands.drainRoutedBatch(true);
+            assertEquals(List.of("reload"), order);
+            IslandCommands.drainRoutedBatch(true);
+            await(done, "the units never ended");
+            assertEquals(List.of("reload", riddenOrdinal ? "ridden boat" : "raid tick"), order);
+            assertNull(failure.get(), () -> String.valueOf(failure.get()));
+        }
+    }
+
     /** A unit of 6 s stopped the server when a mod's command met it. Vanilla waits for a long tick. */
     @Test
     void boundedFenceWaitsForAUnitThatOutlastsItsBudget() throws Exception {

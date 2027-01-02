@@ -918,6 +918,8 @@ public final class IslandCommands {
      */
     public static void drainRoutedBatch(boolean mayLease) {
         requireMain("drainRoutedBatch");
+        // /reload runs the server's queue under the fence, and with it queued drains: the next drain serves them.
+        if (fenceWindowHeld()) return;
         RegionScheduler.runSuccessBodyIfHealthy(() -> {
             if (!ROUTED.isEmpty()) {
                 fabrolia$drainRoutedBatchEntered(mayLease);
