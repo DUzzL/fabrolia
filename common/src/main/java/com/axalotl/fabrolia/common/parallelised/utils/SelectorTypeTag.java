@@ -15,8 +15,8 @@ public record SelectorTypeTag(TagKey<EntityType<?>> key, Predicate<Entity> predi
     @Override public Entity tryCast(Entity entity) { return entity; }
     @Override public Class<Entity> getBaseClass() { return Entity.class; }
 
-    /** Added to a lookup whose iteration was changed, or an entity with a patched type getter. */
-    public interface FullWalk {}
+    /** Added after MixinExtras when lookup and entity type getters remain vanilla. */
+    public interface PlainWalk {}
 
     private static final ClassValue<Boolean> FIXED_TYPE = new ClassValue<>() {
         @Override protected Boolean computeValue(Class<?> type) {
@@ -31,7 +31,7 @@ public record SelectorTypeTag(TagKey<EntityType<?>> key, Predicate<Entity> predi
     };
 
     public static EntityType<?> stableType(Object value) {
-        return value instanceof Entity entity && !(value instanceof FullWalk) && FIXED_TYPE.get(value.getClass())
+        return value instanceof Entity entity && value instanceof PlainWalk && FIXED_TYPE.get(value.getClass())
                 ? entity.getType() : null;
     }
 }

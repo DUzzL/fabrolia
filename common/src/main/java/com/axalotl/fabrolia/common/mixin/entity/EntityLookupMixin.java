@@ -70,7 +70,7 @@ public abstract class EntityLookupMixin<T extends EntityAccess> {
             target = "Lit/unimi/dsi/fastutil/objects/ObjectCollection;iterator()Lit/unimi/dsi/fastutil/objects/ObjectIterator;"))
     private ObjectIterator<T> fabrolia$select(ObjectCollection<T> view, Operation<ObjectIterator<T>> original,
                                                @Local(argsOnly = true) EntityTypeTest<?, ?> test) {
-        if (view == fabrolia$order && !(this instanceof SelectorTypeTag.FullWalk)) {
+        if (view == fabrolia$order && this instanceof SelectorTypeTag.PlainWalk) {
             if (test.getClass() == EntityType.class) return fabrolia$order.ofType(test);
             if (test instanceof SelectorTypeTag tag) {
                 var members = BuiltInRegistries.ENTITY_TYPE.get(tag.key());

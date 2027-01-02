@@ -1,9 +1,9 @@
 package com.axalotl.fabrolia.common.parallelised.utils;
 
 import com.axalotl.fabrolia.common.mixin.entity.EntityLookupMixin;
-import com.axalotl.fabrolia.common.mixin.utils.SynchronisePlugin;
 import com.axalotl.fabrolia.common.regions.FunctionPassMark;
 import com.axalotl.fabrolia.common.testsupport.TestAsm;
+import com.axalotl.fabrolia.common.utils.ProximityRosterTransform;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import it.unimi.dsi.fastutil.ints.Int2ObjectMap;
 import it.unimi.dsi.fastutil.objects.ObjectCollection;
@@ -275,17 +275,19 @@ class VisibleEntityOrderTest {
 
     @Test
     void anExternalObserverBeforeTryCastMustSeeRejectedEntities() throws Exception {
-        var plugin = new SynchronisePlugin();
-        String full = org.objectweb.asm.Type.getInternalName(SelectorTypeTag.FullWalk.class);
-        ClassNode lookup = TestAsm.readClass(EntityLookup.class);
-        plugin.postApply(EntityLookup.class.getName(), lookup, EntityLookupMixin.class.getName(), null);
-        assertFalse(lookup.interfaces.contains(full));
-        MethodNode walk = TestAsm.method(lookup, "getEntities");
+        String plain = org.objectweb.asm.Type.getInternalName(SelectorTypeTag.PlainWalk.class);
+        ClassNode clean = TestAsm.readClass(EntityLookup.class);
+        ProximityRosterTransform.markPlainTypeWalk(clean);
+        assertTrue(clean.interfaces.contains(plain));
+        assertTrue(clean.signature != null && clean.signature.endsWith("L" + plain + ";"));
+
+        ClassNode observed = TestAsm.readClass(EntityLookup.class);
+        MethodNode walk = TestAsm.method(observed, "getEntities");
         var cast = TestAsm.calls(walk).stream().filter(call -> call.name.equals("tryCast")).findFirst().orElseThrow();
         walk.instructions.insertBefore(cast, new MethodInsnNode(Opcodes.INVOKESTATIC,
                 "other/Observer", "visit", "()V", false));
-        plugin.postApply(EntityLookup.class.getName(), lookup, EntityLookupMixin.class.getName(), null);
-        assertTrue(lookup.interfaces.contains(full));
+        ProximityRosterTransform.markPlainTypeWalk(observed);
+        assertFalse(observed.interfaces.contains(plain));
     }
 
     /** Vanilla walks its map in these two methods, and both on both loaders are led to the order. */
