@@ -91,7 +91,7 @@ public final class FunctionIR {
         ArrayList<Line> lines = new ArrayList<>(entries.size());
         for (int i = 0; i < entries.size(); i++) {
             UnboundEntryAction<?> entry = entries.get(i);
-            int sourceLine = i < lineNumbers.length ? lineNumbers[i] : -1;
+            int sourceLine = i < lineNumbers.length ? lineNumbers[i] : i + 1;
             lines.add(lineOf(sourceLine, entry));
         }
         return new Function(id, false, List.copyOf(lines));

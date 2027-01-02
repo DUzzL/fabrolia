@@ -46,6 +46,8 @@ public final class FunctionPlanner {
         default Map<Identifier, List<String>> enchantmentFunctions() {
             return Map.of();
         }
+        /** 1t {@code schedule function} targets observed in command blocks ({@code ns:path} or {@code #ns:path}). */
+        default Set<String> externalOneTickTimers() { return FunctionAnalyzer.commandBlockTimers(); }
     }
 
     enum Self { NONE, PLAYER, NON_PLAYER, ANY;
@@ -131,6 +133,8 @@ public final class FunctionPlanner {
                 for (Timer timer : timers(line)) mainResident.addAll(members(sources, timer.target));
             }
         }
+        for (String t : sources.externalOneTickTimers())
+            for (Identifier next : members(sources, t)) if (sources.function(next) != null) mainResident.add(next);
         for (Identifier reward : sources.rewards().values()) {
             if (!ownerLocalIds.contains(reward)) mainResident.add(reward);
         }
@@ -207,6 +211,11 @@ public final class FunctionPlanner {
                     timers.add(timer.target);
                     if (timer.ticks <= 1) for (Identifier next : members(sources, timer.target)) everyTick.put(next, null);
                 }
+            }
+        }
+        for (String t : sources.externalOneTickTimers()) {
+            for (Identifier next : members(sources, t)) {
+                if (sources.function(next) != null) { timers.add(t); everyTick.put(next, null); }
             }
         }
         for (Draft d : islands) everyTick.remove(d.id);

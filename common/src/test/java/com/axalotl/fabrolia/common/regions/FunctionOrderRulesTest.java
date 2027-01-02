@@ -387,4 +387,45 @@ class FunctionOrderRulesTest {
         islands(plan, "p:free");
         assertTrue(plan.looseTimer(Identifier.parse("p:free"), false), "a loop of the islands is no timer of Main");
     }
+
+    @Test
+    void aCommandBlockOneTickScheduleMovesConflictingTickRootsToMain() {
+        FunctionAnalyzer.resetCommandBlockTimers();
+        try {
+            FunctionPlanFixture f = pack("o:detecta", "o:detectb", "o:other")
+                    .function("o:seta", "scoreboard players set @e[type=armor_stand,tag=x] ua 1",
+                            "schedule function o:cleara 1t")
+                    .function("o:cleara", "scoreboard players set @e[type=armor_stand,tag=x] ua 0")
+                    .function("o:clearb", "scoreboard players set @e[type=armor_stand,tag=x] ub 0")
+                    .function("o:clearc", "scoreboard players set @e[type=armor_stand,tag=x] uc 0")
+                    .function("o:detecta", "execute as @e[type=armor_stand,tag=x,scores={ua=1..}] run scoreboard players add @s fa 1")
+                    .function("o:detectb", "execute as @e[type=armor_stand,tag=x,scores={ub=1..}] run scoreboard players add @s fb 1")
+                    .function("o:other", "execute as @e[type=armor_stand,tag=x,scores={uc=1..}] run scoreboard players add @s fc 1");
+            FunctionPlan before = f.plan();
+            main(before, "o:detecta", "o:cleara");
+            islands(before, "o:detectb", "o:other");
+            assertFalse(FunctionAnalyzer.replanNeeded());
+
+            FunctionAnalyzer.noteCommandBlockCommand("schedule function o:clearc 2t");
+            FunctionAnalyzer.noteCommandBlockCommand("say schedule function o:clearc 1t");
+            assertFalse(FunctionAnalyzer.replanNeeded(), "longer delays and plain text do not trigger a replan");
+
+            FunctionAnalyzer.noteCommandBlockCommand(
+                    "execute if score #go c matches 1 run schedule function o:clearb 1t");
+            assertTrue(FunctionAnalyzer.replanNeeded());
+
+            FunctionPlan after = f.plan();
+            main(after, "o:detecta", "o:cleara");
+            main(after, "o:detectb", "o:clearb");
+            islands(after, "o:other");
+            assertTrue(after.looseTimer(Identifier.parse("o:clearb"), false));
+
+            // A new server in the same process starts with an empty command-block timer set.
+            FunctionAnalyzer.resetCommandBlockTimers();
+            assertFalse(FunctionAnalyzer.replanNeeded());
+            islands(f.plan(), "o:detectb", "o:other");
+        } finally {
+            FunctionAnalyzer.resetCommandBlockTimers();
+        }
+    }
 }

@@ -74,6 +74,8 @@ public abstract class ServerFunctionManagerMixin implements FunctionTickTagAcces
     private List<CommandFunction<CommandSourceStack>> ticking;
     @Shadow
     private boolean postReload;
+    @Shadow
+    private ServerFunctionLibrary library;
 
     @Inject(method = "<init>", at = @At("TAIL"))
     private void fabrolia$activateInitialFunctionAnalysis(
@@ -104,13 +106,20 @@ public abstract class ServerFunctionManagerMixin implements FunctionTickTagAcces
     @WrapMethod(method = "replaceLibrary", require = 1, allow = 1)
     private void fabrolia$replaceLibraryAndAnalysis(
             ServerFunctionLibrary library, Operation<Void> original) {
+        fabrolia$activateLibrary(library, () -> {
+            original.call(library);
+            fabrolia$resolveRewardFunctions(this.server);
+        });
+    }
+
+    @Unique
+    private void fabrolia$activateLibrary(ServerFunctionLibrary library, Runnable vanillaReplace) {
         FunctionAnalyzer.Prepared prepared =
                 ((FunctionLibraryAnalysisAccess) library)
                         .fabrolia$preparedFunctionAnalysis();
         FunctionPlan plan = FunctionAnalyzer.plan(prepared, library, this.server);
         if (!IslandCommands.requiresMainFence() || IslandCommands.fenceWindowHeld()) {
-            FunctionAnalyzer.replaceAndActivate(prepared, plan,
-                    () -> { original.call(library); fabrolia$resolveRewardFunctions(this.server); });
+            FunctionAnalyzer.replaceAndActivate(prepared, plan, vanillaReplace);
             return;
         }
         if (!IslandCommands.quiesceAllExcept(null)) {
@@ -119,17 +128,13 @@ public abstract class ServerFunctionManagerMixin implements FunctionTickTagAcces
                         "could not fence the function library replacement"));
                 return;
             }
-            FunctionAnalyzer.replaceAndActivate(prepared, plan,
-                    () -> { original.call(library); fabrolia$resolveRewardFunctions(this.server); });
+            FunctionAnalyzer.replaceAndActivate(prepared, plan, vanillaReplace);
             return;
         }
         Throwable failure = null;
         try {
-            RegionScheduler.runSuccessBodyIfHealthy(() -> FunctionAnalyzer.replaceAndActivate(
-                    prepared, plan, () -> {
-                        original.call(library);
-                        fabrolia$resolveRewardFunctions(this.server);
-                    }));
+            RegionScheduler.runSuccessBodyIfHealthy(
+                    () -> FunctionAnalyzer.replaceAndActivate(prepared, plan, vanillaReplace));
         } catch (Throwable thrown) {
             failure = RegionScheduler.publishFatalAndSelectWinner(thrown);
         }
@@ -148,6 +153,9 @@ public abstract class ServerFunctionManagerMixin implements FunctionTickTagAcces
         try {
             boolean runs = this.server.tickRateManager().runsNormally();
             boolean islands = IslandCommands.requiresMainFence();
+            if (runs && FunctionAnalyzer.replanNeeded() && this.library != null) {
+                fabrolia$activateLibrary(this.library, () -> {});
+            }
             FunctionPlan plan = FunctionAnalyzer.plan();
             boolean whole = runs && islands && IslandFunctionHead.beginTickFunctions(plan, this.server);
             boolean functionsQueued = runs

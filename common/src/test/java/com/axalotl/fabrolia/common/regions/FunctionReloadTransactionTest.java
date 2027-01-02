@@ -147,6 +147,16 @@ final class FunctionReloadTransactionTest {
                 "clone ~ ~ ~ ~1 ~ ~ ~63 ~ ~")).kind());
     }
 
+    @Test
+    void aSecondPlanStillKnowsTheTextOfMacros() {
+        Identifier id = Identifier.parse("fabrolia_test:macro");
+        CommandFunction<CommandSourceStack> macro = function(id);
+        FunctionAnalyzer.Prepared prepared = prepared(id, macro, "$tag @s add $(tag)");
+
+        assertEquals(List.of("$tag @s add $(tag)"), prepared.takeIrs(Map.of(id, macro)).get(id).text());
+        assertEquals(List.of("$tag @s add $(tag)"), prepared.takeIrs(Map.of(id, macro)).get(id).text());
+    }
+
     private static FunctionAnalyzer.Prepared prepared(
             Identifier id, CommandFunction<CommandSourceStack> function, String line) {
         FunctionAnalyzer.ReloadStage stage = FunctionAnalyzer.beginReload();

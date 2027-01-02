@@ -29,6 +29,8 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Function source analysis and reload transaction. Candidate-library analyses accumulate in a
@@ -76,12 +78,18 @@ public final class FunctionAnalyzer {
             this.irs = irs;
         }
 
-        private synchronized Map<Identifier, FunctionIR.Function> takeIrs() {
-            Map<Identifier, FunctionIR.Function> taken = irs;
-            if (taken == null) {
-                throw new IllegalStateException("function analysis already planned; its IR was released");
-            }
-            if (!taken.isEmpty()) irs = null;
+        /** Everything for one plan. Only macros keep their text for the next one; plain functions are read again. */
+        synchronized Map<Identifier, FunctionIR.Function> takeIrs(
+                Map<Identifier, CommandFunction<CommandSourceStack>> functions) {
+            HashMap<Identifier, FunctionIR.Function> taken = new HashMap<>(irs);
+            functions.forEach((id, fn) -> {
+                ActiveEntry entry = entries.get(id);
+                if (entry != null && entry.function() == fn && !taken.containsKey(id)) {
+                    taken.put(id, FunctionIR.of(id, fn, List.of()));
+                }
+            });
+            irs = new HashMap<>(taken);
+            irs.values().removeIf(ir -> !ir.macro());
             return taken;
         }
     }
@@ -95,6 +103,38 @@ public final class FunctionAnalyzer {
 
     private static volatile Prepared ACTIVE = EMPTY;
     private static volatile FunctionPlan PLAN = FunctionPlan.EMPTY;
+    private static final Set<String> COMMAND_BLOCK_TIMERS = ConcurrentHashMap.newKeySet();
+    private static volatile int plannedTimers;
+    private static final Pattern CB_SCHEDULE = Pattern.compile(
+            "(?:^/?|\\srun\\s+)schedule\\s+function\\s+(#?[a-z0-9_.-]+(?::[a-z0-9_./-]+)?)\\s+([0-9]+(?:\\.[0-9]+)?)([dst]?)(?:\\s|$)");
+
+    /** Records a {@code schedule function <id> <=1t} from a command block so the next tick replans. */
+    public static void noteCommandBlockCommand(String command) {
+        if (command == null || !command.contains("schedule")) return;
+        String target = oneTickScheduleTarget(command);
+        if (target != null) COMMAND_BLOCK_TIMERS.add(target);
+    }
+
+    public static boolean replanNeeded() { return COMMAND_BLOCK_TIMERS.size() != plannedTimers; }
+
+    public static void resetCommandBlockTimers() {
+        COMMAND_BLOCK_TIMERS.clear();
+        plannedTimers = 0;
+    }
+
+    static Set<String> commandBlockTimers() {
+        return COMMAND_BLOCK_TIMERS.isEmpty() ? Set.of() : Set.copyOf(COMMAND_BLOCK_TIMERS);
+    }
+
+    static String oneTickScheduleTarget(String command) {
+        Matcher m = CB_SCHEDULE.matcher(command.trim());
+        if (!m.find()) return null;
+        int factor = switch (m.group(3)) { case "d" -> 24000; case "s" -> 20; default -> 1; };
+        if (Math.round(Double.parseDouble(m.group(2)) * factor) > 1L) return null;
+        boolean tag = m.group(1).startsWith("#");
+        Identifier id = Identifier.tryParse(tag ? m.group(1).substring(1) : m.group(1));
+        return id == null ? null : tag ? "#" + id : id.toString();
+    }
 
     public static ReloadStage beginReload() {
         return new ReloadStage();
@@ -167,7 +207,11 @@ public final class FunctionAnalyzer {
      * write lock.
      */
     public static FunctionPlan plan(Prepared prepared, ServerFunctionLibrary library, MinecraftServer server) {
-        return FunctionPlanner.build(new LibrarySources(prepared, prepared.takeIrs(), library, server));
+        Set<String> externalTimers = commandBlockTimers();
+        FunctionPlan plan = FunctionPlanner.build(
+                new LibrarySources(prepared, prepared.takeIrs(library.getFunctions()), library, server, externalTimers));
+        plannedTimers = externalTimers.size();
+        return plan;
     }
 
     public static void activateInitial(Prepared prepared, FunctionPlan plan) {
@@ -281,6 +325,7 @@ public final class FunctionAnalyzer {
         try {
             ACTIVE = EMPTY;
             PLAN = FunctionPlan.EMPTY;
+            resetCommandBlockTimers();
         } finally {
             write.unlock();
         }
@@ -291,18 +336,25 @@ public final class FunctionAnalyzer {
         private final Map<Identifier, FunctionIR.Function> irs;
         private final ServerFunctionLibrary library;
         private final MinecraftServer server;
+        private final Set<String> externalTimers;
         private final Set<Identifier> tags = new HashSet<>();
         private final HashMap<String, JsonElement> predicates = new HashMap<>();
         private Map<Identifier, Identifier> rewards;
         private RegistryOps<JsonElement> ops;
 
         LibrarySources(Prepared prepared, Map<Identifier, FunctionIR.Function> irs,
-                       ServerFunctionLibrary library, MinecraftServer server) {
+                       ServerFunctionLibrary library, MinecraftServer server, Set<String> externalTimers) {
             this.prepared = prepared;
             this.irs = irs;
             this.library = library;
             this.server = server;
+            this.externalTimers = externalTimers;
             library.getAvailableTags().forEach(tags::add);
+        }
+
+        @Override
+        public Set<String> externalOneTickTimers() {
+            return externalTimers;
         }
 
         @Override

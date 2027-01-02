@@ -714,6 +714,7 @@ public final class ParallelProcessor {
         }
         boolean alone = RegionScheduler.retireForFinalSave(failure != null);
         runtimesEnded = alone;
+        com.axalotl.fabrolia.common.regions.FunctionAnalyzer.resetCommandBlockTimers();
         if (failure == null) return;
         if (!alone) FailStops.<RuntimeException>rethrow(failure);
         StopAfterFailure.save(server, failure);

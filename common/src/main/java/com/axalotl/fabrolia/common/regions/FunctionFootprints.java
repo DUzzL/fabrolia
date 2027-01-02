@@ -255,6 +255,7 @@ final class FunctionFootprints {
                     }
                 }
             }
+            for (String t : sources.externalOneTickTimers()) started.addAll(FunctionPlanner.members(sources, t));
         }
         return started.contains(id);
     }
