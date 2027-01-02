@@ -83,6 +83,9 @@ final class NewlyTickingChunksTest {
         assertTrue(chunks.ticksAt(CHUNK, 100));
         assertTrue(chunks.ticksAt(CHUNK, 98), "merged into an island two ticks behind");
         assertTrue(chunks.schedTicksAt(CHUNK, 98));
+        chunks.entered(OTHER, 100);
+        assertTrue(chunks.ticksAt(OTHER, 95), "five ticks behind: it starts at once");
+        assertTrue(chunks.ticksAt(OTHER, 93), "merged into an island that is even further behind");
     }
 
     @Test

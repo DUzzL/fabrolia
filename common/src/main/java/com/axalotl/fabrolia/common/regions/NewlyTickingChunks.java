@@ -106,16 +106,16 @@ public final class NewlyTickingChunks {
         if (stamps.isEmpty()) return null;
         Stamp stamp = stamps.get(chunkKey);
         if (stamp == null) return null;
-        if (stamp.last() <= tick) {
+        // An island far behind Main would leave the chunk standing until it has caught up: the chunk starts now.
+        long ahead = stamp.first() - tick;
+        Stamp start = ahead < MainClock.OVERLOAD_LAG ? stamp
+                : new Stamp(stamp.blockEntities - ahead, stamp.scheduled - ahead);
+        if (start.last() <= tick) {
             stamps.remove(chunkKey, stamp);
             return null;
         }
-        long ahead = stamp.first() - tick;
-        if (ahead < MainClock.OVERLOAD_LAG) return stamp;
-        // An island far behind Main would leave the chunk standing until it has caught up: the chunk starts now.
-        Stamp now = new Stamp(stamp.blockEntities - ahead, stamp.scheduled - ahead);
-        stamps.replace(chunkKey, stamp, now);
-        return now;
+        if (start != stamp) stamps.replace(chunkKey, stamp, start);
+        return start;
     }
 
     public static void atSchedSlot(ServerLevel level) {
