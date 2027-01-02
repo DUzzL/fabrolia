@@ -400,6 +400,8 @@ public abstract class ServerLevelMixin extends Level implements WorldGenLevel,
         if (RegionScheduler.deferUnclaimedCopperPassenger(vehicle, entity)) return;
         // Subtree carrying a player not owned by this worker ticks on Main.
         if (RegionScheduler.deferForeignPlayerPassenger(vehicle, entity)) return;
+        // Subtree picked up by a vehicle that needs Main or the global fence ticks on Main.
+        if (RegionScheduler.deferMainOnlyPassenger(vehicle, entity)) return;
         ParallelProcessor.TickGuard guard = (ParallelProcessor.TickGuard) entity;
         if (!guard.fabrolia$tryBeginTick()) return;
         Throwable failure = null;

@@ -37,6 +37,11 @@ public final class TntExplosionFootprint {
         return treeLeavesIsland(runtime, region.domain.owner, root, true);
     }
 
+    /** Passenger subtree variant: includes root {@link PrimedTnt} since it skipped root admission. */
+    static boolean explosiveTreeLeavesIsland(RegionizedServer runtime, IslandRegistry.PIsland owner, Entity entity) {
+        return owner != null && treeLeavesIsland(runtime, owner, entity, false);
+    }
+
     private static boolean treeLeavesIsland(RegionizedServer runtime, IslandRegistry.PIsland owner,
                                             Entity entity, boolean root) {
         if (!(root && entity instanceof PrimedTnt) && leavesIsland(runtime, owner, entity)) return true;

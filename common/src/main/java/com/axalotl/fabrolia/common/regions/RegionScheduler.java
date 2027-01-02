@@ -1697,6 +1697,32 @@ public final class RegionScheduler {
         return true;
     }
 
+    /** Hand a passenger subtree that needs Main or the global fence (e.g. picked up by a boat/cart) over to MAIN_SYNC. */
+    public static boolean deferMainOnlyPassenger(Entity vehicle, Entity passenger) {
+        if (!(Thread.currentThread() instanceof RegionWorkerThread worker)
+                || !(passenger.level() instanceof ServerLevel level)) {
+            return false;
+        }
+        var runtime = publishedForLevel(level);
+        EpochDomain domain = worker.currentRegion != null ? worker.currentRegion.domain : worker.currentDomain;
+        IslandRegistry.PIsland owner = domain != null ? domain.owner : null;
+        if (runtime != null && runtime.asyncActive && owner != null
+                && (ParallelProcessor.sleepsOutsideIsland(passenger, runtime, owner)
+                || ParallelProcessor.leashedOutsideIsland(passenger, runtime, owner)
+                || TntExplosionFootprint.explosiveTreeLeavesIsland(runtime, owner, passenger)
+                || ParallelProcessor.usesDistantPortal(passenger)
+                || ParallelProcessor.leadsSpectatorsThroughPortal(passenger)
+                || ParallelProcessor.exitsTheEnd(passenger))) {
+            publishMainSync(passenger, vehicle, () -> true, null, false, true, null);
+            return true;
+        }
+        if (ParallelProcessor.requiresMainThreadBesidesPlayers(passenger)) {
+            queueMainSyncTick(passenger, vehicle, () -> true, null, false, false);
+            return true;
+        }
+        return false;
+    }
+
     /** Hand a newly-attached copper-golem passenger subtree over to MAIN_SYNC if its footprint is unclaimed. */
     public static boolean deferUnclaimedCopperPassenger(Entity vehicle, Entity passenger) {
         if (!(passenger.level() instanceof ServerLevel level)) return false;
