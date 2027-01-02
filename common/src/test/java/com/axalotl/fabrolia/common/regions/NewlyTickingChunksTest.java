@@ -36,8 +36,8 @@ final class NewlyTickingChunksTest {
         NewlyTickingChunks chunks = new NewlyTickingChunks(null);
         chunks.mainSlot(705, Long.MAX_VALUE);
         chunks.entered(CHUNK, 706);                 // chunk source tick of 706, before the slot of 706
-        assertTrue(chunks.ticksAt(CHUNK, 706));
         assertFalse(chunks.ticksAt(CHUNK, 705), "an island that is behind does not tick it before 706 either");
+        assertTrue(chunks.ticksAt(CHUNK, 706));
     }
 
     @Test
@@ -60,6 +60,29 @@ final class NewlyTickingChunksTest {
         assertTrue(chunks.schedTicksAt(OTHER, 95));
         assertTrue(chunks.ticksAt(OTHER, 96), "once it ticks, it keeps ticking");
         assertTrue(chunks.schedTicksAt(OTHER, 96));
+    }
+
+    @Test
+    void bothPhasesOfAChunkStartTogether() {
+        NewlyTickingChunks chunks = new NewlyTickingChunks(null);
+        chunks.schedSlot(100);
+        chunks.entered(CHUNK, 100);                 // block entities from 100, scheduled ticks from 101
+        chunks.entered(OTHER, 100);
+        assertFalse(chunks.schedTicksAt(CHUNK, 96), "four ticks behind: neither phase starts");
+        assertFalse(chunks.ticksAt(CHUNK, 96));
+        assertFalse(chunks.schedTicksAt(OTHER, 95), "five ticks behind: block entities first, like vanilla");
+        assertTrue(chunks.ticksAt(OTHER, 95));
+        assertTrue(chunks.schedTicksAt(OTHER, 96));
+        assertTrue(chunks.ticksAt(OTHER, 97));
+    }
+
+    @Test
+    void aChunkThatTicksIsNotHeldAgainInASlowerIsland() {
+        NewlyTickingChunks chunks = new NewlyTickingChunks(null);
+        chunks.entered(CHUNK, 100);
+        assertTrue(chunks.ticksAt(CHUNK, 100));
+        assertTrue(chunks.ticksAt(CHUNK, 98), "merged into an island two ticks behind");
+        assertTrue(chunks.schedTicksAt(CHUNK, 98));
     }
 
     @Test
@@ -100,7 +123,6 @@ final class NewlyTickingChunksTest {
         assertFalse(chunks.schedTicksAt(CHUNK, 99));
         chunks.mainSlot(1_300, 99);
         assertEquals(0, chunks.size());
-        assertEquals(0, chunks.schedSize());
     }
 
     /**
@@ -137,24 +159,20 @@ final class NewlyTickingChunksTest {
         NewlyTickingChunks chunks = new NewlyTickingChunks(null);
         chunks.schedSlot(705);
         chunks.entered(CHUNK, 706);                 // another level's tick of 706, before this level's slot
-        assertTrue(chunks.schedTicksAt(CHUNK, 706));
         assertFalse(chunks.schedTicksAt(CHUNK, 705));
+        assertTrue(chunks.schedTicksAt(CHUNK, 706));
         assertTrue(new NewlyTickingChunks(null).schedTicksAt(CHUNK, 1), "no stamps at all");
     }
 
     @Test
-    void scheduledStampsArePrunedWithTheBlockEntityStamps() {
+    void aStampIsDroppedAfterItsLaterPhase() {
         NewlyTickingChunks chunks = new NewlyTickingChunks(null);
         chunks.schedSlot(706);
-        chunks.mainSlot(706, Long.MAX_VALUE);
-        chunks.entered(CHUNK, 706);                 // both 707
-        long pruned = NewlyTickingChunks.SCHED_PRUNED.sum();
+        chunks.entered(CHUNK, 706);                 // block entities from 706, scheduled ticks from 707
         chunks.mainSlot(708, 706);                  // an island still has to run its unit of 706
-        assertEquals(1, chunks.schedSize());
+        assertEquals(1, chunks.size());
         chunks.mainSlot(709, 707);
-        assertEquals(0, chunks.schedSize());
         assertEquals(0, chunks.size());
-        assertEquals(pruned + 1, NewlyTickingChunks.SCHED_PRUNED.sum());
     }
 
     @Test

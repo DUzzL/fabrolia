@@ -11,8 +11,8 @@ import java.util.concurrent.atomic.LongAdder;
  * and scheduled-tick ({@link #schedTicksAt}) phases may see them, preventing island workers from
  * ticking a newly loaded chunk one tick ahead of Main's corresponding phase.
  *
- * <p>Only start of ticking is delayed; stopping takes effect immediately. Stamps are pruned once every
- * island is past them, or after {@link #KEEP_TICKS} ({@link #atMainSlot}).
+ * <p>Only start of ticking is delayed; stopping takes effect immediately. A stamp goes when the chunk's island
+ * reaches it, when every island is past it, or after {@link #KEEP_TICKS} ({@link #atMainSlot}).
  * Limit: a change Main makes between publishing T and the level's block-entity phase can reach an island that
  * already ran T; the first tick is then T+1.
  */
@@ -24,7 +24,6 @@ public final class NewlyTickingChunks {
     static final LongAdder HELD = new LongAdder();
     static final LongAdder PRUNED = new LongAdder();
     static final LongAdder SCHED_HELD = new LongAdder();
-    static final LongAdder SCHED_PRUNED = new LongAdder();
 
     /** Owned by the level's chunk map ({@code ChunkMapMixin}). */
     public interface Access {
@@ -37,10 +36,15 @@ public final class NewlyTickingChunks {
     }
 
     private final ServerLevel level;
-    private final ConcurrentHashMap<Long, Long> since = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Long, Stamp> stamps = new ConcurrentHashMap<>();
     private volatile long lastMainSlot = Long.MIN_VALUE;
-    private final ConcurrentHashMap<Long, Long> schedSince = new ConcurrentHashMap<>();
     private volatile long lastSchedSlot = Long.MIN_VALUE;
+
+    /** First tick of each phase. */
+    private record Stamp(long blockEntities, long scheduled) {
+        long first() { return Math.min(blockEntities, scheduled); }
+        long last() { return Math.max(blockEntities, scheduled); }
+    }
 
     public NewlyTickingChunks(ServerLevel level) {
         this.level = level;
@@ -71,8 +75,7 @@ public final class NewlyTickingChunks {
     }
 
     void entered(long chunkKey, long mainGameTime) {
-        since.put(chunkKey, visibleFrom(mainGameTime));
-        schedSince.put(chunkKey, visibleFromSched(mainGameTime));
+        stamps.put(chunkKey, new Stamp(visibleFrom(mainGameTime), visibleFromSched(mainGameTime)));
         STAMPED.increment();
     }
 
@@ -84,25 +87,35 @@ public final class NewlyTickingChunks {
     }
 
     boolean ticksAt(long chunkKey, long tick) {
-        return reached(since, chunkKey, tick, HELD);
+        Stamp stamp = reached(chunkKey, tick);
+        if (stamp == null || stamp.blockEntities <= tick) return true;
+        HELD.increment();
+        return false;
     }
 
     /** Whether an island scheduled-tick lane may collect containers of {@code chunkKey} at {@code tick}. */
     public boolean schedTicksAt(long chunkKey, long tick) {
-        return reached(schedSince, chunkKey, tick, SCHED_HELD);
+        Stamp stamp = reached(chunkKey, tick);
+        if (stamp == null || stamp.scheduled <= tick) return true;
+        SCHED_HELD.increment();
+        return false;
     }
 
-    private static boolean reached(ConcurrentHashMap<Long, Long> stamps, long chunkKey, long tick, LongAdder held) {
-        if (stamps.isEmpty()) return true;
-        Long from = stamps.get(chunkKey);
-        if (from == null || from <= tick) return true;
-        // An island far behind Main would leave the chunk standing until it has caught up.
-        if (from - tick >= MainClock.OVERLOAD_LAG) {
-            stamps.remove(chunkKey, from);
-            return true;
+    /** The chunk's stamp, or null once the island is past it: a later merge into a slower island must not hold it again. */
+    private Stamp reached(long chunkKey, long tick) {
+        if (stamps.isEmpty()) return null;
+        Stamp stamp = stamps.get(chunkKey);
+        if (stamp == null) return null;
+        if (stamp.last() <= tick) {
+            stamps.remove(chunkKey, stamp);
+            return null;
         }
-        held.increment();
-        return false;
+        long ahead = stamp.first() - tick;
+        if (ahead < MainClock.OVERLOAD_LAG) return stamp;
+        // An island far behind Main would leave the chunk standing until it has caught up: the chunk starts now.
+        Stamp now = new Stamp(stamp.blockEntities - ahead, stamp.scheduled - ahead);
+        stamps.replace(chunkKey, stamp, now);
+        return now;
     }
 
     public static void atSchedSlot(ServerLevel level) {
@@ -116,16 +129,18 @@ public final class NewlyTickingChunks {
     public static void atMainSlot(ServerLevel level) {
         NewlyTickingChunks chunks = of(level);
         long now = IslandClock.wallTime(level);
-        chunks.mainSlot(now, chunks.since.isEmpty() && chunks.schedSince.isEmpty()
-                ? Long.MAX_VALUE : nextIslandTick(level));
+        chunks.mainSlot(now, chunks.stamps.isEmpty() ? Long.MAX_VALUE : nextIslandTick(level));
     }
 
     void mainSlot(long now, long nextIslandTick) {
         lastMainSlot = now;
-        if (since.isEmpty() && schedSince.isEmpty()) return;
+        if (stamps.isEmpty()) return;
         long reached = Math.max(Math.min(now, nextIslandTick), now - KEEP_TICKS);
-        prune(since, reached, PRUNED);
-        prune(schedSince, reached, SCHED_PRUNED);
+        stamps.values().removeIf(stamp -> {
+            if (stamp.last() > reached) return false;
+            PRUNED.increment();
+            return true;
+        });
     }
 
     private static long nextIslandTick(ServerLevel level) {
@@ -138,20 +153,8 @@ public final class NewlyTickingChunks {
         return min;
     }
 
-    private static void prune(ConcurrentHashMap<Long, Long> stamps, long reached, LongAdder pruned) {
-        stamps.values().removeIf(from -> {
-            if (from > reached) return false;
-            pruned.increment();
-            return true;
-        });
-    }
-
     int size() {
-        return since.size();
-    }
-
-    int schedSize() {
-        return schedSince.size();
+        return stamps.size();
     }
 
     static long key(int chunkX, int chunkZ) {
@@ -162,7 +165,6 @@ public final class NewlyTickingChunks {
         return " newlyTickingStamped=" + STAMPED.sum()
                 + " newlyTickingHeld=" + HELD.sum()
                 + " newlyTickingPruned=" + PRUNED.sum()
-                + " newlyTickingSchedHeld=" + SCHED_HELD.sum()
-                + " newlyTickingSchedPruned=" + SCHED_PRUNED.sum();
+                + " newlyTickingSchedHeld=" + SCHED_HELD.sum();
     }
 }
