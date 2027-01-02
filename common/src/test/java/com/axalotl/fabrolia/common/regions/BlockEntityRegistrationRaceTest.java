@@ -617,6 +617,25 @@ class BlockEntityRegistrationRaceTest {
         }
     }
 
+    @Test
+    void soDoesAPetFromAChunkThatLoadedSinceTheLastRebuild() throws Exception {
+        try (Fixture f = new Fixture(); var active = enableTopology(f)) {
+            for (int cell : new int[]{0, 2, 4}) enterCell(f, cell);
+            f.runtime.rebuildIslandsIfDirty();
+            long arrival = ChunkPos.pack(4 << 2, 0);
+            enterCell(f, 1);
+            var pet = IslandRejoinTickMarkTest.tnt(f.runtime, 1, 1 << 2);
+            pet.chunk = ChunkPos.unpack(arrival);
+
+            f.runtime.onChunkFullTransition(ChunkPos.pack(2 << 2, 0), false, null);
+            f.level.gameTime += 100;
+            f.runtime.rebuildIslandsIfDirty();
+            assertNotSame(f.runtime.islandOwnerOfChunk(0L), f.runtime.islandOwnerOfChunk(arrival));
+            assertFalse(f.runtime.regionizer().regionForChunk(ChunkPos.pack(1 << 2, 0)).entities.contains(pet));
+            assertTrue(f.runtime.regionizer().regionForChunk(arrival).entities.contains(pet));
+        }
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void aRebuildKeepsTheEarlierWorkerAheadOfClaimedMain(boolean replay) throws Exception {

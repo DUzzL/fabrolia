@@ -31,9 +31,11 @@ import java.util.List;
 import com.axalotl.fabrolia.common.testsupport.TestSources;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.set;
 import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.field;
+import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.getUnchecked;
 import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.unsafe;
 
 /**
@@ -89,24 +91,31 @@ final class PetOwnerTeleportFenceTest {
         var centre = new BlockPos(-1, 70, 63);
         var world = EmptyBlockGetter.INSTANCE;
         assertTrue(RegionScheduler.noPetFloor(new PathTypeCache(), world, centre));
-        // The unit bootstrap doesn't load the server's fluid tags. Supply the classified layers.
-        var site = new PathTypeCache() {
-            BlockPos floor;
-            PathType fluid;
-            @Override public PathType getOrCompute(BlockGetter level, BlockPos pos) {
-                if (pos.equals(floor)) return PathType.BLOCKED;
-                return pos.getY() < 70 ? fluid : PathType.OPEN;
-            }
-        };
         for (var fluid : List.of(PathType.LAVA, PathType.WATER)) {
-            site.fluid = fluid;
-            assertTrue(RegionScheduler.noPetFloor(site, world, centre));
+            var cache = new PathTypeCache();
+            remember(cache, centre.below(), fluid);
+            assertTrue(RegionScheduler.noPetFloor(cache, world, centre));
         }
-        site.fluid = PathType.OPEN;
         for (int y = -2; y <= 0; y++) {
-            site.floor = centre.offset(-3, y, 3);
-            assertFalse(RegionScheduler.noPetFloor(site, world, centre));
+            var cache = new PathTypeCache();
+            remember(cache, centre.offset(-3, y, 3), PathType.BLOCKED);
+            assertFalse(RegionScheduler.noPetFloor(cache, world, centre), "a pet still sees the old floor");
         }
+    }
+
+    @Test
+    void ourLookLeavesNoTypesBehindForThePets() {
+        var centre = new BlockPos(5, 70, 5);
+        var cache = new PathTypeCache();
+        assertTrue(RegionScheduler.noPetFloor(cache, EmptyBlockGetter.INSTANCE, centre));
+        long key = centre.below().asLong();
+        assertNull(cache.get(PathTypeCache.index(key), key));
+    }
+
+    private static void remember(PathTypeCache cache, BlockPos pos, PathType type) {
+        int slot = PathTypeCache.index(pos.asLong());
+        ((long[]) getUnchecked(PathTypeCache.class, cache, "positions"))[slot] = pos.asLong();
+        ((PathType[]) getUnchecked(PathTypeCache.class, cache, "pathTypes"))[slot] = type;
     }
 
     @Test
@@ -146,7 +155,7 @@ final class PetOwnerTeleportFenceTest {
         var chunks = (Chunks) unsafe().allocateInstance(Chunks.class);
         set(ServerLevel.class, f.level, "chunkSource", chunks);
         chunks.chunk = (LevelChunk) unsafe().allocateInstance(LevelChunk.class);
-        var middle = new BlockPos(1060, 64, 36);
+        var middle = new BlockPos(1064, 64, 40);
         assertTrue(RegionScheduler.ownsPetLanding(f.runtime, f.other, middle));
         var edge = new BlockPos(1024, 64, 36);
         assertFalse(RegionScheduler.ownsPetLanding(f.runtime, f.other, edge), "unowned west neighbour");

@@ -1023,11 +1023,6 @@ public abstract class ServerLevelMixin extends Level implements WorldGenLevel,
     private void skipSendBlockUpdatedCheck(ServerLevel instance, boolean value) {
     }
 
-    @Inject(method = "sendBlockUpdated", at = @At("HEAD"))
-    private void fabrolia$petFloorMayChange(BlockPos pos, BlockState old, BlockState current, int flags, CallbackInfo ci) {
-        RegionScheduler.petFloorMayChange(this.getLevel(), pos);
-    }
-
     /** Monitor-free snapshot check avoids blocking on a nav monitor held by a worker parked on main. */
     @Redirect(method = "sendBlockUpdated", at = @At(value = "INVOKE",
             target = "Lnet/minecraft/world/entity/ai/navigation/PathNavigation;shouldRecomputePath(Lnet/minecraft/core/BlockPos;)Z"))

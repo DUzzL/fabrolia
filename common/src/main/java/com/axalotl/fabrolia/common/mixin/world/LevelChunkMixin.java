@@ -7,6 +7,7 @@ import com.axalotl.fabrolia.common.regions.ChunkRegionKeyed;
 import com.axalotl.fabrolia.common.regions.EndPortalChunk;
 import com.axalotl.fabrolia.common.regions.LevelTicksIslandAccess;
 import com.axalotl.fabrolia.common.regions.OwedLight;
+import com.axalotl.fabrolia.common.regions.RegionScheduler;
 import com.axalotl.fabrolia.common.regions.TickDomains;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
@@ -20,6 +21,7 @@ import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.entity.TheEndPortalBlockEntity;
 import net.minecraft.world.level.block.entity.TickingBlockEntity;
+import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.gameevent.GameEventListenerRegistry;
@@ -34,6 +36,7 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.ModifyArg;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 @Mixin(LevelChunk.class)
 public abstract class LevelChunkMixin implements ChunkRegionKeyed, EndPortalChunk {
@@ -144,6 +147,12 @@ public abstract class LevelChunkMixin implements ChunkRegionKeyed, EndPortalChun
             original.call(engine, pos, empty);
             OwedLight.submitted(this.level, pos);
         }
+    }
+
+    /** Not in sendBlockUpdated: a piston moves its blocks without it. */
+    @Inject(method = "setBlockState", at = @At("TAIL"))
+    private void fabrolia$petFloorMayChange(BlockPos pos, BlockState state, int flags, CallbackInfoReturnable<BlockState> cir) {
+        if (this.level instanceof ServerLevel serverLevel) RegionScheduler.petFloorMayChange(serverLevel, pos);
     }
 
     @WrapMethod(method = "postProcessGeneration")

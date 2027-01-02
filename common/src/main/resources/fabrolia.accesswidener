@@ -51,3 +51,6 @@ accessible field net/minecraft/commands/arguments/selector/EntitySelector type L
 accessible method net/minecraft/commands/arguments/selector/EntitySelector checkPermissions (Lnet/minecraft/server/permissions/PermissionSetSupplier;)V
 accessible method net/minecraft/commands/arguments/selector/EntitySelector getAbsoluteAabb (Lnet/minecraft/world/phys/Vec3;)Lnet/minecraft/world/phys/AABB;
 accessible method net/minecraft/commands/arguments/selector/EntitySelector getPredicate (Lnet/minecraft/world/phys/Vec3;Lnet/minecraft/world/phys/AABB;Lnet/minecraft/world/flag/FeatureFlagSet;)Ljava/util/function/Predicate;
+accessible method net/minecraft/world/level/pathfinder/PathTypeCache get (IJ)Lnet/minecraft/world/level/pathfinder/PathType;
+accessible method net/minecraft/world/level/pathfinder/PathTypeCache index (J)I
+accessible method net/minecraft/world/level/pathfinder/WalkNodeEvaluator getPathTypeFromState (Lnet/minecraft/world/level/BlockGetter;Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/level/pathfinder/PathType;

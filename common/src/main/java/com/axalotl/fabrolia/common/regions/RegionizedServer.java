@@ -422,6 +422,16 @@ public final class RegionizedServer {
     /** Players with a {@link RegionScheduler.PetMiss}. */
     final List<AsyncIslandPlayerTicks.PlayerState> petMisses = new CopyOnWriteArrayList<>();
 
+    /** Once per server tick: a player who has left must not stay in the list. */
+    void forgetOldPetMisses() {
+        if (petMisses.isEmpty()) return;
+        long now = MainClock.tick();
+        petMisses.removeIf(state -> {
+            var miss = state.petMiss;
+            return miss == null || miss.runtime() != this || now - miss.main() > 1;
+        });
+    }
+
     final AtomicInteger blockTickBudget = new AtomicInteger();
     final AtomicInteger fluidTickBudget = new AtomicInteger();
 
@@ -1627,11 +1637,14 @@ public final class RegionizedServer {
 
     /** A pet that teleported is listed where it came from until its next tick. After a split, both parts would run it. */
     private void reindexBeforeSplit(IslandRegistry.PIsland island) {
-        if (island.cells.longStream().map(cell -> gridToIsland.get(cell)).distinct().count() < 2) return;
-        for (long cell : island.cells) {
-            Region region = regionizer.peekByGridKey(cell);
-            if (region != null) for (Entity entity : region.entities) reindexMovedTree(entity);
+        var regions = new ArrayList<Region>();
+        // A chunk that has just loaded lies in a halo cell until this rebuild.
+        for (var cells = new IslandRegistry.DualLongIterator(island.cells.iterator(), island.haloCells.iterator()); cells.hasNext(); ) {
+            Region region = regionizer.peekByGridKey(cells.nextLong());
+            if (region != null) regions.add(region);
         }
+        if (regions.stream().map(region -> gridToIsland.get(region.gridKey)).distinct().count() < 2) return;
+        for (Region region : regions) for (Entity entity : region.entities) reindexMovedTree(entity);
     }
 
     /** Commit target domains for a drained slice without creation WRITE (migration FIFO may create Regions). */

@@ -1229,6 +1229,7 @@ public final class RegionScheduler {
     static void dropRemovedLevels(MinecraftServer mcServer) {
         if (!active) return;
         for (RegionizedServer runtime : PER_LEVEL.values()) {
+            runtime.forgetOldPetMisses();
             int ticks = runtime.ticksRemoved(mcServer);
             if (ticks == 0) continue;
             if (ticks == 1) endIslands(runtime);
@@ -2070,8 +2071,7 @@ public final class RegionScheduler {
         state.petMiss = now <= state.petDemandUntil && ownsPetLanding(runtime, owner, at)
                 && noPetFloor(level.getPathTypeCache(), level, at)
                 ? new PetMiss(player, runtime, owner, owner.cells, at, owner.domain.unitGameTime, now) : null;
-        if (state.petMiss == null) runtime.petMisses.remove(state);
-        else if (!runtime.petMisses.contains(state)) runtime.petMisses.add(state);
+        if (state.petMiss != null && !runtime.petMisses.contains(state)) runtime.petMisses.add(state);
     }
 
     /** A block changed: a pet that found no floor there looks again. */
@@ -2080,9 +2080,7 @@ public final class RegionScheduler {
         if (runtime == null || runtime.petMisses.isEmpty()) return;
         for (var state : runtime.petMisses) {
             PetMiss miss = state.petMiss;
-            if (miss != null && MainClock.tick() - miss.main <= 1 && !miss.covers(pos)) continue;
-            runtime.petMisses.remove(state);
-            state.petMiss = null;
+            if (miss != null && miss.covers(pos)) state.petMiss = null;
         }
     }
 
@@ -2094,7 +2092,10 @@ public final class RegionScheduler {
             var block = level.getBlockState(pos.setWithOffset(at, x, y, z)).getBlock();
             if (block != Blocks.AIR && block != Blocks.CAVE_AIR && block != Blocks.VOID_AIR
                     && block != Blocks.WATER && block != Blocks.LAVA) return false;
-            PathType type = types.getOrCompute(level, pos);
+            // A pet sees an old type while it is cached. Our own look must not leave one behind.
+            long key = pos.asLong();
+            PathType type = types.get(PathTypeCache.index(key), key);
+            if (type == null) type = WalkNodeEvaluator.getPathTypeFromState(level, pos);
             if (type != PathType.OPEN && type != PathType.WATER && type != PathType.LAVA) return false;
         }
         return true;
@@ -2164,10 +2165,11 @@ public final class RegionScheduler {
         }
     }
 
-    /** Include collision reads outside the three-block search. A full ticket alone is not a loaded chunk. */
+    /** Three blocks of search, the box, the collision reads around it and the step after the landing.
+     *  A full ticket alone is not a loaded chunk. */
     static boolean ownsPetLanding(RegionizedServer runtime, IslandRegistry.PIsland target, BlockPos at) {
-        for (int x = (at.getX() - 4) >> 4; x <= (at.getX() + 4) >> 4; x++) {
-            for (int z = (at.getZ() - 4) >> 4; z <= (at.getZ() + 4) >> 4; z++) {
+        for (int x = (at.getX() - 6) >> 4; x <= (at.getX() + 6) >> 4; x++) {
+            for (int z = (at.getZ() - 6) >> 4; z <= (at.getZ() + 6) >> 4; z++) {
                 if (runtime.islandOwnerOfChunk(ChunkPos.pack(x, z)) != target
                         || runtime.level.getChunkSource().getChunkNow(x, z) == null) return false;
             }
