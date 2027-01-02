@@ -97,7 +97,13 @@ public final class IslandBlockEntityTicks {
     public static void notePotentialRemoval(Level level, long chunk) {
         if (!(level instanceof ServerLevel sl)) return;
         RegionizedServer rs = RegionScheduler.forLevel(sl);
-        if (rs != null) rs.dirtyBeChunks.put(chunk, Boolean.TRUE);
+        if (rs == null) return;
+        rs.dirtyBeChunks.put(chunk, Boolean.TRUE);
+        if (LithiumBlockEntityTickTime.sleepingTickerSkipAvailable()) {
+            var cell = rs.beCells.get(rs.regionizer().grid.keyFor(chunk));
+            var list = cell == null ? null : cell.chunk(chunk);
+            if (list != null && list.sleep != null) list.sleep.signal(Long.MIN_VALUE);
+        }
     }
 
     /** A rebinding that cannot prove the registered chunk keeps the live-position pass. */
@@ -438,30 +444,51 @@ public final class IslandBlockEntityTicks {
             }
         }
         if (live == 0) return;
-        if (live == 1) {
+        boolean preselect = canPreselect(rs, tickable);
+        boolean deferSleep = preselect && rs.asyncActive && rs.beSleepSkipping
+                && LithiumBlockEntityTickTime.sleepingTickerSkipAvailable();
+        if (live == 1 && !deferSleep) {
             tickSlice(rs, only, removed, tickable);
             return;
         }
-        boolean preselect = canPreselect(rs, tickable);
         BlockEntityTickerList.Merge merge = preselect
-                ? new BlockEntityTickerList.Merge(lists, Map.of(), l -> admit(rs, l, tickable), Long.MIN_VALUE)
+                ? new BlockEntityTickerList.Merge(lists, Map.of(), l -> admit(rs, l, tickable), Long.MIN_VALUE,
+                        deferSleep ? tickable.passTime() : LithiumBlockEntityTickTime.NONE)
                 : new BlockEntityTickerList.Merge(lists, Map.of());
         long last = Long.MIN_VALUE;
-        for (;;) {
-            // An unproven foreign rebind can occur inside an earlier ticker. Reopen the same
-            // immutable cut after that occurrence, including previously excluded chunks.
-            if (preselect && !rs.beChunkSkipping) {
-                preselect = false;
-                merge = new BlockEntityTickerList.Merge(lists, Map.of(), l -> Admission.TICK, last);
+        boolean completed = false;
+        try {
+            for (;;) {
+                // An unproven foreign rebind reopens the same registration cut at the current ordinal.
+                if (preselect && !rs.beChunkSkipping) {
+                    preselect = false;
+                    merge.close(lists, false);
+                    merge = new BlockEntityTickerList.Merge(lists, Map.of(), l -> Admission.TICK, last);
+                }
+                if (!merge.advance()) {
+                    completed = true;
+                    return;
+                }
+                last = merge.sequence();
+                if (merge.removalOnly()) {
+                    queueRemoval(merge.ticker(), removed);
+                } else {
+                    TickingBlockEntity ticker = merge.ticker();
+                    tickOne(ticker, removed, tickable, preselect && indexedChunk(merge.list()));
+                    merge.noteSleep(ticker);
+                }
             }
-            if (!merge.advance()) return;
-            last = merge.sequence();
-            if (merge.removalOnly()) {
-                queueRemoval(merge.ticker(), removed);
-            } else {
-                tickOne(merge.ticker(), removed, tickable, preselect && indexedChunk(merge.list()));
-            }
+        } finally {
+            merge.close(lists, completed);
         }
+    }
+
+    public static String sleepingTickerBlocker(ServerLevel level) {
+        RegionizedServer rs = RegionScheduler.forLevel(level);
+        if (rs == null) return null;
+        if (!rs.beChunkSkipping) return "a ticker in this level needs live position checks";
+        if (!rs.beSleepSkipping) return "a ticker in this level has multiple registration orders";
+        return null;
     }
 
     private static boolean canPreselect(RegionizedServer rs, ChunkTickGate gate) {
@@ -480,7 +507,7 @@ public final class IslandBlockEntityTicks {
         if (check) indexed.checkAfterRebuild = false;
         if (!rs.dirtyBeChunks.isEmpty()) check |= rs.dirtyBeChunks.remove(indexed.chunk) != null;
         // An earlier ticker may still clear a removal. Inspect the wrapper at its normal visit.
-        if (ticking) return Admission.TICK;
+        if (ticking) return check ? Admission.FULL_TICK : Admission.TICK;
         return check ? Admission.REMOVAL_ONLY : Admission.SKIP;
     }
 
@@ -490,10 +517,9 @@ public final class IslandBlockEntityTicks {
         boolean admitted = canPreselect(rs, tickable) && indexedChunk(slice);
         if (admitted) {
             Admission admission = admit(rs, slice, tickable);
-            if (admission != Admission.TICK) {
-                if (admission == Admission.REMOVAL_ONLY) {
-                    for (int i = 0, m = slice.size(); i < m; i++) queueRemoval(slice.get(i), removed);
-                }
+            if (admission == Admission.SKIP) return;
+            if (admission == Admission.REMOVAL_ONLY) {
+                for (int i = 0, m = slice.size(); i < m; i++) queueRemoval(slice.get(i), removed);
                 return;
             }
         }
@@ -504,6 +530,7 @@ public final class IslandBlockEntityTicks {
 
     private static boolean queueRemoval(TickingBlockEntity ticker, Queue<TickingBlockEntity> removed) {
         if (!ticker.isRemoved()) return false;
+        LithiumBlockEntityTickTime.removed(ticker);
         removed.add(ticker);
         return true;
     }

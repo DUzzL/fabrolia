@@ -7,6 +7,7 @@ import com.axalotl.fabrolia.common.config.OptimizationStatuses.Group;
 import com.axalotl.fabrolia.common.platform.PlatformPermission;
 import com.axalotl.fabrolia.common.regions.AsyncIslandPlayerTicks;
 import com.axalotl.fabrolia.common.regions.CrossDimLinks;
+import com.axalotl.fabrolia.common.regions.IslandBlockEntityTicks;
 import com.axalotl.fabrolia.common.regions.MobTurn;
 import com.axalotl.fabrolia.common.regions.RandomChunkPass;
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
@@ -37,6 +38,10 @@ final class StatusCommand {
                 if (feature.group != group) continue;
                 OptimizationStatus.View view = feature.view();
                 if (view == null) continue;
+                if (feature == Feature.SLEEPING_TICKERS && view.state() == OptimizationStatus.State.ON) {
+                    String reason = IslandBlockEntityTicks.sleepingTickerBlocker(source.getLevel());
+                    if (reason != null) view = new OptimizationStatus.View(OptimizationStatus.State.OFF, reason, false);
+                }
                 if (!heading) {
                     out.section(group.title);
                     heading = true;

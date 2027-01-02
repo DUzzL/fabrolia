@@ -54,6 +54,10 @@ final class BlockEntityTickerCell {
         return chunks.containsKey(chunk);
     }
 
+    BlockEntityTickerList chunk(long key) {
+        return chunks.get(key);
+    }
+
     void collect(List<BlockEntityTickerList> lists) {
         for (var it = chunks.values().iterator(); it.hasNext(); ) lists.add(it.next());
     }
@@ -77,10 +81,17 @@ final class BlockEntityTickerCell {
         }
 
         BlockEntityTickerCell build() {
+            return build(null);
+        }
+
+        BlockEntityTickerCell build(BlockEntityTickerCell previous) {
             var built = new Long2ObjectOpenHashMap<BlockEntityTickerList>(chunks.size());
             for (var entry : chunks.long2ObjectEntrySet()) {
                 long chunk = entry.getLongKey();
-                built.put(chunk, entry.getValue().build(chunk, chunk != BlockEntityTickerChunk.LIVE_POSITION));
+                boolean indexed = chunk != BlockEntityTickerChunk.LIVE_POSITION;
+                BlockEntityTickerList old = previous == null ? null : previous.chunk(chunk);
+                var list = entry.getValue();
+                built.put(chunk, old == null ? list.build(chunk, indexed) : list.build(chunk, indexed, old.sleep));
             }
             return new BlockEntityTickerCell(built, size);
         }

@@ -1092,6 +1092,7 @@ public final class RegionizedServer {
             new Long2ObjectConcurrentHashMap<>();
     final Long2ObjectConcurrentHashMap<Boolean> dirtyBeChunks = new Long2ObjectConcurrentHashMap<>();
     volatile boolean beChunkSkipping = true;
+    volatile boolean beSleepSkipping = true;
     /** Registration sequence per live wrapper so cross-cell merges preserve vanilla registration order
      *  (required for same-tick moving-piston pairs straddling a cell seam). Pruned with {@link #beCellOf}. */
     private final Reference2LongOpenHashMap<TickingBlockEntity> beSeqOf = new Reference2LongOpenHashMap<>();
@@ -1237,6 +1238,8 @@ public final class RegionizedServer {
     private long appendBeSequence(TickingBlockEntity ticker) {
         long sequence = beSeqCounter++;
         if (beSeqOf.putIfAbsent(ticker, sequence) != -1L) {
+            // One wrapper with multiple ordinals cannot carry a deferred visit.
+            if (ticker instanceof LithiumBlockEntityTickTime.Verified) beSleepSkipping = false;
             repeatedBeSequences.computeIfAbsent(ticker, ignored -> new LongArrayList(2)).add(sequence);
         }
         return sequence;
@@ -1275,7 +1278,8 @@ public final class RegionizedServer {
             beCellOf.put(t, cellKey);
         }
         for (var entry : builders.long2ObjectEntrySet()) {
-            nextCells.put(entry.getLongKey(), entry.getValue().build());
+            long key = entry.getLongKey();
+            nextCells.put(key, entry.getValue().build(beCells.get(key)));
         }
         beSeqOf.keySet().removeIf(t -> !beCellOf.containsKey(t));
         repeatedBeSequences.keySet().removeIf(t -> !beCellOf.containsKey(t));

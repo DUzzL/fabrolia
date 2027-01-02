@@ -2,6 +2,7 @@ package com.axalotl.fabrolia.common.mixin.world;
 
 import com.axalotl.fabrolia.common.regions.BlockEntityTickerChunk;
 import com.axalotl.fabrolia.common.regions.IslandBlockEntityTicks;
+import com.axalotl.fabrolia.common.regions.LithiumBlockEntityTickTime;
 import net.minecraft.core.BlockPos;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
@@ -16,7 +17,18 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 @Mixin(targets = "net.minecraft.world.level.chunk.LevelChunk$RebindableTickingBlockEntityWrapper")
-abstract class BlockEntityTickerChunkMixin implements BlockEntityTickerChunk {
+abstract class BlockEntityTickerChunkMixin implements BlockEntityTickerChunk, LithiumBlockEntityTickTime.Ticker {
+    @Unique private volatile LithiumBlockEntityTickTime.Visit fabrolia$sleepVisit;
+
+    @Override
+    public LithiumBlockEntityTickTime.Visit fabrolia$sleepVisit() {
+        return fabrolia$sleepVisit;
+    }
+
+    @Override
+    public void fabrolia$sleepVisit(LithiumBlockEntityTickTime.Visit visit) {
+        fabrolia$sleepVisit = visit;
+    }
     @Unique private volatile long fabrolia$tickerChunk;
     @Unique private Level fabrolia$tickerLevel;
 

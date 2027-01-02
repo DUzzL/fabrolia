@@ -935,7 +935,7 @@ class BlockEntityRegistrationRaceTest {
         }
     }
 
-    private static final class Fixture implements AutoCloseable {
+    static final class Fixture implements AutoCloseable {
         final TestLevel level;
         final RegionizedServer runtime;
         final IslandRegistry.PIsland island = new IslandRegistry.PIsland(101, 0);
