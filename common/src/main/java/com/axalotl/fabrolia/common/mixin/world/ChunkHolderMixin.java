@@ -2,6 +2,7 @@ package com.axalotl.fabrolia.common.mixin.world;
 
 import com.axalotl.fabrolia.common.regions.MainPacketBlockCorrections;
 import com.axalotl.fabrolia.common.regions.StopAfterFailure;
+import com.axalotl.fabrolia.common.regions.WorkerChunkCache;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import it.unimi.dsi.fastutil.shorts.ShortSet;
@@ -18,6 +19,7 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 import java.util.List;
@@ -34,6 +36,20 @@ public class ChunkHolderMixin implements MainPacketBlockCorrections.Holder {
     @Shadow private boolean hasChangedSections;
 
     @Shadow private void broadcastBlockEntity(List<ServerPlayer> players, Level level, BlockPos blockPos) {}
+
+    @Inject(method = {"setTicketLevel", "updateFutures"}, at = @At("HEAD"), require = 2)
+    private void fabrolia$beginTicketChange(CallbackInfo ci) {
+        if (((Object) this).getClass() == ChunkHolder.class) {
+            WorkerChunkCache.beginTransition(((ChunkHolder) (Object) this).getPos().pack());
+        }
+    }
+
+    @Inject(method = {"setTicketLevel", "updateFutures"}, at = @At("RETURN"), require = 2)
+    private void fabrolia$endTicketChange(CallbackInfo ci) {
+        if (((Object) this).getClass() == ChunkHolder.class) {
+            WorkerChunkCache.endTransition(((ChunkHolder) (Object) this).getPos().pack());
+        }
+    }
 
     @WrapMethod(method = "broadcastChanges")
     private void wrapBroadcastChanges(LevelChunk chunk, Operation<Void> original) {

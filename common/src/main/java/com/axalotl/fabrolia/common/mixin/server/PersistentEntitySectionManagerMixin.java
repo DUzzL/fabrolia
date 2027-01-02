@@ -7,11 +7,15 @@ import com.axalotl.fabrolia.common.parallelised.utils.LoadedPearlIndexAccess;
 import com.axalotl.fabrolia.common.parallelised.utils.PearlSectionMembershipAccess;
 import com.axalotl.fabrolia.common.parallelised.utils.SpawnIndex;
 import com.axalotl.fabrolia.common.parallelised.utils.TickingChunksAccess;
+import com.axalotl.fabrolia.common.regions.IslandChunks;
 import com.axalotl.fabrolia.common.regions.IslandFunctionHead;
 import com.axalotl.fabrolia.common.regions.NewlyTickingChunks;
+import com.axalotl.fabrolia.common.regions.RegionWorkerThread;
 import com.axalotl.fabrolia.common.regions.RestingEntities;
+import com.axalotl.fabrolia.common.regions.WorkerChunkCache;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import it.unimi.dsi.fastutil.longs.LongSet;
@@ -64,15 +68,66 @@ public abstract class PersistentEntitySectionManagerMixin<T extends EntityAccess
 
     /** Stamp the chunk before entity-loaded status becomes visible to island block-entity passes: vanilla loads
      *  entities after its block-entity phase, so this tick's island pass must not tick the chunk yet. */
-    @com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation(method = "processPendingLoads",
-            at = @At(value = "INVOKE",
-                    target = "Lit/unimi/dsi/fastutil/longs/Long2ObjectMap;put(JLjava/lang/Object;)Ljava/lang/Object;"),
+    @WrapOperation(method = "processPendingLoads", at = @At(value = "INVOKE",
+            target = "Lit/unimi/dsi/fastutil/longs/Long2ObjectMap;put(JLjava/lang/Object;)Ljava/lang/Object;"),
             require = 1, allow = 1)
     private Object fabrolia$stampEntitiesLoaded(
             Long2ObjectMap map, long chunkKey, Object status, Operation<Object> original) {
         NewlyTickingChunks stamps = this.fabrolia$newlyTicking;
         if (stamps != null && map.get(chunkKey) != status) stamps.entered(chunkKey);
-        return original.call(map, chunkKey, status);
+        return fabrolia$putEntityState(map, chunkKey, status, original);
+    }
+
+    @WrapOperation(method = {"requestChunkLoad",
+            "updateChunkStatus(Lnet/minecraft/world/level/ChunkPos;Lnet/minecraft/world/level/entity/Visibility;)V"},
+            at = @At(value = "INVOKE",
+                    target = "Lit/unimi/dsi/fastutil/longs/Long2ObjectMap;put(JLjava/lang/Object;)Ljava/lang/Object;"),
+            require = 2, allow = 2)
+    private Object fabrolia$writeEntityState(
+            Long2ObjectMap map, long chunkKey, Object status, Operation<Object> original) {
+        return fabrolia$putEntityState(map, chunkKey, status, original);
+    }
+
+    @Unique
+    private static Object fabrolia$putEntityState(
+            Long2ObjectMap map, long chunkKey, Object status, Operation<Object> original) {
+        WorkerChunkCache.beginTransition(chunkKey);
+        try {
+            return original.call(map, chunkKey, status);
+        } finally {
+            WorkerChunkCache.endTransition(chunkKey);
+        }
+    }
+
+    @WrapOperation(method = {"processChunkUnload",
+            "updateChunkStatus(Lnet/minecraft/world/level/ChunkPos;Lnet/minecraft/world/level/entity/Visibility;)V"},
+            at = @At(value = "INVOKE",
+                    target = "Lit/unimi/dsi/fastutil/longs/Long2ObjectMap;remove(J)Ljava/lang/Object;"),
+            require = 2, allow = 2)
+    private Object fabrolia$removeEntityState(Long2ObjectMap map, long key, Operation<Object> original) {
+        WorkerChunkCache.beginTransition(key);
+        try {
+            return original.call(map, key);
+        } finally {
+            WorkerChunkCache.endTransition(key);
+        }
+    }
+
+    @WrapOperation(method = {"areEntitiesLoaded", "canPositionTick(Lnet/minecraft/core/BlockPos;)Z",
+            "canPositionTick(Lnet/minecraft/world/level/ChunkPos;)Z"}, at = @At(value = "INVOKE",
+            target = "Lit/unimi/dsi/fastutil/longs/Long2ObjectMap;get(J)Ljava/lang/Object;"), require = 3, allow = 3)
+    private Object fabrolia$readEntityState(Long2ObjectMap map, long key, Operation<Object> original) {
+        if (!(Thread.currentThread() instanceof RegionWorkerThread)) return original.call(map, key);
+        ServerLevel level = this.fabrolia$spawnIndexLevel;
+        var table = level == null ? null : IslandChunks.current(level.getChunkSource());
+        var column = table == null ? null : table.column(key);
+        if (column == null) return original.call(map, key);
+        boolean load = map == this.chunkLoadStatuses;
+        Object state = column.entityState(load);
+        if (state != null) return state;
+        state = original.call(map, key);
+        column.recordEntityState(load, state);
+        return state;
     }
 
     @Mutable @Shadow @Final private Long2ObjectMap<Visibility> chunkVisibility;

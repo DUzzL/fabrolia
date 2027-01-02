@@ -311,6 +311,7 @@
     "world.BrushableBlockEntityClockMixin",
     "world.ChunkGeneratorMixin",
     "world.ChunkHolderMixin",
+    "world.GenerationChunkHolderMixin",
     "world.CollectingNeighborUpdaterMixin",
     "world.CrafterBlockMixin",
     "world.CrossDimTeleportMixin",

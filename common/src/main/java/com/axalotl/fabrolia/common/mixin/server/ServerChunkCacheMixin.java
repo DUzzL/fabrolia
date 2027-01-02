@@ -8,6 +8,8 @@ import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.llamalad7.mixinextras.sugar.Local;
+import com.llamalad7.mixinextras.sugar.Share;
+import com.llamalad7.mixinextras.sugar.ref.LocalRef;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.*;
 import net.minecraft.util.Util;
@@ -81,6 +83,7 @@ import com.axalotl.fabrolia.common.regions.ForeignThreadHandoff;
 import com.axalotl.fabrolia.common.regions.GlobalBlockUpdateDrain;
 import com.axalotl.fabrolia.common.regions.IslandBlockUpdateAccess;
 import com.axalotl.fabrolia.common.regions.IslandChunkPassAccess;
+import com.axalotl.fabrolia.common.regions.IslandChunks;
 import com.axalotl.fabrolia.common.regions.IslandClock;
 import com.axalotl.fabrolia.common.regions.IslandFunctionScope;
 import com.axalotl.fabrolia.common.regions.IslandMainCall;
@@ -559,12 +562,23 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
         IslandFunctionScope.checkChunk(this.level, x, z, targetStatus);
         if (Thread.currentThread() == this.mainThread) return;
 
+        int request = IslandChunks.request(targetStatus);
+        IslandChunks.Column column = request == 0 ? null : IslandChunks.at(this, x, z);
+        LevelChunk hit = column == null ? null : column.chunk(request);
+        if (hit != null) {
+            cir.setReturnValue(hit);
+            return;
+        }
         long pos = ChunkPos.pack(x, z);
         ChunkHolder holder = this.getVisibleChunkIfPresent(pos);
 
         if (holder != null) {
             ChunkAccess ready = fabrolia$extractReady(holder, targetStatus);
             if (ready != null) {
+                // A replacement holder's shortcut must execute its own deferred-load logic first.
+                if (column != null && holder.getClass() == ChunkHolder.class && ready instanceof LevelChunk full) {
+                    column.recordRequest((ServerChunkCache) (Object) this, pos, request, full);
+                }
                 cir.setReturnValue(ready);
                 return;
             }
@@ -776,10 +790,45 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
         return failure;
     }
 
+    @WrapMethod(method = "hasChunk")
+    private boolean fabrolia$hasChunk(int x, int z, Operation<Boolean> original) {
+        IslandChunks.Column column = IslandChunks.at(this, x, z);
+        if (column == null) return original.call(x, z);
+        if (column.has(IslandChunks.PRESENT)) return true;
+        boolean present = original.call(x, z);
+        if (present) column.confirm(IslandChunks.PRESENT);
+        return present;
+    }
+
+    // After the live distance check. A further activation veto here disables the table (IslandChunkHooks).
+    @Inject(method = "isPositionTicking", at = @At(value = "INVOKE",
+            target = "Lnet/minecraft/server/level/ServerChunkCache;getVisibleChunkIfPresent(J)Lnet/minecraft/server/level/ChunkHolder;"),
+            cancellable = true)
+    private void fabrolia$beforeTickingFuture(long key, CallbackInfoReturnable<Boolean> cir,
+                                             @Share("ticking") LocalRef<IslandChunks.Column> observed) {
+        var table = IslandChunks.current(this);
+        if (table == null) return;
+        var column = table.column(key);
+        if (column != null && column.has(IslandChunks.TICKING_FUTURE)) cir.setReturnValue(true);
+        else observed.set(column);
+    }
+
+    @Inject(method = "isPositionTicking", at = @At("RETURN"))
+    private void fabrolia$afterTickingFuture(long key, CallbackInfoReturnable<Boolean> cir,
+                                            @Share("ticking") LocalRef<IslandChunks.Column> observed) {
+        if (cir.getReturnValueZ() && observed.get() != null) observed.get().confirm(IslandChunks.TICKING_FUTURE);
+    }
+
     @Inject(method = "getChunkNow", at = @At("HEAD"), cancellable = true)
     private void fabrolia$getChunkNow(int x, int z, CallbackInfoReturnable<LevelChunk> cir) {
         if (Thread.currentThread() == this.mainThread) return;
 
+        var column = IslandChunks.at(this, x, z);
+        LevelChunk hit = column == null ? null : column.chunk(IslandChunks.NOW);
+        if (hit != null) {
+            cir.setReturnValue(hit);
+            return;
+        }
         ChunkHolder holder = this.getVisibleChunkIfPresent(ChunkPos.pack(x, z));
         if (holder == null) {
             cir.setReturnValue(null);
@@ -788,12 +837,16 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
 
         LevelChunk ticking = holder.getTickingChunk();
         if (ticking != null) {
+            if (column != null) column.record(IslandChunks.NOW | IslandChunks.TICKING, ticking);
             cir.setReturnValue(ticking);
             return;
         }
 
         ChunkAccess chunk = holder.getChunkIfPresent(ChunkStatus.FULL);
         if (chunk instanceof LevelChunk lc) {
+            if (column != null && IslandChunks.pinned((ServerChunkCache) (Object) this, holder, ChunkPos.pack(x, z))) {
+                column.record(IslandChunks.NOW | IslandChunks.CHECKED, lc);
+            }
             cir.setReturnValue(lc);
             return;
         }
@@ -1571,8 +1624,21 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
         var ownCellList = ownCells.ordered();
         LongPredicate laneKeys = key -> ownCells.contains(grid.keyFor(key));
 
+        ServerChunkCache source = (ServerChunkCache) (Object) this;
+        IslandChunks table = IslandChunks.current(source);
         NaturalSpawner.ChunkGetter laneGetter = (key, output) -> {
-            if (laneKeys.test(key)) this.getFullChunk(key, output);
+            if (!laneKeys.test(key)) return;
+            var column = table == null ? null : table.column(key);
+            if (column == null) {
+                this.getFullChunk(key, output);
+                return;
+            }
+            LevelChunk chunk = column.chunk(IslandChunks.ACCESSIBLE);
+            if (chunk != null) output.accept(chunk);
+            else this.getFullChunk(key, loaded -> {
+                column.record(IslandChunks.ACCESSIBLE, loaded);
+                output.accept(loaded);
+            });
         };
         LocalMobCapCalculator localMobCap = new LocalMobCapCalculator(this.chunkMap);
         ((FabroliaLocalCapView) localMobCap).fabrolia$useSerialLane();
@@ -1608,8 +1674,8 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
                 : List.of();
 
         ArrayList<LevelChunk> spawningChunks = new ArrayList<>(candidates.size());
-        LongFunction<ChunkHolder> visible = this::getVisibleChunkIfPresent;
-        try (var holders = RegionalHolderLookup.forSpawn(this.chunkMap, candidates, grid, ownCells)) {
+        LongFunction<ChunkHolder> visible = table == null ? this::getVisibleChunkIfPresent : null;
+        try (var holders = table == null ? RegionalHolderLookup.forSpawn(this.chunkMap, candidates, grid, ownCells) : null) {
             var candidateIt = holders == null ? candidates.iterator() : null;
             for (int i = 0, n = candidates.size(); i < n; i++) {
                 long key = holders == null ? candidateIt.nextLong() : holders.originalKey(i);
@@ -1620,9 +1686,7 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
                     close = chunkMapAccess.fabrolia$playerCloseEnoughForSpawning(islandPlayers.get(p), pos);
                 }
                 if (!close) continue;
-                ChunkHolder holder = holders == null ? this.getVisibleChunkIfPresent(key) : holders.resolve(i, key, visible);
-                if (holder == null) continue;
-                LevelChunk chunk = holder.getTickingChunk();
+                LevelChunk chunk = IslandChunks.ticking(source, key, holders, i, visible);
                 if (chunk != null) spawningChunks.add(chunk);
             }
         }
@@ -1653,13 +1717,11 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
 
         LongArrayList servercoreChunks = island.servercoreRandomTickChunks;
         if (servercoreChunks != null) {
-            try (var holders = RegionalHolderLookup.forChunks(this.chunkMap, servercoreChunks, grid, ownCells)) {
+            try (var holders = table == null ? RegionalHolderLookup.forChunks(this.chunkMap, servercoreChunks, grid, ownCells) : null) {
                 for (int i = 0, n = servercoreChunks.size(); i < n; i++) {
                     long key = servercoreChunks.getLong(i);
                     if (holders == null ? !laneKeys.test(key) : !holders.owned(i)) continue;
-                    ChunkHolder holder = holders == null ? this.getVisibleChunkIfPresent(key) : holders.resolve(i, key, visible);
-                    if (holder == null) continue;
-                    LevelChunk chunk = holder.getTickingChunk();
+                    LevelChunk chunk = IslandChunks.ticking(source, key, holders, i, visible);
                     if (chunk == null) continue;
                     randomTicks.accept(chunk);
                 }
@@ -1694,9 +1756,7 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
 
     @Unique
     private void fabrolia$selectRandomChunk(RandomChunkPass pass, long key) {
-        ChunkHolder holder = this.getVisibleChunkIfPresent(key);
-        if (holder == null) return;
-        LevelChunk chunk = holder.getTickingChunk();
+        LevelChunk chunk = IslandChunks.ticking((ServerChunkCache) (Object) this, key, null, 0, null);
         if (chunk != null) pass.accept(chunk);
     }
 }

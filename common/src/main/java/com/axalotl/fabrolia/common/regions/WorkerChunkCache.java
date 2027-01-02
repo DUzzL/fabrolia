@@ -1,6 +1,8 @@
 package com.axalotl.fabrolia.common.regions;
 
+import net.minecraft.server.level.ServerChunkCache;
 import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
 
 import java.util.Arrays;
@@ -11,7 +13,7 @@ import java.util.concurrent.atomic.AtomicLongArray;
  * locks/allocations, cleared after every worker step.
  *
  * <p>Coherence uses a per-position stripe seqlock ({@link #beginTransition}/{@link #endTransition} around
- * C2ME status demotions out of FULL and deferred-status updates). {@link #arm} snapshots {@code finished == started};
+ * holder, ticket and visibility updates), shared with {@link IslandChunks}. {@link #arm} snapshots {@code finished == started};
  * {@link #lookup} requires {@code started} unchanged. Disabled inside datapack function scopes.
  * A transition that throws stays in flight, so arm() refuses its stripe (never a stale answer); one lookup is
  * armed at a time and a nested getChunk disarms it.
@@ -20,7 +22,7 @@ public final class WorkerChunkCache {
     private static final int SIDE_BITS = 3;
     private static final int SIDE_MASK = (1 << SIDE_BITS) - 1;
     private static final int SLOTS = 1 << (2 * SIDE_BITS);
-    private static final int STRIPE_BITS = 12;
+    private static final int STRIPE_BITS = 16;
 
     /** [2s] = transitions begun, [2s + 1] = transitions finished, for stripe s. */
     private static final AtomicLongArray TRANSITIONS = new AtomicLongArray(2 << STRIPE_BITS);
@@ -34,6 +36,8 @@ public final class WorkerChunkCache {
     private Object armedSource;
     private long armedKey;
     private long armedStamp;
+    private IslandChunks.Column armedColumn;
+    private int armedRequest;
 
     /** Calling worker's cache, or null when the uncached path must run. */
     public static WorkerChunkCache forCurrentThread() {
@@ -41,6 +45,7 @@ public final class WorkerChunkCache {
         WorkerChunkCache cache = worker.chunkCache;
         if (worker.functionScope != null) {
             cache.armedSource = null;
+            cache.armedColumn = null;
             return null;
         }
         return cache;
@@ -54,32 +59,14 @@ public final class WorkerChunkCache {
         TRANSITIONS.getAndIncrement((stripe(chunkPos) << 1) + 1);
     }
 
-    /** True iff {@code newStatus} is the single-step demotion out of C2ME's FULL status. */
-    public static boolean demotesFullShortcut(Object newStatus) {
-        return newStatus == C2meFullStatus.PREVIOUS;
+    static long stableStamp(int stripe) {
+        int base = stripe << 1;
+        long finished = TRANSITIONS.get(base + 1);
+        return finished == TRANSITIONS.get(base) ? finished : -1;
     }
 
-    private static final class C2meFullStatus {
-        static final Object PREVIOUS = resolve();
-
-        private static Object resolve() {
-            ClassLoader loader = WorkerChunkCache.class.getClassLoader();
-            try {
-                Class<?> newStatus = Class.forName(
-                        "com.ishland.c2me.rewrites.chunksystem.common.NewChunkStatus", true, loader);
-                Class<?> itemStatus = Class.forName(
-                        "com.ishland.flowsched.scheduler.ItemStatus", true, loader);
-                Object full = newStatus.getMethod("fromVanillaStatus", ChunkStatus.class)
-                        .invoke(null, ChunkStatus.FULL);
-                Object previous = itemStatus.getMethod("getPrev").invoke(full);
-                if (previous == null) throw new IllegalStateException("C2ME FULL status has no predecessor");
-                return previous;
-            } catch (ReflectiveOperationException | RuntimeException e) {
-                Throwable winner = RegionScheduler.publishFatalAndSelectWinner(
-                        new IllegalStateException("C2ME chunk-status surface changed", e));
-                throw winner instanceof RuntimeException r ? r : new IllegalStateException(winner);
-            }
-        }
+    static boolean unchanged(int stripe, long stamp) {
+        return TRANSITIONS.get(stripe << 1) == stamp;
     }
 
     public Object lookup(Object source, int x, int z) {
@@ -88,7 +75,7 @@ public final class WorkerChunkCache {
         if (value == null || sources[slot] != source) return null;
         long key = ChunkPos.pack(x, z);
         if (keys[slot] != key) return null;
-        if (TRANSITIONS.get(stripe(key) << 1) != stamps[slot]) {
+        if (!unchanged(stripe(key), stamps[slot])) {
             values[slot] = null;
             sources[slot] = null;
             return null;
@@ -97,25 +84,37 @@ public final class WorkerChunkCache {
     }
 
     public void arm(Object source, int x, int z) {
-        long key = ChunkPos.pack(x, z);
-        int base = stripe(key) << 1;
-        long finished = TRANSITIONS.get(base + 1);
-        long started = TRANSITIONS.get(base);
-        if (finished != started) {
-            armedSource = null;
-            return;
-        }
+        armedColumn = null;
+        armedKey = ChunkPos.pack(x, z);
+        armedStamp = stableStamp(stripe(armedKey));
+        armedSource = armedStamp < 0 ? null : source;
+    }
+
+    public void armColumn(Object source, int x, int z, IslandChunks.Column column, int request) {
         armedSource = source;
-        armedKey = key;
-        armedStamp = started;
+        armedKey = ChunkPos.pack(x, z);
+        armedColumn = column;
+        armedRequest = request;
+    }
+
+    public void captureShortcut(Object source, int x, int z, ChunkStatus status, LevelChunk value) {
+        boolean matches = armedColumn == null ? status == ChunkStatus.FULL : IslandChunks.request(status) == armedRequest;
+        capture(source, x, z, matches ? value : null);
     }
 
     public void capture(Object source, int x, int z, Object value) {
         Object armed = armedSource;
+        IslandChunks.Column column = armedColumn;
         armedSource = null;
+        armedColumn = null;
         if (armed != source || value == null) return;
         long key = ChunkPos.pack(x, z);
-        if (armedKey != key || TRANSITIONS.get(stripe(key) << 1) != armedStamp) return;
+        if (armedKey != key) return;
+        if (column != null) {
+            column.recordRequest((ServerChunkCache) source, key, armedRequest, (LevelChunk) value);
+            return;
+        }
+        if (!unchanged(stripe(key), armedStamp)) return;
         int slot = slot(x, z);
         sources[slot] = source;
         keys[slot] = key;
@@ -126,6 +125,7 @@ public final class WorkerChunkCache {
 
     public void clear() {
         armedSource = null;
+        armedColumn = null;
         if (!populated) return;
         Arrays.fill(values, null);
         Arrays.fill(sources, null);
@@ -136,7 +136,7 @@ public final class WorkerChunkCache {
         return ((x & SIDE_MASK) << SIDE_BITS) | (z & SIDE_MASK);
     }
 
-    private static int stripe(long chunkPos) {
+    static int stripe(long chunkPos) {
         return (int) ((chunkPos * 0x9E3779B97F4A7C15L) >>> (64 - STRIPE_BITS));
     }
 }
