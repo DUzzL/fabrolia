@@ -1,51 +1,55 @@
 package com.axalotl.fabrolia.common.mixin.server;
 
+import com.axalotl.fabrolia.common.utils.ProximityPlayerRoster;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import it.unimi.dsi.fastutil.objects.Object2BooleanMap;
+import it.unimi.dsi.fastutil.objects.Object2BooleanOpenHashMap;
 import it.unimi.dsi.fastutil.objects.ReferenceLinkedOpenHashSet;
 import net.minecraft.server.level.PlayerMap;
 import net.minecraft.server.level.ServerPlayer;
+import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 
-import java.util.Arrays;
 import java.util.Iterator;
-import java.util.List;
 import java.util.Set;
 
-/**
- * Component-local guard for vanilla's {@link PlayerMap}. Synchronizes every operation on the
- * PlayerMap monitor (not ChunkMap's, which would invert the C2ME ChunkMap -> holder lock order
- * and deadlock) and detaches {@link PlayerMap#getAllPlayers()} preserving identity and order.
- */
+/** Guard live state with the PlayerMap monitor, never the ChunkMap monitor. */
 @Mixin(value = PlayerMap.class, priority = 1500)
 public abstract class PlayerMapMixin {
 
+    @Shadow @Final private Object2BooleanMap<ServerPlayer> players;
     @Shadow public abstract Set<ServerPlayer> getAllPlayers();
 
-    @Unique private List<ServerPlayer> fabrolia$proximityRoster;
-    @Unique private long fabrolia$rosterRevision;
+    @Unique private volatile ProximityPlayerRoster.Snapshot fabrolia$roster;
     @Unique private int fabrolia$rosterMutationDepth;
 
-    /** Called only for the native forward loop. Take the normal reader monitor even on hits.
-     * Positions, spectator state and the distance predicate are evaluated after it is released. */
     @Unique
-    public synchronized Iterator<ServerPlayer> fabrolia$proximityIterator() {
-        if (fabrolia$rosterMutationDepth != 0) return getAllPlayers().iterator();
-        List<ServerPlayer> roster = fabrolia$proximityRoster;
-        if (roster == null) {
-            long revision = fabrolia$rosterRevision;
-            roster = Arrays.asList(getAllPlayers().toArray(ServerPlayer[]::new));
-            if (revision == fabrolia$rosterRevision) fabrolia$proximityRoster = roster;
+    public Iterator<ServerPlayer> fabrolia$proximityIterator() {
+        var roster = fabrolia$readRoster();
+        return roster != null ? roster.iterator() : getAllPlayers().iterator();
+    }
+
+    @Unique
+    private ProximityPlayerRoster.Snapshot fabrolia$readRoster() {
+        var roster = fabrolia$roster;
+        if (roster != null) return roster;
+        synchronized (this) {
+            if (fabrolia$rosterMutationDepth != 0) return null;
+            roster = fabrolia$roster;
+            if (roster == null) {
+                roster = new ProximityPlayerRoster.Snapshot((Object2BooleanOpenHashMap<ServerPlayer>) this.players);
+                fabrolia$roster = roster;
+            }
+            return roster;
         }
-        return roster.iterator();
     }
 
     @Unique
     private void fabrolia$beginRosterMutation() {
-        fabrolia$proximityRoster = null;
-        fabrolia$rosterRevision++;
+        fabrolia$roster = null;
         fabrolia$rosterMutationDepth++;
     }
 
@@ -84,24 +88,44 @@ public abstract class PlayerMapMixin {
     @WrapMethod(method = "ignorePlayer")
     private synchronized void fabrolia$lockedIgnorePlayer(
             ServerPlayer player, Operation<Void> original) {
-        original.call(player);
+        fabrolia$beginRosterMutation();
+        try {
+            original.call(player);
+        } finally {
+            fabrolia$rosterMutationDepth--;
+        }
     }
 
     @WrapMethod(method = "unIgnorePlayer")
     private synchronized void fabrolia$lockedUnIgnorePlayer(
             ServerPlayer player, Operation<Void> original) {
-        original.call(player);
+        fabrolia$beginRosterMutation();
+        try {
+            original.call(player);
+        } finally {
+            fabrolia$rosterMutationDepth--;
+        }
     }
 
     @WrapMethod(method = "ignoredOrUnknown")
-    private synchronized boolean fabrolia$lockedIgnoredOrUnknown(
-            ServerPlayer player, Operation<Boolean> original) {
-        return original.call(player);
+    private boolean fabrolia$lockedIgnoredOrUnknown(ServerPlayer player, Operation<Boolean> original) {
+        if (ProximityPlayerRoster.isNative(this)) {
+            var roster = fabrolia$readRoster();
+            if (roster != null) return roster.ignoredOrUnknown(player);
+        }
+        synchronized (this) {
+            return original.call(player);
+        }
     }
 
     @WrapMethod(method = "ignored")
-    private synchronized boolean fabrolia$lockedIgnored(
-            ServerPlayer player, Operation<Boolean> original) {
-        return original.call(player);
+    private boolean fabrolia$lockedIgnored(ServerPlayer player, Operation<Boolean> original) {
+        if (ProximityPlayerRoster.isNative(this)) {
+            var roster = fabrolia$readRoster();
+            if (roster != null) return roster.ignored(player);
+        }
+        synchronized (this) {
+            return original.call(player);
+        }
     }
 }
