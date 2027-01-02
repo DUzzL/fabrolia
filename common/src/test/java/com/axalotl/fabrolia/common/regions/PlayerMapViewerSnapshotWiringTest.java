@@ -154,9 +154,7 @@ class PlayerMapViewerSnapshotWiringTest {
                 "fabrolia$lockedAddPlayer", "addPlayer",
                 "fabrolia$lockedRemovePlayer", "removePlayer",
                 "fabrolia$lockedIgnorePlayer", "ignorePlayer",
-                "fabrolia$lockedUnIgnorePlayer", "unIgnorePlayer",
-                "fabrolia$lockedIgnoredOrUnknown", "ignoredOrUnknown",
-                "fabrolia$lockedIgnored", "ignored");
+                "fabrolia$lockedUnIgnorePlayer", "unIgnorePlayer");
 
         ClassNode mixin = TestAsm.readClass(PLAYER_MAP_MIXIN, ClassReader.EXPAND_FRAMES);
         for (Map.Entry<String, String> route : pureRoutes.entrySet()) {
@@ -166,6 +164,9 @@ class PlayerMapViewerSnapshotWiringTest {
                     route.getKey() + " must remain a pure guarded map operation");
             assertEquals(0, callCount(handler, IDENTITY_SET, "addAll", "(Ljava/util/Collection;)Z"));
         }
+
+        assertFlagReadRoute(mixin, "fabrolia$lockedIgnored", "ignored");
+        assertFlagReadRoute(mixin, "fabrolia$lockedIgnoredOrUnknown", "ignoredOrUnknown");
 
         MethodNode snapshot = uniqueMethod(mixin, "fabrolia$snapshotAllPlayers");
         assertSynchronizedRoute(snapshot, "getAllPlayers");
@@ -201,6 +202,20 @@ class PlayerMapViewerSnapshotWiringTest {
             assertEquals(1, occurrences(json, registration),
                     "PlayerMap component lock must be installed exactly once");
         }
+    }
+
+    private static void assertFlagReadRoute(ClassNode mixin, String handlerName, String target) {
+        MethodNode handler = uniqueMethod(mixin, handlerName);
+        assertWrapRoute(handler, target);
+        assertEquals(0, handler.access & Opcodes.ACC_SYNCHRONIZED);
+        int guard = callIndex(handler, "com/axalotl/fabrolia/common/utils/ProximityPlayerRoster",
+                "isNative", "(Ljava/lang/Object;)Z");
+        int snapshotRead = callIndex(handler, "com/axalotl/fabrolia/common/utils/ProximityPlayerRoster$Snapshot",
+                target, "(L" + SERVER_PLAYER + ";)Z");
+        int fallback = callIndex(handler, OPERATION, "call", OPERATION_CALL_DESC);
+        assertTrue(guard >= 0 && snapshotRead > guard && fallback > snapshotRead);
+        assertEquals(1, opcodeCount(handler, Opcodes.MONITORENTER),
+                "only the original path takes the PlayerMap monitor");
     }
 
     private static void assertSynchronizedRoute(MethodNode method, String target) {
