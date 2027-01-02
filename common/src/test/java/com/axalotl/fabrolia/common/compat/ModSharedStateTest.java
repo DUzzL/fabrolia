@@ -107,7 +107,9 @@ class ModSharedStateTest {
             "carpet.mixins.RedstoneWireBlock_fastMixin",
             List.of("net.minecraft.world.level.block.RedstoneWireBlock", "carpet"),
             "carpet.mixins.MinecraftServer_scarpetMixin",
-            List.of("net.minecraft.server.MinecraftServer", "carpet"));
+            List.of("net.minecraft.server.MinecraftServer", "carpet"),
+            "fi.dy.masa.servux.mixin.world.MixinLevel_updateSuppression",
+            List.of("net.minecraft.world.level.Level", "servux"));
 
     /**
      * Applies every entry for a class that comes with the mod itself to that mod's jar.
@@ -578,6 +580,41 @@ class ModSharedStateTest {
         Object shared = new Object();
         assertSame(shared, ThreadFields.copy(wire, shared), "a class without the constructor is shared as before");
         assertNull(ThreadFields.copy(wire, null));
+    }
+
+    public static class ServuxLevel {
+        private boolean servux_preventBlockUpdates;
+
+        public boolean servux_getShouldPreventBlockUpdates() {
+            return this.servux_preventBlockUpdates;
+        }
+
+        public void servux_setShouldPreventBlockUpdates(boolean preventUpdates) {
+            this.servux_preventBlockUpdates = preventUpdates;
+        }
+    }
+
+    @Test
+    void servuxUpdateSuppressionFlagStaysOnThePastingThread() throws Exception {
+        ClassNode node = readClass(ServuxLevel.class);
+        ModSharedState.apply("net.minecraft.world.level.Level", node, "servux"::equals);
+        Class<?> changed = new ChildFirst(Map.of(ServuxLevel.class.getName(), bytes(node)))
+                .loadClass(ServuxLevel.class.getName());
+        Object level = changed.getDeclaredConstructor().newInstance();
+
+        assertEquals(false, invoke(changed, "servux_getShouldPreventBlockUpdates", level));
+        invoke(changed, "servux_setShouldPreventBlockUpdates", level, true);
+        try {
+            assertEquals(true, invoke(changed, "servux_getShouldPreventBlockUpdates", level),
+                    "Main's own paste keeps its suppression");
+            FutureTask<Object> island = new FutureTask<>(() ->
+                    invoke(changed, "servux_getShouldPreventBlockUpdates", level));
+            new Thread(island).start();
+            assertEquals(false, island.get(), "another island must not see Main's Servux paste flag");
+        } finally {
+            invoke(changed, "servux_setShouldPreventBlockUpdates", level, false);
+        }
+        assertEquals(false, invoke(changed, "servux_getShouldPreventBlockUpdates", level));
     }
 
     static class Profile {

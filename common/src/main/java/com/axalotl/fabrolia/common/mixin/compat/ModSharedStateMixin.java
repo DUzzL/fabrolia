@@ -43,6 +43,7 @@ import org.spongepowered.asm.mixin.Pseudo;
         "net.minecraft.server.MinecraftServer",
         "net.minecraft.server.level.ServerLevel",
         "net.minecraft.server.network.ServerGamePacketListenerImpl",
+        "net.minecraft.world.level.Level",
         "net.minecraft.world.level.block.Block",
         "net.minecraft.world.level.block.RedstoneWireBlock",
         "net.minecraft.world.level.entity.PersistentEntitySectionManager",

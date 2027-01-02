@@ -39,6 +39,7 @@ public final class ModSharedState {
     private static final String COLLECTIONS = "com/axalotl/fabrolia/common/compat/SharedCollections";
     private static final String THREAD_FIELDS = "com/axalotl/fabrolia/common/compat/ThreadFields";
     private static final String WIRE_SIGNAL = "com/axalotl/fabrolia/common/utils/WireSignal";
+    private static final String SERVUX_UPDATES = "com/axalotl/fabrolia/common/compat/ServuxUpdateSuppression";
     private static final String SERVER_TASKS = "com/axalotl/fabrolia/common/regions/IslandServerTasks";
     private static final String ISLAND_STATE = "com/axalotl/fabrolia/common/regions/IslandModState";
     private static final String SERVER = "net/minecraft/server/MinecraftServer";
@@ -194,7 +195,12 @@ public final class ModSharedState {
             // part in it: the running one holds their claims.
             entry("carpet", "net.minecraft.server.MinecraftServer",
                     refused("forceTick", "carpet/script/exception/InternalExpressionException",
-                            "'game_tick' does not work with Fabrolia: the regions of the world have ticks of their own")));
+                            "'game_tick' does not work with Fabrolia: the regions of the world have ticks of their own")),
+            // Servux sets this flag on the level while Main pastes or fills an area; islands ticking meanwhile
+            // must keep their drops and onPlace updates.
+            entry("servux", "net.minecraft.world.level.Level",
+                    fieldCalls("servux_preventBlockUpdates", SERVUX_UPDATES,
+                            "servux_setShouldPreventBlockUpdates", "servux_getShouldPreventBlockUpdates")));
 
     private ModSharedState() {
     }
