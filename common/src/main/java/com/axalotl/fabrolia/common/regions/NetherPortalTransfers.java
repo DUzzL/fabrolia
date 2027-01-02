@@ -260,12 +260,13 @@ public final class NetherPortalTransfers {
             queue.stage(transfer);
             return true;
         }
-        /** Main, for a retired island's source. */
+        /** Main, for a retired island's source or an idle flat source after regions restart. */
         synchronized void pruneIfIdle() {
             if (!queue.isIdle()) return;
             pruned = true;
             // Inside the monitor, so a submit that still resolves this source is refused only until here.
-            DOMAINS.remove(domain, this);
+            if (domain != null) DOMAINS.remove(domain, this);
+            else FLAT_DOMAINS.remove(level, this);
         }
         /** Under this source's queue monitor, so its transitions are ordered. */
         private void queuedChanged(boolean nonEmpty) {
@@ -288,6 +289,10 @@ public final class NetherPortalTransfers {
         for (Source source : DOMAINS.values()) {
             IslandRegistry.PIsland owner = source.domain.owner;
             if (owner != null && owner.retired) source.pruneIfIdle();
+        }
+        // Flat sources come only from regions-off ticks; idle ones left over would pause all islands every tick.
+        if (RegionScheduler.isActive()) {
+            for (Source source : FLAT_DOMAINS.values()) source.pruneIfIdle();
         }
     }
 
@@ -1670,10 +1675,15 @@ public final class NetherPortalTransfers {
         pruneRetiredDomains();
         if (RegionScheduler.isActive()) NetherPortalPreparation.serviceMain(current);
         else NetherPortalPreparation.serviceQuiescent(current);
-        boolean compatibility = !FLAT_DOMAINS.isEmpty();
-        for (Source source : QUEUED_SOURCES) {
-            RegionizedServer runtime = RegionScheduler.forLevel(source.level);
-            if (runtime == null || !runtime.asyncActive) { compatibility = true; break; }
+        boolean compatibility = false;
+        for (Source source : FLAT_DOMAINS.values()) {
+            if (!source.queue.isIdle()) { compatibility = true; break; }
+        }
+        if (!compatibility) {
+            for (Source source : QUEUED_SOURCES) {
+                RegionizedServer runtime = RegionScheduler.forLevel(source.level);
+                if (runtime == null || !runtime.asyncActive) { compatibility = true; break; }
+            }
         }
         if (!compatibility) return;
         boolean paused = RegionScheduler.isActive();

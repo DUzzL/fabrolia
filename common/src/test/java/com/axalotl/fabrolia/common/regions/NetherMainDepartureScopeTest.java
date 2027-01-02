@@ -15,6 +15,7 @@ import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
@@ -137,6 +138,70 @@ class NetherMainDepartureScopeTest {
             assertFalse(NetherPortalTransfers.hasDepartedThisTick(player));
         } finally {
             departures.set(previous);
+        }
+    }
+
+    /** An idle flat portal source left over from regions-off must not pause islands every tick after regions-on. */
+    @Test
+    @SuppressWarnings("unchecked")
+    void idleFlatPortalSourceDoesNotPauseIslandsAfterRegionsRestart() throws Exception {
+        Field serverField = field(NetherPortalTransfers.class, "server");
+        Object oldServer = serverField.get(null);
+        var flatDomains = (Map<Object, Object>) field(NetherPortalTransfers.class, "FLAT_DOMAINS").get(null);
+        try (var f = new RegionPreparationRoutedCommandTest.Fixture()) {
+            serverField.set(null, f.server);
+            f.pool.start();
+            Class<?> sourceType = Class.forName(NetherPortalTransfers.class.getName() + "$Source");
+            var ctor = sourceType.getDeclaredConstructor(EpochDomain.class, net.minecraft.server.level.ServerLevel.class);
+            ctor.setAccessible(true);
+            Object idleSource = ctor.newInstance(null, f.level);
+            flatDomains.put(f.level, idleSource);
+
+            CountDownLatch unitStarted = new CountDownLatch(1);
+            CountDownLatch releaseUnit = new CountDownLatch(1);
+            CountDownLatch unitDone = new CountDownLatch(1);
+            AtomicBoolean unitStillBlocked = new AtomicBoolean();
+            AtomicBoolean timedOut = new AtomicBoolean();
+            assertTrue(f.pool.enqueueUnit(() -> {
+                unitStarted.countDown();
+                try {
+                    releaseUnit.await(2, TimeUnit.SECONDS);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                } finally {
+                    unitDone.countDown();
+                }
+            }));
+            assertTrue(unitStarted.await(2, TimeUnit.SECONDS));
+
+            // If serviceMain pauses the pool for the idle flat source, this releases the unit after 400 ms and fails.
+            CountDownLatch serviceDone = new CountDownLatch(1);
+            Thread watcher = new Thread(() -> {
+                try {
+                    if (!serviceDone.await(400, TimeUnit.MILLISECONDS)) {
+                        timedOut.set(true);
+                        releaseUnit.countDown();
+                    }
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            watcher.start();
+            try {
+                NetherPortalTransfers.serviceMain(f.server);
+                unitStillBlocked.set(unitDone.getCount() > 0);
+            } finally {
+                serviceDone.countDown();
+                releaseUnit.countDown();
+                watcher.join();
+                assertTrue(unitDone.await(2, TimeUnit.SECONDS));
+            }
+            assertFalse(timedOut.get(), "serviceMain paused the worker pool for an idle flat portal source");
+            assertTrue(unitStillBlocked.get(), "serviceMain waited for the running island unit to end");
+            assertTrue(flatDomains.isEmpty(), "idle flat source should be pruned once regions are active");
+        } finally {
+            flatDomains.clear();
+            serverField.set(null, oldServer);
         }
     }
 }
