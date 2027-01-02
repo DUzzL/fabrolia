@@ -5,7 +5,6 @@ import com.axalotl.fabrolia.api.utils.SnapshotList;
 import com.axalotl.fabrolia.common.ParallelProcessor;
 import com.axalotl.fabrolia.common.config.FabroliaConfig;
 import com.axalotl.fabrolia.common.mixin.server.DistanceManagerAccessor;
-import com.axalotl.fabrolia.common.parallelised.utils.FabroliaNavigationBatch;
 import com.axalotl.fabrolia.common.parallelised.utils.FabroliaSafeNavigation;
 import com.axalotl.fabrolia.common.parallelised.utils.SpawnIndex;
 import com.axalotl.fabrolia.common.regions.AsyncIslandPlayerTicks;
@@ -1068,54 +1067,16 @@ public abstract class ServerLevelMixin extends Level implements WorldGenLevel,
         // The entity query reaches two radii far; see TntExplosionFootprint for the margin.
         ForeignMainWork.changesBlocksAround(this.getLevel(), x, z, radius * 2.0 + 4.0);
         synchronized (FabroliaLocks.tickLockOr(this.fabrolia$explosionLock)) {
-            FabroliaNavigationBatch navigationState = (Object) this instanceof FabroliaNavigationBatch batch
-                    ? batch : null;
-            final boolean[] restoreRequired = {false};
             // An explosion in a packet or command: vanilla's caller outlives another mod's exception.
-            VanillaOutcome<Void> outcome = new VanillaOutcome<>();
-            Throwable failure = null;
-            try {
-                RegionScheduler.runSuccessBodyIfHealthy(() -> {
-                    if (navigationState != null) {
-                        navigationState.fabrolia$beginNavigationBatch();
-                        restoreRequired[0] = true;
-                    }
-                    outcome.run(() -> original.call(
-                            source, damageSource, damageCalculator,
-                            x, y, z, radius, fire,
-                            explosionInteraction,
-                            smallExplosionParticles,
-                            largeExplosionParticles,
-                            particleInfo,
-                            explosionSound
-                    ));
-                });
-            } catch (Throwable bodyFailure) {
-                failure = RegionScheduler.publishFatalAndSelectWinner(bodyFailure);
-            }
-
-            // Cleanup never dispatches navigation; nested explosions keep their own suppression.
-            if (restoreRequired[0]) {
-                try {
-                    navigationState.fabrolia$endNavigationBatch();
-                } catch (Throwable cleanupFailure) {
-                    failure = RegionScheduler.publishFatalAndSelectWinner(
-                            FailStops.mergeFailure(failure, cleanupFailure));
-                }
-            }
-
-            if (failure == null && restoreRequired[0]) {
-                try {
-                    // Path recomputation mutates state, so give it a fresh global W cut.
-                    RegionScheduler.runSuccessBodyIfHealthy(navigationState::fabrolia$drainNavigationBatch);
-                } catch (Throwable tailFailure) {
-                    failure = RegionScheduler.publishFatalAndSelectWinner(tailFailure);
-                }
-            }
-            if (failure != null) {
-                FailStops.<RuntimeException>rethrow(failure);
-            }
-            outcome.get();
+            VanillaOutcome.runIfHealthy(() -> original.call(
+                    source, damageSource, damageCalculator,
+                    x, y, z, radius, fire,
+                    explosionInteraction,
+                    smallExplosionParticles,
+                    largeExplosionParticles,
+                    particleInfo,
+                    explosionSound
+            ));
         }
     }
 

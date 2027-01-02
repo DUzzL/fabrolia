@@ -1,21 +1,53 @@
 package com.axalotl.fabrolia.common.parallelised.utils;
 
+import com.axalotl.fabrolia.common.mixin.lithium.LithiumServerLevel;
+import com.axalotl.fabrolia.common.mixin.world.ServerLevelMixin;
+import com.axalotl.fabrolia.common.testsupport.TestUnsafe;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import net.minecraft.SharedConstants;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Holder;
+import net.minecraft.core.particles.ExplosionParticleInfo;
+import net.minecraft.core.particles.ParticleOptions;
+import net.minecraft.server.Bootstrap;
+import net.minecraft.sounds.SoundEvent;
+import net.minecraft.util.random.WeightedList;
+import net.minecraft.world.damagesource.DamageSource;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.Mob;
+import net.minecraft.world.entity.ai.navigation.PathNavigation;
+import net.minecraft.world.entity.animal.cow.Cow;
+import net.minecraft.world.level.ExplosionDamageCalculator;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.pathfinder.PathFinder;
+import net.minecraft.world.phys.Vec3;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.objectweb.asm.ClassWriter;
+import org.objectweb.asm.MethodVisitor;
+import org.objectweb.asm.Opcodes;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
+import java.lang.reflect.Method;
+import java.util.ArrayList;
 import java.util.List;
-import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-/** Exercises the production membership/batch sidecar, not a copied concurrency model. */
-class NavigationBatchStateTest {
+/** Exercises the production navigation membership sidecar and immediate explosion notifications. */
+public class NavigationBatchStateTest {
+    @BeforeAll
+    static void bootstrapMinecraft() {
+        SharedConstants.tryDetectVersion();
+        Bootstrap.bootStrap();
+    }
     /** Navigation overrides must not gain a callback edge beneath either leaf lock. */
     private static final class Navigation {
         @Override
@@ -79,129 +111,150 @@ class NavigationBatchStateTest {
         assertTrue(published.stream().anyMatch(nav -> nav == second));
     }
 
-    @Test
-    void producerDelayedPastCloseIsReturnedToNormalRouting() throws Exception {
-        NavigationBatchState<Navigation> state = new NavigationBatchState<>();
-        Navigation existing = new Navigation();
-        Navigation late = new Navigation();
-        state.beginBatch();
-        assertTrue(state.defer(existing));
-        CountDownLatch producerAtDecision = new CountDownLatch(1);
-        CountDownLatch resumeProducer = new CountDownLatch(1);
-        try (var workers = Executors.newVirtualThreadPerTaskExecutor()) {
-            var producer = workers.submit(() -> {
-                producerAtDecision.countDown();
-                await(resumeProducer);
-                return state.defer(late);
-            });
-            try {
-                await(producerAtDecision);
-                state.endBatch();
-                Set<Navigation> detached = state.detachReady();
-                assertEquals(1, detached.size());
-                assertSame(existing, detached.iterator().next());
-            } finally {
-                resumeProducer.countDown();
-            }
-            assertFalse(producer.get(5, TimeUnit.SECONDS),
-                    "a delayed qualifying notification must use the ordinary recompute path");
-        }
-        assertTrue(state.detachReady().isEmpty());
+    public static Object forwardedLithiumLevel;
+
+    public static void forwardBatchCall(String methodName) throws Exception {
+        if ("fabrolia$drainNavigationBatch".equals(methodName)) return;
+        Method m = LithiumServerLevel.class.getDeclaredMethod(methodName);
+        m.setAccessible(true);
+        m.invoke(forwardedLithiumLevel);
     }
 
     @Test
-    void consumingDetachedBatchCannotEraseSameIdentityAcceptedByItsSuccessor() throws Exception {
-        NavigationBatchState<Navigation> state = new NavigationBatchState<>();
-        Navigation navigation = new Navigation();
-        state.beginBatch();
-        assertTrue(state.defer(navigation));
-        state.endBatch();
-        Set<Navigation> detached = state.detachReady();
-        CountDownLatch consuming = new CountDownLatch(1);
-        CountDownLatch finishConsumption = new CountDownLatch(1);
-        try (var workers = Executors.newVirtualThreadPerTaskExecutor()) {
-            var consumer = workers.submit(() -> {
-                for (Navigation nav : detached) {
-                    assertSame(navigation, nav);
-                    consuming.countDown();
-                    await(finishConsumption);
-                }
-                detached.clear();
-            });
-            try {
-                await(consuming);
-                state.beginBatch();
-                assertTrue(state.defer(navigation));
-            } finally {
-                finishConsumption.countDown();
-            }
-            consumer.get(5, TimeUnit.SECONDS);
+    void explosionNotifiesActiveLithiumNavigationsImmediately() throws Exception {
+        NavigationBatchState<PathNavigation> navState = new NavigationBatchState<>();
+        Object lithiumLevel = TestUnsafe.unsafe().allocateInstance(concreteSubclass(LithiumServerLevel.class, null));
+        TestUnsafe.set(LithiumServerLevel.class, lithiumLevel, "fabrolia$navigationState", navState);
+
+        Cow mob = TestUnsafe.allocate(Cow.class);
+        SafeTestNavigation nav = TestUnsafe.allocate(SafeTestNavigation.class);
+        nav.mob = mob;
+        navState.activate(nav);
+
+        String batchIface = null;
+        try {
+            Class.forName("com.axalotl.fabrolia.common.parallelised.utils.FabroliaNavigationBatch");
+            batchIface = "com/axalotl/fabrolia/common/parallelised/utils/FabroliaNavigationBatch";
+        } catch (ClassNotFoundException ignored) {
+            // Absent after the explosion batch is removed.
         }
-        state.endBatch();
-        Set<Navigation> successor = state.detachReady();
-        assertEquals(1, successor.size());
-        assertSame(navigation, successor.iterator().next());
-        assertTrue(state.detachReady().isEmpty());
+        Object explosionLevel = TestUnsafe.unsafe().allocateInstance(
+                concreteSubclass(ServerLevelMixin.class, batchIface));
+        TestUnsafe.set(ServerLevelMixin.class, explosionLevel, "fabrolia$explosionLock", new Object());
+
+        Method updateActiveListeners = LithiumServerLevel.class.getDeclaredMethod(
+                "updateActiveListeners", BlockPos.class, BlockState.class, BlockState.class,
+                int.class, CallbackInfo.class, List.class);
+        updateActiveListeners.setAccessible(true);
+
+        Method createExplosion = ServerLevelMixin.class.getDeclaredMethod(
+                "createExplosion", Entity.class, DamageSource.class, ExplosionDamageCalculator.class,
+                double.class, double.class, double.class, float.class, boolean.class,
+                Level.ExplosionInteraction.class, ParticleOptions.class, ParticleOptions.class,
+                WeightedList.class, Holder.class, Operation.class);
+        createExplosion.setAccessible(true);
+
+        List<PathNavigation> notifiedDuringBlast = new ArrayList<>();
+        Operation<Void> blastBody = args -> {
+            try {
+                updateActiveListeners.invoke(lithiumLevel, BlockPos.ZERO, null, null, 0, null, notifiedDuringBlast);
+            } catch (Exception e) {
+                throw new RuntimeException(e);
+            }
+            return null;
+        };
+
+        forwardedLithiumLevel = lithiumLevel;
+        try {
+            createExplosion.invoke(explosionLevel, null, null, null, 0.0, 64.0, 0.0, 4.0f, false,
+                    Level.ExplosionInteraction.TNT, null, null, null, null, blastBody);
+        } finally {
+            forwardedLithiumLevel = null;
+        }
+
+        assertEquals(List.of(nav), notifiedDuringBlast,
+                "active Lithium navigations must be added to vanilla's recompute list during the explosion");
     }
 
-    @Test
-    void nestedCleanupDoesNotDrainOrEndTheOuterBatch() {
-        NavigationBatchState<Navigation> state = new NavigationBatchState<>();
-        Navigation outer = new Navigation();
-        Navigation inner = new Navigation();
-        state.beginBatch();
-        assertTrue(state.defer(outer));
-        state.beginBatch();
-        assertTrue(state.defer(inner));
-        state.endBatch();
-        assertTrue(state.detachReady().isEmpty());
-        assertTrue(state.defer(outer));
-        state.endBatch();
-        // endBatch is also the failure cleanup operation: it must retain the
-        // obligation without dispatching or clearing it. Only a success tail detaches.
-        assertEquals(2, state.pendingCount());
-        Set<Navigation> detached = state.detachReady();
-        assertEquals(2, detached.size());
-        assertTrue(detached.contains(outer));
-        assertTrue(detached.contains(inner));
-        assertTrue(state.detachReady().isEmpty());
+    private static Class<?> concreteSubclass(Class<?> mixin, String batchInterfaceInternalName) {
+        String name = "test/Concrete_" + mixin.getSimpleName() + "_" + System.nanoTime();
+        String parent = mixin.getName().replace('.', '/');
+        String[] interfaces = batchInterfaceInternalName == null ? null : new String[]{batchInterfaceInternalName};
+        ClassWriter writer = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+        writer.visit(Opcodes.V21, Opcodes.ACC_PUBLIC, name, null, parent, interfaces);
+        if (mixin == ServerLevelMixin.class) {
+            MethodVisitor getLevel = writer.visitMethod(Opcodes.ACC_PUBLIC, "getLevel",
+                    "()Lnet/minecraft/server/level/ServerLevel;", null, null);
+            getLevel.visitCode();
+            getLevel.visitInsn(Opcodes.ACONST_NULL);
+            getLevel.visitInsn(Opcodes.ARETURN);
+            getLevel.visitMaxs(1, 1);
+            getLevel.visitEnd();
+        }
+        if (batchInterfaceInternalName != null) {
+            String owner = NavigationBatchStateTest.class.getName().replace('.', '/');
+            for (String m : List.of("fabrolia$beginNavigationBatch", "fabrolia$endNavigationBatch",
+                    "fabrolia$drainNavigationBatch")) {
+                MethodVisitor mv = writer.visitMethod(Opcodes.ACC_PUBLIC, m, "()V", null, null);
+                mv.visitCode();
+                mv.visitLdcInsn(m);
+                mv.visitMethodInsn(Opcodes.INVOKESTATIC, owner, "forwardBatchCall",
+                        "(Ljava/lang/String;)V", false);
+                mv.visitInsn(Opcodes.RETURN);
+                mv.visitMaxs(1, 1);
+                mv.visitEnd();
+            }
+        }
+        writer.visitEnd();
+        String binaryName = name.replace('/', '.');
+        return new ClassLoader(NavigationBatchStateTest.class.getClassLoader()) {
+            Class<?> define(byte[] bytes) {
+                return defineClass(binaryName, bytes, 0, bytes.length);
+            }
+        }.define(writer.toByteArray());
     }
 
-    @Test
-    void overlappingWorkerCloseRetainsNotificationsUntilTheLastBodyCloses() throws Exception {
-        NavigationBatchState<Navigation> state = new NavigationBatchState<>();
-        Navigation first = new Navigation();
-        Navigation second = new Navigation();
-        state.beginBatch();
-        assertTrue(state.defer(first));
-        CountDownLatch overlapping = new CountDownLatch(1);
-        CountDownLatch finishSecond = new CountDownLatch(1);
-        try (var workers = Executors.newVirtualThreadPerTaskExecutor()) {
-            var secondBody = workers.submit(() -> {
-                state.beginBatch();
-                try {
-                    assertTrue(state.defer(second));
-                    overlapping.countDown();
-                    await(finishSecond);
-                } finally {
-                    state.endBatch();
-                }
-            });
-            try {
-                await(overlapping);
-                state.endBatch();
-                assertTrue(state.detachReady().isEmpty());
-                assertEquals(2, state.pendingCount());
-            } finally {
-                finishSecond.countDown();
-            }
-            secondBody.get(5, TimeUnit.SECONDS);
+    private static final class SafeTestNavigation extends PathNavigation implements FabroliaSafeNavigation {
+        Mob mob;
+
+        private SafeTestNavigation() {
+            super(null, null);
         }
-        Set<Navigation> detached = state.detachReady();
-        assertEquals(2, detached.size());
-        assertTrue(detached.contains(first));
-        assertTrue(detached.contains(second));
-        assertFalse(state.defer(new Navigation()));
+
+        @Override
+        public boolean fabrolia$shouldRecomputePathSafe(BlockPos pos) {
+            return true;
+        }
+
+        @Override
+        public Mob fabrolia$navMob() {
+            return mob;
+        }
+
+        @Override
+        protected PathFinder createPathFinder(int maxVisitedNodes) {
+            return null;
+        }
+
+        @Override
+        protected Vec3 getTempMobPos() {
+            return Vec3.ZERO;
+        }
+
+        @Override
+        protected boolean canUpdatePath() {
+            return true;
+        }
+
+        @Override
+        public boolean canNavigateGround() {
+            return true;
+        }
+
+        @Override
+        public boolean isStableDestination(BlockPos pos) {
+            return true;
+        }
     }
 
     private static void await(CountDownLatch latch) {

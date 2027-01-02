@@ -1,14 +1,12 @@
 package com.axalotl.fabrolia.common.mixin.lithium;
 
 import com.axalotl.fabrolia.common.parallelised.utils.FabroliaNavAudit;
-import com.axalotl.fabrolia.common.parallelised.utils.FabroliaNavigationBatch;
 import com.axalotl.fabrolia.common.parallelised.utils.FabroliaPushableEntityQuery;
 import com.axalotl.fabrolia.common.parallelised.utils.FabroliaSafeNavigation;
 import com.axalotl.fabrolia.common.parallelised.utils.NavAuditSupport;
 import com.axalotl.fabrolia.common.parallelised.utils.NavigationBatchState;
 import com.axalotl.fabrolia.common.regions.CrowdRandom;
 import com.axalotl.fabrolia.common.regions.MobTurn;
-import com.axalotl.fabrolia.common.regions.NavRecompute;
 import com.llamalad7.mixinextras.sugar.Local;
 import net.caffeinemc.mods.lithium.common.entity.NavigatingEntity;
 import net.caffeinemc.mods.lithium.common.entity.pushable.PushableEntityClassGroup;
@@ -40,7 +38,7 @@ import java.util.function.Predicate;
 
 @Mixin(value = ServerLevel.class, priority = 1500)
 public abstract class LithiumServerLevel extends Level implements WorldGenLevel, ServerWorldExtended,
-        FabroliaPushableEntityQuery, FabroliaNavigationBatch, FabroliaNavAudit {
+        FabroliaPushableEntityQuery, FabroliaNavAudit {
 
     @Unique
     private final NavigationBatchState<PathNavigation> fabrolia$navigationState = new NavigationBatchState<>();
@@ -81,9 +79,7 @@ public abstract class LithiumServerLevel extends Level implements WorldGenLevel,
             PathNavigation nav = navs.get(i);
             Mob mob = ((FabroliaSafeNavigation) nav).fabrolia$navMob();
             if (mob == null || mob.isRemoved()) continue;
-            if (((FabroliaSafeNavigation) nav).fabrolia$shouldRecomputePathSafe(pos)
-                    && !fabrolia$navigationState.defer(nav)) {
-                // A batch may have closed while the safe predicate ran; falls through to owner-routed list.
+            if (((FabroliaSafeNavigation) nav).fabrolia$shouldRecomputePathSafe(pos)) {
                 list.add(nav);
             }
         }
@@ -121,23 +117,5 @@ public abstract class LithiumServerLevel extends Level implements WorldGenLevel,
         }
         // Entity-section lookup above must never run under the publication lock.
         if (!leaks.isEmpty()) fabrolia$navigationState.deactivateAll(List.copyOf(leaks));
-    }
-
-    @Override
-    public void fabrolia$beginNavigationBatch() {
-        fabrolia$navigationState.beginBatch();
-    }
-
-    @Override
-    public void fabrolia$endNavigationBatch() {
-        fabrolia$navigationState.endBatch();
-    }
-
-    /** Routes batched recomputes through each nav's owning island to avoid cross-thread monitor entry. */
-    @Override
-    public void fabrolia$drainNavigationBatch() {
-        for (PathNavigation nav : fabrolia$navigationState.detachReady()) {
-            NavRecompute.recomputeOwnerSafe((ServerLevel) (Object) this, nav);
-        }
     }
 }
