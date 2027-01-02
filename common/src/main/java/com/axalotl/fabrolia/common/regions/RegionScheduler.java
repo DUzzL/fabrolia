@@ -2068,15 +2068,20 @@ public final class RegionScheduler {
         long now = MainClock.tick();
         var at = player.blockPosition();
         var level = runtime.level;
-        state.petMiss = now <= state.petDemandUntil && ownsPetLanding(runtime, owner, at)
-                && noPetFloor(level.getPathTypeCache(), level, at)
-                ? new PetMiss(player, runtime, owner, owner.cells, at, owner.domain.unitGameTime, now) : null;
-        if (state.petMiss != null && !runtime.petMisses.contains(state)) runtime.petMisses.add(state);
+        if (now > state.petDemandUntil || !ownsPetLanding(runtime, owner, at)
+                || !noPetFloor(level.getPathTypeCache(), level, at)) {
+            state.petMiss = null;
+            return;
+        }
+        synchronized (runtime.petMisses) {
+            state.petMiss = new PetMiss(player, runtime, owner, owner.cells, at, owner.domain.unitGameTime, now);
+            if (!runtime.petMisses.contains(state)) runtime.petMisses.add(state);
+        }
     }
 
     /** A block changed: a pet that found no floor there looks again. */
     public static void petFloorMayChange(ServerLevel level, BlockPos pos) {
-        RegionizedServer runtime = forLevel(level);
+        RegionizedServer runtime = publishedForLevel(level);
         if (runtime == null || runtime.petMisses.isEmpty()) return;
         for (var state : runtime.petMisses) {
             PetMiss miss = state.petMiss;
@@ -2166,11 +2171,13 @@ public final class RegionScheduler {
     }
 
     /** Three blocks of search, the box, the collision reads around it and the step after the landing.
-     *  A full ticket alone is not a loaded chunk. */
+     *  The pet's other goals look further, so the whole halo must lie around it. A full ticket alone is not a loaded chunk. */
     static boolean ownsPetLanding(RegionizedServer runtime, IslandRegistry.PIsland target, BlockPos at) {
+        var grid = runtime.regionizer().grid;
         for (int x = (at.getX() - 6) >> 4; x <= (at.getX() + 6) >> 4; x++) {
             for (int z = (at.getZ() - 6) >> 4; z <= (at.getZ() + 6) >> 4; z++) {
-                if (runtime.islandOwnerOfChunk(ChunkPos.pack(x, z)) != target
+                long cell = grid.keyFor(x, z);
+                if (!target.cells.contains(cell) || runtime.islandOwnerOfCell(cell) != target
                         || runtime.level.getChunkSource().getChunkNow(x, z) == null) return false;
             }
         }

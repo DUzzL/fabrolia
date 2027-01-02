@@ -1,6 +1,7 @@
 package com.axalotl.fabrolia.neoforge.mixin.event;
 
 import com.axalotl.fabrolia.common.regions.ForeignMainWork;
+import com.axalotl.fabrolia.neoforge.compat.BlockUseListeners;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import net.minecraft.server.MinecraftServer;
@@ -22,6 +23,7 @@ public abstract class MinecraftServerMixin {
             target = "Lnet/neoforged/neoforge/event/EventHooks;fireServerTickPre("
                     + "Ljava/util/function/BooleanSupplier;Lnet/minecraft/server/MinecraftServer;)V"))
     private void fabrolia$serverTickPre(BooleanSupplier haveTime, MinecraftServer server, Operation<Void> original) {
+        BlockUseListeners.refresh();
         ForeignMainWork.runEvent("ServerTickEvent.Pre", null, () -> original.call(haveTime, server));
     }
 

@@ -156,6 +156,7 @@ final class PetOwnerTeleportFenceTest {
         set(ServerLevel.class, f.level, "chunkSource", chunks);
         chunks.chunk = (LevelChunk) unsafe().allocateInstance(LevelChunk.class);
         var middle = new BlockPos(1064, 64, 40);
+        f.other.cells.add(f.regionizer.grid.keyFor(64, 2));
         assertTrue(RegionScheduler.ownsPetLanding(f.runtime, f.other, middle));
         var edge = new BlockPos(1024, 64, 36);
         assertFalse(RegionScheduler.ownsPetLanding(f.runtime, f.other, edge), "unowned west neighbour");
@@ -163,6 +164,8 @@ final class PetOwnerTeleportFenceTest {
         west.domain = new IslandRegistry.PIsland(3, 100).domain;
         assertFalse(RegionScheduler.ownsPetLanding(f.runtime, f.other, edge), "third island");
         west.domain = f.other.domain;
+        assertFalse(RegionScheduler.ownsPetLanding(f.runtime, f.other, edge), "halo cell");
+        f.other.cells.add(west.gridKey);
         assertTrue(RegionScheduler.ownsPetLanding(f.runtime, f.other, edge), "one owner across a cell edge");
         assertFalse(RegionScheduler.ownsPetLanding(f.runtime, f.other, new BlockPos(1024, 64, 0)),
                 "the north-west diagonal is not covered");

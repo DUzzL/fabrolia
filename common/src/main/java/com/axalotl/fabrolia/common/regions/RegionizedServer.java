@@ -419,17 +419,19 @@ public final class RegionizedServer {
     /** Temporal-control sessions (rate overrides and sprint obligations), lineage-mapped by cell set. */
     public final List<TemporalControl.Session> temporalSessions = new CopyOnWriteArrayList<>();
 
-    /** Players with a {@link RegionScheduler.PetMiss}. */
+    /** Players with a {@link RegionScheduler.PetMiss}. Written under its own monitor, read without. */
     final List<AsyncIslandPlayerTicks.PlayerState> petMisses = new CopyOnWriteArrayList<>();
 
     /** Once per server tick: a player who has left must not stay in the list. */
     void forgetOldPetMisses() {
         if (petMisses.isEmpty()) return;
         long now = MainClock.tick();
-        petMisses.removeIf(state -> {
-            var miss = state.petMiss;
-            return miss == null || miss.runtime() != this || now - miss.main() > 1;
-        });
+        synchronized (petMisses) {
+            petMisses.removeIf(state -> {
+                var miss = state.petMiss;
+                return miss == null || miss.runtime() != this || Long.compareUnsigned(now - miss.main(), 1) > 0;
+            });
+        }
     }
 
     final AtomicInteger blockTickBudget = new AtomicInteger();

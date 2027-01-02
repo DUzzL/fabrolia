@@ -12,15 +12,26 @@ import net.neoforged.neoforge.event.level.NoteBlockEvent;
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.function.BooleanSupplier;
 
 /** Listeners to clicks on blocks and to their placement ({@link ForeignMainWork#listensToBlockUse}). */
 public final class BlockUseListeners {
 
+    private static final List<ListenerList> LISTS = lists();
+    private static volatile boolean listening = true;
+
     private BlockUseListeners() {}
 
+    /** The bus builds its lists without a lock, so only Main asks it. */
+    public static void refresh() {
+        listening = LISTS == null || LISTS.stream().anyMatch(list -> list.getListeners().length > 0);
+    }
+
+    public static boolean listening() {
+        return listening;
+    }
+
     /** The bus has no public way to ask. If it changes, clicks stay on the server thread. */
-    public static BooleanSupplier find() {
+    private static List<ListenerList> lists() {
         List<ListenerList> lists = new ArrayList<>();
         try {
             var list = EventBus.class.getDeclaredMethod("getListenerList", Class.class);
@@ -30,12 +41,9 @@ public final class BlockUseListeners {
                     NoteBlockEvent.Change.class, PlayerDestroyItemEvent.class)) {
                 lists.add((ListenerList) list.invoke(NeoForge.EVENT_BUS, event));
             }
+            return lists;
         } catch (ReflectiveOperationException | RuntimeException changed) {
-            return () -> true;
+            return null;
         }
-        return () -> {
-            for (ListenerList list : lists) if (list.getListeners().length > 0) return true;
-            return false;
-        };
     }
 }

@@ -43,7 +43,7 @@ public class FabroliaNeoForge extends FabroliaCommon {
         this.initialize();
         FreshBlockEntities.install(new NeoForgeFreshBlockEntities());
         NeoForge.EVENT_BUS.register(this);
-        ForeignMainWork.listensToBlockUse = BlockUseListeners.find();
+        ForeignMainWork.listensToBlockUse = BlockUseListeners::listening;
         LOGGER.info("Initializing Fabrolia Config...");
         // ModConfig.Type.LOCAL is both sides, not synced.
         container.registerConfig(ModConfig.Type.LOCAL, SPEC, FILE_NAME);
