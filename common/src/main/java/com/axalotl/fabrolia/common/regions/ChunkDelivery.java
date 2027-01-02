@@ -1039,7 +1039,9 @@ public final class ChunkDelivery {
         if (island.pendingSnapshotKeys.add(key)) {
             island.pendingChunkSnapshots.add(key);
         }
-        r.cas(St.TRACKED, St.REQUESTED);
+        if (r.cas(St.TRACKED, St.REQUESTED) && mainBuilds) {
+            VanillaChunkSends.comeBackWhenIdle(r.owner, level, key);
+        }
     }
 
     /** Island unit end, under the unit claim: seal up to SEALS_PER_UNIT pending leases. */
@@ -1162,12 +1164,14 @@ public final class ChunkDelivery {
         ArrayList<Rec> candidates = candidateSlot[0];
         if (candidates.isEmpty()) return 0;
         ArrayList<Reservation> reservations = new ArrayList<>(Math.min(maxToSend, 64));
+        int[] held = new int[1];
         try {
             for (Rec r : candidates) {
-                if (reservations.size() >= maxToSend) break;
+                if (reservations.size() + held[0] >= maxToSend) break;
                 // Per-candidate admission so peer W stops before the next lease/snapshot/mod call.
-                RegionScheduler.runSuccessBodyIfHealthy(
-                        () -> selectCandidate(level, rs, ps, r, reservations));
+                RegionScheduler.runSuccessBodyIfHealthy(() -> {
+                    if (selectCandidate(level, rs, ps, r, reservations)) held[0]++;
+                });
             }
         } catch (Throwable selectionFailure) {
             Throwable failure = publishFatalPreserving(selectionFailure);
@@ -1193,17 +1197,18 @@ public final class ChunkDelivery {
         return 0;
     }
 
-    private static void selectCandidate(ServerLevel level,
-                                        RegionizedServer rs,
-                                        PlayerState ps,
-                                        Rec r,
-                                        ArrayList<Reservation> reservations) {
+    /** Returns true when an escalated chunk is still waiting for Main and keeps its slot in the batch. */
+    private static boolean selectCandidate(ServerLevel level,
+                                           RegionizedServer rs,
+                                           PlayerState ps,
+                                           Rec r,
+                                           ArrayList<Reservation> reservations) {
         if (r.st == St.TRACKED) {
             lease(level, rs, r);
         }
-        // Adopt any fresher seal first; otherwise escalate frozen or timed-out (idle island) leases.
+        // Adopt any fresher seal first; otherwise escalate frozen, already-escalated, or timed-out leases.
         if (r.st == St.REQUESTED && !adoptSeal(level, r)) {
-            if (unitsSealNothing(level)) {
+            if (unitsSealNothing(level) || r.fenceFails >= ESCALATE_AFTER) {
                 if (r.cas(St.REQUESTED, St.TRACKED)) lease(level, rs, r);
             } else if (System.nanoTime() - r.stateNanos > REQUESTED_TIMEOUT_NANOS
                     && r.cas(St.REQUESTED, St.TRACKED)) {
@@ -1213,28 +1218,31 @@ public final class ChunkDelivery {
             }
         }
         if (r.st != St.READY) {
-            return;
+            return r.st == St.REQUESTED && r.fenceFails >= ESCALATE_AFTER;
         }
         Entry e = r.entry;
         if (e == null) {
             r.cas(St.READY, St.TRACKED);
-            return;
+            return false;
         }
         LevelChunk live = level.getChunkSource().getChunkNow(
                 ChunkPos.getX(r.chunkKey), ChunkPos.getZ(r.chunkKey));
         if (live == null || live != e.chunk) {
             demoteReady(r);
-            return;
+            return false;
         }
         if (((FabroliaWriteGen) live).fabrolia$writeGen() != e.writeGenAtSeal) {
             if (demoteReady(r)) {
                 r.fenceFails++;
                 ps.retriesFence++;
+                lease(level, rs, r);
             }
-            return;
+            if (r.st != St.READY) {
+                return r.st == St.REQUESTED && r.fenceFails >= ESCALATE_AFTER;
+            }
         }
         Reservation res = r.tryReserve();
-        if (res == null) return;
+        if (res == null) return false;
         try {
             reservations.add(res);
         } catch (Throwable appendFailure) {
@@ -1246,6 +1254,7 @@ public final class ChunkDelivery {
             }
             FailStops.<RuntimeException>rethrow(publishFatalPreserving(failure));
         }
+        return false;
     }
 
     /** Main-side commit for a completed EventLoop batch; returns admitted chunk count or 0. */

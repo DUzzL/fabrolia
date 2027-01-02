@@ -229,6 +229,19 @@ public abstract class FabroliaPlayerChunkSenderMixin implements FabroliaSenderPl
         try (var ignored = fabrolia$sendScope) {
             if (!(player.level() instanceof ServerLevel level)) return;
             if (!ChunkSendHooks.changeBatches()) {
+                // Commit any finished batch without refilling the per-tick quota so sendNextChunks can enter.
+                long ackSnapshot = fabrolia$takeChunkBatchAcks();
+                int completed = ChunkDelivery.applyCompletedChunkBatch(player);
+                if (completed > 0) {
+                    RegionScheduler.commitSuccessIfHealthy(() -> {
+                        batchQuota -= completed;
+                        unacknowledgedBatches++;
+                    });
+                }
+                fabrolia$replayChunkBatchAcksOnMain(ackSnapshot);
+                if (unacknowledgedBatches < maxUnacknowledgedBatches && batchQuota >= 1.0f) {
+                    ChunkDelivery.sendNextChunks(player, level, (int) fabrolia$batchSize());
+                }
                 VanillaChunkSends.follow(player, level, sent -> fabrolia$runFollowing(player, sent));
             } else if (unacknowledgedBatches < maxUnacknowledgedBatches && batchQuota >= 1.0f) {
                 VanillaChunkSends.sendBatch(player, level, batch -> fabrolia$runBody(player, batch));

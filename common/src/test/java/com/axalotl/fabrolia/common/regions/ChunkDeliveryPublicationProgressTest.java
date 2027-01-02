@@ -796,6 +796,8 @@ class ChunkDeliveryPublicationProgressTest {
     @Test
     void updateDuringSnapshotCopyCannotBeStampedAsTheNewGeneration() throws Exception {
         try (Fixture fixture = new Fixture()) {
+            fixture.physicalMain(fixture.level);
+            fixture.async(Map.of(fixture.chunk.position, new IslandRegistry.PIsland(1, 0)));
             ChunkDelivery.track(fixture.player, fixture.chunk);
             var record = fixture.state.records.get(fixture.chunk.position.pack());
             long beforeCopy = fixture.chunk.fabrolia$writeGen();
@@ -938,6 +940,137 @@ class ChunkDeliveryPublicationProgressTest {
         }
     }
 
+    @Test
+    void escalatedClockChunkQueuesMainComebackAndSendsWhenIslandYieldsWithoutFencing() throws Exception {
+        try (Fixture f = new Fixture()) {
+            f.physicalMain(f.level);
+            var tasks = new java.util.concurrent.ConcurrentLinkedQueue<Runnable>();
+            field(net.minecraft.util.thread.BlockableEventLoop.class, "pendingRunnables")
+                    .set(f.level.getServer(), tasks);
+            var island = new IslandRegistry.PIsland(1, 0);
+            TestChunk far = f.chunkAt(f.chunk.position.x() + 1, f.chunk.position.z());
+            f.packable(f.chunk);
+            f.packable(far);
+            f.level.source.extra = Map.of(far.position.pack(), far);
+            f.async(Map.of(f.chunk.position, island, far.position, island));
+
+            var sender = f.allocate(TestOwedSender.class);
+            sender.onOwed = player -> ChunkDelivery.sendNextChunks(player, f.level, 1);
+            field(ServerGamePacketListenerImpl.class, "chunkSender").set(f.listener, sender);
+            f.listener.release.countDown();
+
+            ChunkDelivery.track(f.player, f.chunk);
+            ChunkDelivery.Rec clockRec = f.state.records.get(f.chunk.position.pack());
+            f.ready(far);
+
+            // Busy island holds its claim throughout the regular passes.
+            island.unitClaim.set(true);
+            try {
+                // First pass leases the clock chunk; simulate 3 stale seals (clock bumps after every seal).
+                ChunkDelivery.sendNextChunks(f.player, f.level, 1);
+                assertEquals(ChunkDelivery.St.REQUESTED, clockRec.st);
+                for (int i = 1; i <= ChunkDelivery.ESCALATE_AFTER; i++) {
+                    // Finish any batch that went out to far before the next pass.
+                    f.awaitReceipts();
+                    ChunkDelivery.applyCompletedChunkBatch(f.player);
+                    long sealedGen = f.chunk.fabrolia$sealWriteGen();
+                    f.publish(f.chunk.position.pack(), f.entry(sealedGen));
+                    f.chunk.fabrolia$bumpWriteGen();
+                    ChunkDelivery.sendNextChunks(f.player, f.level, 1);
+                    assertEquals(i, clockRec.fenceFails, "pass " + i);
+                    assertEquals(ChunkDelivery.St.REQUESTED, clockRec.st,
+                            "stale seal must re-lease immediately on pass " + i + " instead of locking parity");
+                }
+                assertNotNull(f.state.owed, "escalated clock chunk on busy island must ask Main to come back");
+                assertEquals(0L, f.state.owedSinceNanos, "clock escalation must never arm the all-island mod fence");
+                // The waiting clock chunk keeps its place in the batch: farChunk must not take its slot.
+                int packetsBeforeOwed = f.listener.packets.size();
+                ChunkDelivery.Rec far2 = f.ready(far);
+                ChunkDelivery.sendNextChunks(f.player, f.level, 1);
+                f.awaitReceipts();
+                assertEquals(packetsBeforeOwed, f.listener.packets.size(),
+                        "a farther ready chunk must not jump ahead of the escalated clock chunk");
+                assertEquals(ChunkDelivery.St.READY, far2.st);
+
+                // Even if the island's last seal is again stale when Main claims the island, the owed pass builds it.
+                long staleGen = f.chunk.fabrolia$sealWriteGen();
+                f.publish(f.chunk.position.pack(), f.entry(staleGen));
+                f.chunk.fabrolia$bumpWriteGen();
+            } finally {
+                island.unitClaim.set(false);
+            }
+
+            // Island yielded: Main's scheduled tracking drain claims the island and runs Owed -> sendNextChunks.
+            assertFalse(tasks.isEmpty(), "comeBackWhenIdle must schedule Main's tracking drain");
+            for (Runnable task; (task = tasks.poll()) != null; ) task.run();
+            f.awaitReceipts();
+            assertEquals(1, ChunkDelivery.applyCompletedChunkBatch(f.player));
+            assertEquals(ChunkDelivery.St.ENQUEUED, clockRec.st);
+            assertEquals(0, clockRec.fenceFails);
+            assertNull(f.state.owed);
+            assertEquals(0L, f.state.owedSinceNanos);
+            assertTrue(f.listener.packets.stream()
+                    .anyMatch(p -> p instanceof ClientboundLevelChunkWithLightPacket cp
+                            && cp.x() == f.chunk.position.x() && cp.z() == f.chunk.position.z()));
+            RegionScheduler.cancelQueuedMainTracking(null);
+        }
+    }
+
+    @Test
+    void sendOwedCommitsFinishedBatchWithoutRefillingQuotaAndSendsWaitingChunk() throws Exception {
+        try (Fixture f = new Fixture()) {
+            f.physicalMain(f.level);
+            var tasks = new java.util.concurrent.ConcurrentLinkedQueue<Runnable>();
+            field(net.minecraft.util.thread.BlockableEventLoop.class, "pendingRunnables")
+                    .set(f.level.getServer(), tasks);
+            var island = new IslandRegistry.PIsland(1, 0);
+            TestChunk far = f.chunkAt(f.chunk.position.x() + 1, f.chunk.position.z());
+            f.packable(f.chunk);
+            f.packable(far);
+            f.level.source.extra = Map.of(far.position.pack(), far);
+            f.async(Map.of(f.chunk.position, island, far.position, island));
+
+            class Sender extends com.axalotl.fabrolia.common.mixin.server.FabroliaPlayerChunkSenderMixin {}
+            Sender sender = new Sender();
+            Class<?> mixin = Sender.class.getSuperclass();
+            field(mixin, "batchQuota").setFloat(sender, 2.0f);
+            field(mixin, "desiredChunksPerTick").setFloat(sender, 9.0f);
+            field(mixin, "maxUnacknowledgedBatches").setInt(sender, 10);
+            f.listener.release.countDown();
+
+            // Clock chunk escalates on a busy island and keeps 1 of the 2 quota slots; far chunk takes the other.
+            ChunkDelivery.track(f.player, f.chunk);
+            ChunkDelivery.Rec clockRec = f.state.records.get(f.chunk.position.pack());
+            clockRec.fenceFails = ChunkDelivery.ESCALATE_AFTER;
+            f.ready(far);
+            island.unitClaim.set(true);
+            try {
+                ChunkDelivery.sendNextChunks(f.player, f.level, 2);
+                f.awaitReceipts();
+                assertNotNull(f.state.activePublication, "far chunk batch is finished and awaiting Main commit");
+                assertNotNull(f.state.owed, "clock chunk scheduled Main comeback");
+            } finally {
+                island.unitClaim.set(false);
+            }
+
+            // Owed pass commits the finished far batch (quota 2 -> 1, NO +9 refill) and immediately sends clockRec.
+            assertTrue(IslandCommands.mainClaimScoped(island));
+            try {
+                sender.fabrolia$sendOwed(f.player);
+            } finally {
+                IslandCommands.mainRelease(island);
+            }
+            assertEquals(1.0f, field(mixin, "batchQuota").getFloat(sender),
+                    "sendOwed must deduct the committed batch without refilling the per-tick quota");
+            assertEquals(1, field(mixin, "unacknowledgedBatches").getInt(sender));
+            f.awaitReceipts();
+            assertEquals(1, ChunkDelivery.applyCompletedChunkBatch(f.player));
+            assertEquals(ChunkDelivery.St.ENQUEUED, clockRec.st);
+            RegionScheduler.cancelQueuedMainTracking(null);
+            for (Runnable task; (task = tasks.poll()) != null; ) task.run();
+        }
+    }
+
     private static final class Fixture implements AutoCloseable {
         final sun.misc.Unsafe unsafe;
         final DefaultEventLoop eventLoop = new DefaultEventLoop();
@@ -1062,6 +1195,13 @@ class ChunkDeliveryPublicationProgressTest {
             next.position = new ChunkPos(x, z);
             next.fence = new ChunkWriteEnqueueFence();
             return next;
+        }
+
+        void packable(TestChunk target) throws Exception {
+            field(net.minecraft.world.level.chunk.ChunkAccess.class, "heightmaps").set(target, Map.of());
+            field(net.minecraft.world.level.chunk.ChunkAccess.class, "sections")
+                    .set(target, new net.minecraft.world.level.chunk.LevelChunkSection[0]);
+            field(net.minecraft.world.level.chunk.ChunkAccess.class, "blockEntities").set(target, Map.of());
         }
 
         void physicalMain(TestLevel target) throws Exception {
@@ -1238,17 +1378,34 @@ class ChunkDeliveryPublicationProgressTest {
         private TestLevel() { super(null, null, null, null, null, null, null, false); }
         @Override public net.minecraft.world.TickRateManager tickRateManager() { return rate; }
         @Override public ServerChunkCache getChunkSource() { return source; }
+        @Override public net.minecraft.world.level.lighting.LevelLightEngine getLightEngine() {
+            return net.minecraft.world.level.lighting.LevelLightEngine.EMPTY;
+        }
         @Override public net.minecraft.resources.ResourceKey<Level> dimension() { return Level.OVERWORLD; }
     }
 
     private static final class TestChunkSource extends ServerChunkCache {
         TestChunk chunk;
+        Map<Long, TestChunk> extra;
         private TestChunkSource() {
             super(null, null, null, null, Runnable::run, null, 0, 0, false, null);
         }
         @Override public LevelChunk getChunkNow(int x, int z) {
-            return chunk.position.x() == x && chunk.position.z() == z ? chunk : null;
+            if (chunk.position.x() == x && chunk.position.z() == z) return chunk;
+            return extra == null ? null : extra.get(ChunkPos.pack(x, z));
         }
+    }
+
+    private static final class TestOwedSender extends net.minecraft.server.network.PlayerChunkSender
+            implements FabroliaSenderPlayer {
+        java.util.function.Consumer<ServerPlayer> onOwed;
+        private TestOwedSender() { super(false); }
+        @Override public void fabrolia$setPlayer(ServerPlayer player) {}
+        @Override public ServerPlayer fabrolia$player() { return null; }
+        @Override public void fabrolia$enqueueChunkBatchAckBits(int desiredChunksPerTickBits) {}
+        @Override public void fabrolia$discardChunkBatchAcks() {}
+        @Override public ChunkSendBody fabrolia$sendBody() { return null; }
+        @Override public void fabrolia$sendOwed(ServerPlayer player) { if (onOwed != null) onOwed.accept(player); }
     }
 
     private static final class TestChunk extends LevelChunk implements FabroliaWriteGen {

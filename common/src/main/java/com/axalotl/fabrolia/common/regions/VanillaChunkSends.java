@@ -116,6 +116,17 @@ public final class VanillaChunkSends {
         }
     }
 
+    /**
+     * Brings Main back once {@code chunkKey}'s island yields, without ever escalating to an
+     * all-island fence (a redstone clock chunk must not stop other islands).
+     */
+    static void comeBackWhenIdle(PlayerState session, ServerLevel level, long chunkKey) {
+        if (session.owed != null) return;
+        Owed owed = new Owed(session, level, chunkKey, System.nanoTime());
+        session.owed = owed;
+        RegionScheduler.publishMainTracking(level.getServer(), owed);
+    }
+
     /** Brings Main back to a player's chunks as soon as it gets the island it found running. */
     private record Owed(PlayerState session, ServerLevel level, long chunkKey, long publishedNanos)
             implements RegionScheduler.MainTrackingPublication {
@@ -131,6 +142,7 @@ public final class VanillaChunkSends {
             ServerPlayer player = session.player;
             if (!session.closed && player.level() == level) {
                 ((FabroliaSenderPlayer) player.connection.chunkSender).fabrolia$sendOwed(player);
+                if (session.owed == null) session.owedSinceNanos = 0L;
             } else {
                 // The chunks of the next level have not waited yet.
                 session.owedSinceNanos = 0L;
