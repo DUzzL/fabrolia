@@ -5,11 +5,14 @@ import com.axalotl.fabrolia.common.parallelised.utils.PlayerDimensionTransition;
 import com.axalotl.fabrolia.common.platform.PearlLanding;
 import com.axalotl.fabrolia.common.platform.PlatformUtils;
 import com.axalotl.fabrolia.common.regions.AsyncIslandPlayerTicks;
+import com.axalotl.fabrolia.common.regions.IslandCommands;
 import com.axalotl.fabrolia.common.regions.NetherPortalTransfers;
 import com.axalotl.fabrolia.common.regions.PearlLandings;
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
 import com.axalotl.fabrolia.common.regions.RegionWorkerThread;
+import com.axalotl.fabrolia.common.regions.RegionalPlayerEntityTicksV2;
 import com.llamalad7.mixinextras.injector.v2.WrapWithCondition;
+import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.llamalad7.mixinextras.sugar.Local;
@@ -163,6 +166,22 @@ public abstract class ThrownEnderpearlMixin implements NetherPortalTransfers.Res
                                               Operation<Long> original) {
         long timer = original.call(owner, pearl);
         return RegionScheduler.isActive() ? Math.min(timer, 30L) : timer;
+    }
+
+    /** Fence Main-thread pearl landings (e.g. from the global domain) before touching an island-owned owner. */
+    @WrapMethod(method = "onHit")
+    private void fabrolia$fenceMainPearlLanding(HitResult hitResult, Operation<Void> original) {
+        ThrownEnderpearl self = (ThrownEnderpearl) (Object) this;
+        if (Thread.currentThread() instanceof RegionWorkerThread
+                || !RegionScheduler.isActive()
+                || IslandCommands.fenceWindowHeld()
+                || !(self.level() instanceof ServerLevel level)
+                || !RegionalPlayerEntityTicksV2.isPhysicalServerThread(level.getServer())
+                || self.getOwner() == null) {
+            original.call(hitResult);
+            return;
+        }
+        AsyncIslandPlayerTicks.runFencedMainMutation("pearl landing on Main", () -> original.call(hitResult));
     }
 
     @WrapOperation(method = "onHit",

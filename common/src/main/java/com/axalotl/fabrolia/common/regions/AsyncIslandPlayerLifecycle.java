@@ -72,11 +72,12 @@ final class AsyncIslandPlayerLifecycle {
                 if (!tookFence && !IslandCommands.fenceWindowHeld()) {
                     throw new IllegalStateException("A5 player lifecycle mutation could not establish its Main fence");
                 }
-                IdentityHashMap<Entity, Boolean> after = collect(roots);
-                if (!sameIdentitySet(before, after)) {
-                    throw new IllegalStateException("player ride topology changed before the A5 lifecycle fence");
+                // Re-snapshot under the fence: the island worker may mount or dismount while Main waited.
+                players = ownedPlayers(collect(roots));
+                MinecraftServer afterServer = commonServer(players);
+                if (afterServer != null && afterServer != currentServer) {
+                    throw new IllegalStateException("A5 lifecycle request crossed its server generation");
                 }
-                players = ownedPlayers(after);
             }
             if (roots != null) {
                 for (Entity root : roots) NetherPortalTransfers.cancelForLifecycle(root);
@@ -175,15 +176,6 @@ final class AsyncIslandPlayerLifecycle {
                 || NetherPortalPlayerAccess.owns(player)
                 || NetherPortalPlayerAccess.hasPublishedCamera(player)
                 || NetherPortalPlayerAccess.requestForLifecycle(player) != null;
-    }
-
-    private static boolean sameIdentitySet(IdentityHashMap<Entity, Boolean> first,
-                                           IdentityHashMap<Entity, Boolean> second) {
-        if (first.size() != second.size()) return false;
-        for (Entity entity : first.keySet()) {
-            if (!second.containsKey(entity)) return false;
-        }
-        return true;
     }
 
     static final class Scope {
