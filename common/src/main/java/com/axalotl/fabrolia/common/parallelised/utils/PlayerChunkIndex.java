@@ -8,8 +8,6 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.util.Mth;
 import net.minecraft.world.entity.Entity;
-import net.minecraft.world.entity.LivingEntity;
-import net.minecraft.world.entity.ai.targeting.TargetingConditions;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.ArrayList;
@@ -129,31 +127,6 @@ public final class PlayerChunkIndex {
 
     public int ordinalOf(ServerPlayer p) {
         return ordinals.getInt(p);
-    }
-
-    @Nullable
-    public ServerPlayer nearestPlayer(ServerLevel level, TargetingConditions conditions,
-                                      @Nullable LivingEntity source, double range,
-                                      double x, double y, double z) {
-        List<ServerPlayer> candidates = source != null && range > 0
-                ? candidates(source.getX(), source.getZ(), Math.max(range, 2.0))
-                : players;
-        double best = -1.0;
-        int bestOrd = Integer.MAX_VALUE;
-        ServerPlayer result = null;
-        for (int i = 0, n = candidates.size(); i < n; i++) {
-            ServerPlayer p = candidates.get(i);
-            if (!conditions.test(level, source, p)) continue;
-            double distance = p.distanceToSqr(x, y, z);
-            int ordinal = ordinalOf(p);
-            if (result == null || distance < best
-                    || (distance == best && ordinal < bestOrd)) {
-                best = distance;
-                bestOrd = ordinal;
-                result = p;
-            }
-        }
-        return result;
     }
 
     /** In encounter order the first tie already wins. No bucket or ordinal

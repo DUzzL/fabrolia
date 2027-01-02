@@ -1,15 +1,20 @@
 package com.axalotl.fabrolia.common.parallelised.utils;
 
 import com.axalotl.fabrolia.api.utils.SnapshotList;
+import com.axalotl.fabrolia.common.mixin.world.ServerLevelNearestPlayerMixin;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.ai.targeting.TargetingConditions;
 import net.minecraft.world.phys.Vec3;
+import org.jetbrains.annotations.Nullable;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.time.Duration;
 import java.util.AbstractList;
 import java.util.ArrayList;
@@ -141,8 +146,51 @@ class PlayerChunkIndexSnapshotTest {
     }
 
 
-    private static ServerPlayer player(double x, double z) throws Exception {
-        ServerPlayer player = (ServerPlayer) unsafe().allocateInstance(TestPlayer.class);
+    @Test
+    void conditionalNearestEntityFindsHighVisibilityPlayerOutsideBaseRange() throws Exception {
+        TestPlayer visibleTarget = player(60, 0);
+        visibleTarget.visibility = 10.0;
+        ArrayList<ServerPlayer> players = new ArrayList<>();
+        players.add(visibleTarget);
+        // 19 other occupied chunks force PlayerChunkIndex.candidates() to bucket-prune instead of scanning all players.
+        for (int i = 0; i < 19; i++) {
+            players.add(player(10_000 + i * 16, 10_000));
+        }
+        TestLevel level = level(players);
+        TestPlayer source = player(0, 0);
+        TargetingConditions conditions = TargetingConditions.forNonCombat().range(10.0).ignoreLineOfSight();
+        try {
+            PlayerChunkIndex.rebuild(level);
+            PlayerChunkIndex index = PlayerChunkIndex.usable(level);
+            assertNotNull(index);
+
+            ServerPlayer vanilla = level.getNearestEntity(level.players(), conditions, source, 0, 0, 0);
+            assertSame(visibleTarget, vanilla, "vanilla TargetingConditions finds a 10x-visible player 60 blocks away at range 10");
+
+            Method indexedConditional = null;
+            try {
+                indexedConditional = PlayerChunkIndex.class.getDeclaredMethod("nearestPlayer",
+                        ServerLevel.class, TargetingConditions.class, LivingEntity.class,
+                        double.class, double.class, double.class, double.class);
+            } catch (NoSuchMethodException ignored) {
+                // Removed: vanilla's ServerEntityGetter.getNearestEntity handles TargetingConditions directly.
+            }
+            if (indexedConditional != null) {
+                assertSame(vanilla, indexedConditional.invoke(index, level, conditions, source, 10.0, 0.0, 0.0, 0.0),
+                        "indexed conditional lookup must not prune high-visibility targets");
+            }
+            assertThrows(NoSuchMethodException.class, () -> ServerLevelNearestPlayerMixin.class.getDeclaredMethod(
+                    "getNearestEntity", List.class, TargetingConditions.class, LivingEntity.class,
+                    double.class, double.class, double.class),
+                    "ServerLevelNearestPlayerMixin must leave getNearestEntity to vanilla");
+        } finally {
+            PlayerChunkIndex.onLevelUnload(level);
+        }
+    }
+
+    private static TestPlayer player(double x, double z) throws Exception {
+        TestPlayer player = (TestPlayer) unsafe().allocateInstance(TestPlayer.class);
+        player.visibility = 1.0;
         Field position = Entity.class.getDeclaredField("position");
         position.setAccessible(true);
         position.set(player, new Vec3(x, 0, z));
@@ -156,9 +204,16 @@ class PlayerChunkIndexSnapshotTest {
     }
 
     private static final class TestPlayer extends ServerPlayer {
+        private double visibility = 1.0;
+
         private TestPlayer() {
             super(null, null, null, null);
             throw new AssertionError("constructor bypassed for player position fixture");
+        }
+
+        @Override public boolean canBeSeenByAnyone() { return true; }
+        @Override public double getVisibilityPercent(ServerLevel level, @Nullable Entity targetingEntity) {
+            return visibility;
         }
     }
 

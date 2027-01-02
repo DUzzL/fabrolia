@@ -496,7 +496,6 @@
     "world.SleepWakeMixin",
     "world.StructureCheckMixin",
     "world.StructureDataFixMixin",
-    "world.TargetingConditionsAccessor",
     "world.TargetingConditionsMixin",
     "world.TicketStorageMixin",
     "world.TrackingDebugSynchronizerMixin",

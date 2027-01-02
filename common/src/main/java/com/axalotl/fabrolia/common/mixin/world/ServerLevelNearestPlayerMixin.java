@@ -9,8 +9,6 @@ import com.axalotl.fabrolia.common.regions.VmpTrackerIndexApply;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.Entity;
-import net.minecraft.world.entity.LivingEntity;
-import net.minecraft.world.entity.ai.targeting.TargetingConditions;
 import net.minecraft.world.entity.player.Player;
 import org.jetbrains.annotations.Nullable;
 import org.spongepowered.asm.mixin.Mixin;
@@ -77,36 +75,6 @@ public abstract class ServerLevelNearestPlayerMixin {
                 if (d < maxDistance * maxDistance && (best == -1.0 || d < best)) {
                     best = d;
                     result = player;
-                }
-            }
-        }
-        return result;
-    }
-
-    /** ServerEntityGetter#getNearestEntity — funnel for TargetingConditions variants. */
-    @SuppressWarnings({"unused", "unchecked"})
-    public <T extends LivingEntity> @Nullable T getNearestEntity(List<? extends T> entities,
-                                                                 TargetingConditions conditions,
-                                                                 @Nullable LivingEntity source,
-                                                                 double x, double y, double z) {
-        ServerLevel self = (ServerLevel) (Object) this;
-        if (entities == this.players()) {
-            double range = ((TargetingConditionsAccessor) conditions).fabrolia$range();
-            PlayerChunkIndex idx;
-            if (range > 0.0 && (idx = PlayerChunkIndex.usable(self)) != null) {
-                ServerPlayer result = idx.nearestPlayer(self, conditions, source, range, x, y, z);
-                return (T) result;
-            }
-        }
-        // Vanilla's loop, unchanged.
-        double best = -1.0;
-        T result = null;
-        for (T t : entities) {
-            if (conditions.test(self, source, t)) {
-                double d = t.distanceToSqr(x, y, z);
-                if (best == -1.0 || d < best) {
-                    best = d;
-                    result = t;
                 }
             }
         }
