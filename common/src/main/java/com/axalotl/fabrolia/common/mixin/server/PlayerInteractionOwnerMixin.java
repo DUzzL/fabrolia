@@ -139,6 +139,11 @@ public abstract class PlayerInteractionOwnerMixin implements PlayerRemoteState.P
         AsyncIslandPlayerTicks.runVanillaPacketBody(this::withVehicleOwner, () -> original.call(packet));
     }
 
+    @WrapMethod(method = "handlePlayerInput")
+    private void fabrolia$ownPlayerInput(ServerboundPlayerInputPacket packet, Operation<Void> original) {
+        AsyncIslandPlayerTicks.runVanillaPacketBody(this::withVehicleOwner, () -> original.call(packet));
+    }
+
     private void withVehicleOwner(Runnable body) {
         if (fabrolia$rawEntry()) {
             body.run();

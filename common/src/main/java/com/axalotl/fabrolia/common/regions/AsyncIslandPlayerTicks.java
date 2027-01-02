@@ -26,6 +26,7 @@ import net.minecraft.network.protocol.game.ServerboundMovePlayerPacket;
 import net.minecraft.network.protocol.game.ServerboundMoveVehiclePacket;
 import net.minecraft.network.protocol.game.ServerboundPaddleBoatPacket;
 import net.minecraft.network.protocol.game.ServerboundPlayerActionPacket;
+import net.minecraft.network.protocol.game.ServerboundPlayerInputPacket;
 import net.minecraft.network.protocol.game.ServerboundSetCarriedItemPacket;
 import net.minecraft.network.protocol.game.ServerboundUseItemOnPacket;
 import net.minecraft.network.protocol.game.ServerboundUseItemPacket;
@@ -7499,6 +7500,7 @@ public final class AsyncIslandPlayerTicks {
         Packet<?> packet = inbound.packet;
         return packet instanceof ServerboundMoveVehiclePacket
                 || packet instanceof ServerboundPaddleBoatPacket
+                || packet instanceof ServerboundPlayerInputPacket
                 || packet instanceof ServerboundMovePlayerPacket
                 || packet instanceof ServerboundAcceptTeleportationPacket
                 || packet instanceof ServerboundSetCarriedItemPacket
