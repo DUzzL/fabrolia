@@ -60,6 +60,16 @@ public abstract class PlayerInteractionOwnerMixin implements PlayerRemoteState.P
                 () -> original.call(packet));
     }
 
+    /** Spectator teleports arrive in MAIN phase where player-lifecycle fencing is a no-op; fence lookup and teleport. */
+    @WrapMethod(method = "handleTeleportToEntityPacket")
+    private void fabrolia$fenceTeleportToEntity(
+            ServerboundTeleportToEntityPacket packet, Operation<Void> original) {
+        AsyncIslandPlayerTicks.runVanillaPacketBody(body -> {
+            if (fabrolia$rawEntry() || !this.player.isSpectator()) body.run();
+            else AsyncIslandPlayerTicks.runFencedMainMutation("spectator entity teleport", body);
+        }, () -> original.call(packet));
+    }
+
     @WrapMethod(method = "handlePlayerAction")
     private void fabrolia$ownPlayerAction(ServerboundPlayerActionPacket packet, Operation<Void> original) {
         if (fabrolia$rawEntry()) {

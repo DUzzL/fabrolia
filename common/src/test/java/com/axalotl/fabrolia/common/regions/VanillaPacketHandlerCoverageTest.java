@@ -241,8 +241,6 @@ class VanillaPacketHandlerCoverageTest {
         }
         unowned.removeAll(ownerWraps().keySet());
         assertEquals(java.util.Set.of(
-                // Its teleport takes the fence itself.
-                "handleTeleportToEntityPacket",
                 // Only the camera of a spectator.
                 "handleSpectatorAction",
                 // Fields that are written whole, and synced data whose change marks come last.
