@@ -772,6 +772,7 @@ public final class RegionizedServer {
                     currentClaimed = false;
                     long spinStart = System.nanoTime();
                     int stuckReports = 0;
+                    List<IslandRegistry.PIsland> held = null;
                     while (!p.unitClaim.compareAndSet(false, true)) {
                         if (System.nanoTime() - spinStart > 5_000_000_000L) {
                             spinStart = System.nanoTime();
@@ -813,7 +814,19 @@ public final class RegionizedServer {
                             PlayerTickOrder.awaitParkForMain(orderPark, true);
                             continue retry;
                         }
-                        IslandCommands.drainMainChunkServices();
+                        if (held == null) held = quiescedIslands.isEmpty() ? List.of() : List.copyOf(quiescedIslands);
+                        // A chunk task may need an island this loop holds already (a raider load or a mod command).
+                        IslandCommands.holding(held, IslandCommands::drainMainChunkServices);
+                        if (quiescedIslands.size() < held.size()) {
+                            Throwable retryFailure = clearAllIslandClaimIntents(intentIslands, null);
+                            intentIslands = null;
+                            retryFailure = releaseAllIslands(retryFailure);
+                            if (retryFailure != null) {
+                                FailStops.<RuntimeException>rethrow(
+                                        RegionScheduler.publishFatalAndSelectWinner(retryFailure));
+                            }
+                            continue retry;
+                        }
                         LockSupport.parkNanos(20_000L);
                     }
                     currentClaimed = true;

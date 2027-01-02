@@ -1957,6 +1957,17 @@ public final class IslandCommands {
         else MAIN_HELD.remove(owner);
     }
 
+    /** Lists claims Main already holds while {@code body} runs, so nested claims and fences skip them. */
+    static void holding(List<IslandRegistry.PIsland> held, Runnable body) {
+        requireMain("holding");
+        MAIN_HELD.addAll(held);
+        try {
+            body.run();
+        } finally {
+            held.forEach(MAIN_HELD::remove);
+        }
+    }
+
     /**
      * Thread-owned capability for scheduled-function timer callbacks at {@code TimerQueue.tick ->
      * TimerCallback.handle}, where no caller monitor is held so the function may take an unbounded
