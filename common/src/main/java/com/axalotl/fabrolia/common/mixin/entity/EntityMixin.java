@@ -246,6 +246,8 @@ public abstract class EntityMixin implements ParallelProcessor.TickGuard, Region
 
     @Unique
     private static boolean fabrolia$isUnpublishedRideTree(Entity entity) {
+        // The client's entities belong to no island, also while the server of the same game stops.
+        if (entity.level() != null && !(entity.level() instanceof ServerLevel)) return true;
         if (entity instanceof ServerPlayer
                 || !(entity instanceof EntityLevelCallbackAccessor callback)
                 || callback.fabrolia$getLevelCallback() != EntityInLevelCallback.NULL

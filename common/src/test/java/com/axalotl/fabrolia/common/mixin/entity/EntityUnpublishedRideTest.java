@@ -3,7 +3,9 @@ package com.axalotl.fabrolia.common.mixin.entity;
 import com.axalotl.fabrolia.common.regions.RegionKeyed;
 import com.google.common.collect.ImmutableList;
 import net.minecraft.SharedConstants;
+import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.server.Bootstrap;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.ExperienceOrb;
@@ -72,6 +74,21 @@ class EntityUnpublishedRideTest {
         ServerPlayer player = allocate(ServerPlayer.class);
         set(player, "passengers", ImmutableList.of());
         assertFalse(unpublishedRide(probe(), player));
+    }
+
+    /** Else a mob that vanishes on the client during Save and Quit stops the game. */
+    @Test
+    void publishedClientEntitiesBypassTheFence() throws Exception {
+        Probe rider = probe();
+        Probe mount = probe();
+        for (Probe probe : new Probe[]{rider, mount}) {
+            probe.callback = PUBLISHED;
+            set(probe, "level", allocate(ClientLevel.class));
+        }
+        assertTrue(unpublishedRide(rider, mount));
+
+        set(mount, "level", allocate(ServerLevel.class));
+        assertFalse(unpublishedRide(mount));
     }
 
     private static boolean unpublishedRide(Entity... participants) throws Exception {
