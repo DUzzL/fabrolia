@@ -942,19 +942,21 @@ public final class AsyncIslandPlayerTicks {
             RegionScheduler.throwWorkerFailureIfAny();
             ServerPlayer player;
             synchronized (state) {
-                if (state.netherReservation != null || state.mainDisconnectPending) continue;
+                if (state.mainExecutionLeases != 0 || hasOwnerAdmissionCutLocked(state)) continue;
                 var view = state.session.view();
                 if (view.phase() != IslandPlayerTurnSession.Phase.ISLAND_READY) continue;
                 var owner = view.owner();
                 if (owner == null || owner.islandIdentity() != island
                         || owner.domainIdentity() != island.domain
                         || !(owner.playerIdentity() instanceof ServerPlayer sp)
-                        || owner.listenerIdentity() != sp.connection) {
+                        || owner.listenerIdentity() != sp.connection
+                        || sp.level() != rs.level || sp.isRemoved()
+                        // After a split or a teleport another island may already run this player's turn.
+                        || rs.islandOwnerOfChunk(sp.chunkPosition().pack()) != island) {
                     continue;
                 }
                 player = sp;
             }
-            if (player.level() != rs.level || player.isRemoved()) continue;
             chunkMap.fabrolia$updateIslandChunkTracking(player);
         }
     }

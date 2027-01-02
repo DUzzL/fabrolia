@@ -3200,8 +3200,15 @@ final class AsyncIslandPlayerLifecycleWiringTest {
                     holder.join(5_000L);
                 }
 
-                // Changed distance triggers updateChunkTracking under ChunkMap's monitor.
                 map.viewDistance = 6;
+                // Another island may already run the turn of a player who stands there.
+                var home = f.player.chunkPosition();
+                set(Entity.class, f.player, "chunkPosition", new ChunkPos(home.x() + 4096, home.z()));
+                AsyncIslandPlayerTicks.updateIslandChunkTracking(f.runtime, f.island);
+                assertEquals(0, map.updates);
+                set(Entity.class, f.player, "chunkPosition", home);
+
+                // Changed distance triggers updateChunkTracking under ChunkMap's monitor.
                 AsyncIslandPlayerTicks.updateIslandChunkTracking(f.runtime, f.island);
                 assertEquals(1, map.updates);
                 assertTrue(map.heldMonitorOnUpdate);
