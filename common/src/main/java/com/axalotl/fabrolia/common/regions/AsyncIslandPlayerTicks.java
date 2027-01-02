@@ -930,6 +930,35 @@ public final class AsyncIslandPlayerTicks {
         return runtime == null ? null : runtime.islandOwnerOfChunk(player.chunkPosition().pack());
     }
 
+    /**
+     * Reconciles tracking views of this island's ready players in vanilla's post-broadcast slot
+     * so view-distance changes and same-level teleports do not wait for Main to win a claim race.
+     */
+    static void updateIslandChunkTracking(RegionizedServer rs, IslandRegistry.PIsland island) {
+        if (island.playerStates.isEmpty() || !enabledForAsync(rs)) return;
+        var source = rs.level.getChunkSource();
+        if (source == null || !(source.chunkMap instanceof RegionTickingAccess chunkMap)) return;
+        for (PlayerState state : island.playerStates) {
+            RegionScheduler.throwWorkerFailureIfAny();
+            ServerPlayer player;
+            synchronized (state) {
+                if (state.netherReservation != null || state.mainDisconnectPending) continue;
+                var view = state.session.view();
+                if (view.phase() != IslandPlayerTurnSession.Phase.ISLAND_READY) continue;
+                var owner = view.owner();
+                if (owner == null || owner.islandIdentity() != island
+                        || owner.domainIdentity() != island.domain
+                        || !(owner.playerIdentity() instanceof ServerPlayer sp)
+                        || owner.listenerIdentity() != sp.connection) {
+                    continue;
+                }
+                player = sp;
+            }
+            if (player.level() != rs.level || player.isRemoved()) continue;
+            chunkMap.fabrolia$updateIslandChunkTracking(player);
+        }
+    }
+
     /** True when no turn is running/pending and only {@code owner} (if any) can start one. */
     private static boolean viewIdleAt(PlayerState state, ServerPlayer player, RegionizedServer runtime,
                                       IslandRegistry.PIsland owner) {

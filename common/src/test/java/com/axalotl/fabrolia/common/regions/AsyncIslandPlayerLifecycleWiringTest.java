@@ -3114,6 +3114,145 @@ final class AsyncIslandPlayerLifecycleWiringTest {
     }
 
     @Test
+    void netherPortalStatusRunsChunkTrackingUpdateDirectlyWhileReservationIsActive() throws Exception {
+        try (Fixture f = new Fixture()) {
+            var reservation = NetherPortalPlayerAccess.reserve(f.player, new Object());
+            assertNotNull(reservation);
+            try {
+                assertNotNull(f.player.state.netherReservation);
+                var mixinNode = com.axalotl.fabrolia.common.testsupport.TestAsm.readClass(
+                        "com/axalotl/fabrolia/common/mixin/server/ChunkMapMixin");
+                String wrapName = mixinNode.methods.stream()
+                        .filter(m -> {
+                            var anns = com.axalotl.fabrolia.common.testsupport.TestAsm.annotationStrings(m);
+                            return anns.contains("Lcom/llamalad7/mixinextras/injector/wrapmethod/WrapMethod;")
+                                    && anns.contains("updateChunkTracking");
+                        })
+                        .map(m -> m.name)
+                        .findFirst().orElseThrow(() -> new AssertionError("missing @WrapMethod on updateChunkTracking"));
+                var wrap = com.axalotl.fabrolia.common.mixin.server.ChunkMapMixin.class.getDeclaredMethod(
+                        wrapName, ServerPlayer.class, com.llamalad7.mixinextras.injector.wrapoperation.Operation.class);
+                wrap.setAccessible(true);
+                var map = (com.axalotl.fabrolia.common.mixin.server.ChunkMapMixin) unsafe().allocateInstance(TestChunkMap.class);
+                set(com.axalotl.fabrolia.common.mixin.server.ChunkMapMixin.class, map, "level", f.level);
+                boolean[] ran = {false};
+                boolean held = IslandCommands.mainClaimScoped(f.island);
+                try {
+                    wrap.invoke(map, f.player, (com.llamalad7.mixinextras.injector.wrapoperation.Operation<Void>) args -> {
+                        assertTrue(Thread.holdsLock(map), "direct updateChunkTracking must hold ChunkMap monitor");
+                        ran[0] = true;
+                        return null;
+                    });
+                } finally {
+                    if (held) IslandCommands.mainRelease(f.island);
+                }
+                assertTrue(ran[0], "updatePlayerStatus's updateChunkTracking must run even while netherReservation is active");
+            } finally {
+                reservation.cancel(null);
+            }
+        }
+    }
+
+    @Test
+    void busyIslandUpdatesTrackingViewInItsOwnUnitWhenViewDistanceChanges() throws Exception {
+        try (Fixture f = new Fixture()) {
+            Object previousEnabled = get(RegionalPlayerEntityTicksV2.class, null, "enabled");
+            set(RegionalPlayerEntityTicksV2.class, null, "enabled", true);
+            set(Entity.class, f.player, "id", 1);
+            var map = (TestChunkMap) unsafe().allocateInstance(TestChunkMap.class);
+            var playerMap = new net.minecraft.server.level.PlayerMap();
+            playerMap.addPlayer(f.player, false);
+            set(com.axalotl.fabrolia.common.mixin.server.ChunkMapMixin.class, map, "level", f.level);
+            set(com.axalotl.fabrolia.common.mixin.server.ChunkMapMixin.class, map, "playerMap", playerMap);
+            map.viewDistance = 2;
+            var bridge = (BridgeChunkMap) unsafe().allocateInstance(BridgeChunkMap.class);
+            bridge.delegate = map;
+            var source = (net.minecraft.server.level.ServerChunkCache)
+                    unsafe().allocateInstance(net.minecraft.server.level.ServerChunkCache.class);
+            set(net.minecraft.server.level.ServerChunkCache.class, source, "chunkMap", bridge);
+            set(ServerLevel.class, f.level, "chunkSource", source);
+            f.player.setChunkTrackingView(
+                    net.minecraft.server.level.ChunkTrackingView.of(f.player.chunkPosition(), 2));
+            f.island.playerStates.add(f.player.state);
+
+            f.island.unitClaim.set(true);
+            try {
+                // While the unit runs, Main's periodic try is refused.
+                assertFalse(AsyncIslandPlayerTicks.tryRunMainTrackingView(f.player,
+                        () -> fail("Main must not enter while the unit holds the claim")));
+
+                // Matching centre and distance skips without taking ChunkMap's monitor.
+                var held = new java.util.concurrent.CountDownLatch(1);
+                var release = new java.util.concurrent.CountDownLatch(1);
+                Thread holder = new Thread(() -> {
+                    synchronized (map) {
+                        held.countDown();
+                        try { release.await(5, TimeUnit.SECONDS); } catch (InterruptedException ignored) {}
+                    }
+                }, "hold-chunkmap");
+                holder.start();
+                try {
+                    assertTrue(held.await(5, TimeUnit.SECONDS));
+                    AsyncIslandPlayerTicks.updateIslandChunkTracking(f.runtime, f.island);
+                    assertEquals(0, map.updates);
+                } finally {
+                    release.countDown();
+                    holder.join(5_000L);
+                }
+
+                // Changed distance triggers updateChunkTracking under ChunkMap's monitor.
+                map.viewDistance = 6;
+                AsyncIslandPlayerTicks.updateIslandChunkTracking(f.runtime, f.island);
+                assertEquals(1, map.updates);
+                assertTrue(map.heldMonitorOnUpdate);
+
+                // Player outside PlayerMap is skipped.
+                playerMap.removePlayer(f.player);
+                AsyncIslandPlayerTicks.updateIslandChunkTracking(f.runtime, f.island);
+                assertEquals(1, map.updates);
+
+                // VMP chunk-watching flag skips even when view differs.
+                playerMap.addPlayer(f.player, false);
+                set(com.axalotl.fabrolia.common.mixin.server.ChunkMapMixin.class, map, "fabrolia$vmpChunkWatching", true);
+                AsyncIslandPlayerTicks.updateIslandChunkTracking(f.runtime, f.island);
+                assertEquals(1, map.updates);
+            } finally {
+                f.island.unitClaim.set(false);
+                f.island.playerStates.remove(f.player.state);
+                set(RegionalPlayerEntityTicksV2.class, null, "enabled", previousEnabled);
+            }
+        }
+    }
+
+    private static final class TestChunkMap extends com.axalotl.fabrolia.common.mixin.server.ChunkMapMixin {
+        int viewDistance;
+        int updates;
+        boolean heldMonitorOnUpdate;
+        private TestChunkMap() { super(null, null, null, false, null); }
+        @Override protected boolean skipPlayer(ServerPlayer player) { return false; }
+        @Override protected int getPlayerViewDistance(ServerPlayer player) { return viewDistance; }
+        @Override protected void updateChunkTracking(ServerPlayer player) {
+            updates++;
+            heldMonitorOnUpdate = Thread.holdsLock(this);
+        }
+        @Override protected boolean playerIsCloseEnoughForSpawning(ServerPlayer player, ChunkPos pos) { return false; }
+        @Override public List<ServerPlayer> getPlayers(ChunkPos pos, boolean borderOnly) { return List.of(); }
+    }
+
+    private static final class BridgeChunkMap extends net.minecraft.server.level.ChunkMap implements RegionTickingAccess {
+        TestChunkMap delegate;
+        private BridgeChunkMap() { super(null, null, null, null, null, null, null, null, null, null, 0, false); }
+        @Override public Iterable<net.minecraft.server.level.ChunkHolder> fabrolia$visibleHolders() { return List.of(); }
+        @Override public void fabrolia$flushDeferredOwnerUnloads() {}
+        @Override public net.minecraft.server.level.ChunkHolder fabrolia$unloading(long chunkKey) { return null; }
+        @Override public void fabrolia$forEachSpawnCountedPlayer(java.util.function.ObjLongConsumer<ServerPlayer> action) {}
+        @Override public boolean fabrolia$playerCloseEnoughForSpawning(ServerPlayer player, ChunkPos pos) { return false; }
+        @Override public void fabrolia$updateIslandChunkTracking(ServerPlayer player) {
+            delegate.fabrolia$updateIslandChunkTracking(player);
+        }
+    }
+
+    @Test
     @SuppressWarnings("unchecked")
     void foreignCameraCustodyRejectsBusyPickupSoMainsLifecycleFenceCanFinish() throws Exception {
         try (Fixture f = new Fixture()) {

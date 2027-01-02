@@ -494,6 +494,12 @@ public abstract class ChunkMapMixin extends SimpleRegionStorage implements Chunk
     @Shadow
     protected abstract boolean skipPlayer(ServerPlayer player);
 
+    @Shadow
+    protected abstract int getPlayerViewDistance(ServerPlayer player);
+
+    @Shadow
+    protected abstract void updateChunkTracking(ServerPlayer player);
+
     @Shadow @Final @Mutable private List<ChunkGenerationTask> pendingGenerationTasks;
 
     @Shadow
@@ -507,12 +513,15 @@ public abstract class ChunkMapMixin extends SimpleRegionStorage implements Chunk
     @Unique
     private boolean fabrolia$holderMapReplaced;
 
+    /** True when VMP replaces player chunk watching and empties updateChunkTracking. */
     @Unique
-    private static boolean fabrolia$implementsForeignHolderLookup(Class<?> type) {
+    private boolean fabrolia$vmpChunkWatching;
+
+    @Unique
+    private static boolean fabrolia$implementsInterface(Class<?> type, String name) {
         for (Class<?> c = type; c != null; c = c.getSuperclass()) {
             for (Class<?> implemented : c.getInterfaces()) {
-                if ("com.ishland.c2me.rewrites.chunksystem.common.ducks.IChunkSystemAccess"
-                        .equals(implemented.getName())) {
+                if (name.equals(implemented.getName())) {
                     return true;
                 }
             }
@@ -537,7 +546,10 @@ public abstract class ChunkMapMixin extends SimpleRegionStorage implements Chunk
         pendingGenerationTasks = new ConcurrentList<>();
         fabrolia$deferredOwnerUnloads = new ConcurrentLinkedQueue<>();
         fabrolia$unloading = new ConcurrentHashMap<>();
-        fabrolia$holderMapReplaced = fabrolia$implementsForeignHolderLookup(((Object) this).getClass());
+        fabrolia$holderMapReplaced = fabrolia$implementsInterface(((Object) this).getClass(),
+                "com.ishland.c2me.rewrites.chunksystem.common.ducks.IChunkSystemAccess");
+        fabrolia$vmpChunkWatching = fabrolia$implementsInterface(((Object) this).getClass(),
+                "com.ishland.vmp.common.playerwatching.TACSExtension");
         fabrolia$visibleRead = fabrolia$holderMapReplaced ? null : VisibleChunkReadSnapshot.of(this.visibleChunkMap);
         // Island workers add via markUnsaved while Main iterates in saveChunksEagerly.
         chunksToEagerlySave = new EagerSaveChunkSet();
@@ -628,27 +640,49 @@ public abstract class ChunkMapMixin extends SimpleRegionStorage implements Chunk
 
     /**
      * Prevents Main's periodic view reconciliation from reading mid-move player state. Tries
-     * the owner before taking ChunkMap; a busy update retries next tick with a fresh target.
+     * the owner before taking ChunkMap; a busy island reconciles in its own unit slot.
+     * Both call sites share one wrap with require = 0 because VMP overwrites tick() without it.
      */
-    @WrapMethod(method = "updateChunkTracking")
-    private void fabrolia$ownerSafePeriodicView(ServerPlayer player, Operation<Void> original) {
+    @WrapOperation(
+            method = {"tick()V", "setServerViewDistance"},
+            at = @At(value = "INVOKE",
+                    target = "Lnet/minecraft/server/level/ChunkMap;updateChunkTracking(Lnet/minecraft/server/level/ServerPlayer;)V"),
+            require = 0)
+    private void fabrolia$ownerSafePeriodicView(
+            ChunkMap map, ServerPlayer player, Operation<Void> original) {
         if (!RegionalPlayerEntityTicksV2.isPhysicalServerThread(this.level.getServer())) {
-            fabrolia$syncTrackingViewUpdate(player, original);
+            original.call(map, player);
             return;
         }
         // A chunk watch listener of another mod may throw: login and /tp outlive it in vanilla.
         var outcome = new VanillaOutcome<Void>();
         RegionScheduler.runSuccessBodyIfHealthy(() ->
                 AsyncIslandPlayerTicks.tryRunMainTrackingView(
-                        player, () -> outcome.run(() -> fabrolia$syncTrackingViewUpdate(player, original))));
+                        player, () -> outcome.run(() -> original.call(map, player))));
         outcome.get();
     }
 
     /** Serializes view updates with move/status transitions so Main's tick prefix cannot drop a chunk just re-added by
-     *  a move. */
-    @Unique
+     *  a move. Direct callers (updatePlayerStatus, move, workers) run without re-claiming the island. */
+    @WrapMethod(method = "updateChunkTracking")
     private synchronized void fabrolia$syncTrackingViewUpdate(ServerPlayer player, Operation<Void> original) {
         VanillaOutcome.runIfHealthy(() -> original.call(player));
+    }
+
+    @Override
+    public void fabrolia$updateIslandChunkTracking(ServerPlayer player) {
+        if (this.fabrolia$vmpChunkWatching) return;
+        ChunkPos chunkPos = player.chunkPosition();
+        int playerViewDistance = this.getPlayerViewDistance(player);
+        if (player.getChunkTrackingView() instanceof ChunkTrackingView.Positioned view
+                && view.center().equals(chunkPos)
+                && view.viewDistance() == playerViewDistance) {
+            return;
+        }
+        synchronized (this) {
+            if (!this.playerMap.getAllPlayers().contains(player)) return;
+            this.updateChunkTracking(player);
+        }
     }
 
     @WrapMethod(method = "applyChunkTrackingView")

@@ -21,4 +21,7 @@ public interface RegionTickingAccess {
     void fabrolia$forEachSpawnCountedPlayer(ObjLongConsumer<ServerPlayer> action);
 
     boolean fabrolia$playerCloseEnoughForSpawning(ServerPlayer player, ChunkPos pos);
+
+    /** Reconciles an island-owned player's tracking view in vanilla's post-broadcast slot. */
+    default void fabrolia$updateIslandChunkTracking(ServerPlayer player) {}
 }

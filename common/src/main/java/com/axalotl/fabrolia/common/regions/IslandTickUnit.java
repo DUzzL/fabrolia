@@ -795,6 +795,9 @@ public final class IslandTickUnit {
                     .fabrolia$flushIslandBlockUpdates(rs, island);
             island.blockUpdateSlotNanos = System.nanoTime();
             RegionScheduler.throwWorkerFailureIfAny();
+            // Vanilla's ChunkMap.tick() slot follows broadcastChangedChunks and precedes block events.
+            AsyncIslandPlayerTicks.updateIslandChunkTracking(rs, island);
+            RegionScheduler.throwWorkerFailureIfAny();
             IslandBlockEvents.runIslandEvents(rs, island, d);
             RegionScheduler.throwWorkerFailureIfAny();
             IslandBlockEvents.endUnitCapture(rs.level);

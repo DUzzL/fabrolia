@@ -117,6 +117,54 @@ final class ChunkTrackingViewTransactionTest {
                 "the committed home view must include every chunk that its next early-out assumes delivered");
     }
 
+    @Test
+    void periodicTrackingWrapTargetsOnlyTickAndViewDistanceAndIslandRunsInVanillaSlot() throws Exception {
+        var mixin = com.axalotl.fabrolia.common.testsupport.TestAsm.readClass(
+                "com/axalotl/fabrolia/common/mixin/server/ChunkMapMixin");
+        var sync = com.axalotl.fabrolia.common.testsupport.TestAsm.uniqueMethod(
+                mixin, "fabrolia$syncTrackingViewUpdate");
+        assertTrue((sync.access & org.objectweb.asm.Opcodes.ACC_SYNCHRONIZED) != 0);
+        var syncAnns = com.axalotl.fabrolia.common.testsupport.TestAsm.annotationStrings(sync);
+        assertTrue(syncAnns.contains("Lcom/llamalad7/mixinextras/injector/wrapmethod/WrapMethod;"));
+        assertTrue(syncAnns.contains("updateChunkTracking"));
+
+        var periodic = com.axalotl.fabrolia.common.testsupport.TestAsm.uniqueMethod(
+                mixin, "fabrolia$ownerSafePeriodicView");
+        var periodicAnns = com.axalotl.fabrolia.common.testsupport.TestAsm.annotationStrings(periodic);
+        assertTrue(periodicAnns.contains("Lcom/llamalad7/mixinextras/injector/wrapoperation/WrapOperation;"));
+        assertTrue(periodicAnns.contains("tick()V"));
+        assertTrue(periodicAnns.contains("setServerViewDistance"));
+        assertTrue(periodicAnns.contains("Lnet/minecraft/server/level/ChunkMap;updateChunkTracking(Lnet/minecraft/server/level/ServerPlayer;)V"));
+        assertFalse(periodicAnns.contains("updatePlayerStatus"));
+        assertFalse(periodicAnns.contains("move"));
+
+        var vanilla = com.axalotl.fabrolia.common.testsupport.TestAsm.readClass(
+                "net/minecraft/server/level/ChunkMap");
+        var tick = com.axalotl.fabrolia.common.testsupport.TestAsm.method(vanilla, "tick", "()V");
+        var setVd = com.axalotl.fabrolia.common.testsupport.TestAsm.method(vanilla, "setServerViewDistance", "(I)V");
+        assertEquals(1, com.axalotl.fabrolia.common.testsupport.TestAsm.callCount(
+                tick, "net/minecraft/server/level/ChunkMap", "updateChunkTracking",
+                "(Lnet/minecraft/server/level/ServerPlayer;)V"));
+        assertEquals(1, com.axalotl.fabrolia.common.testsupport.TestAsm.callCount(
+                setVd, "net/minecraft/server/level/ChunkMap", "updateChunkTracking",
+                "(Lnet/minecraft/server/level/ServerPlayer;)V"));
+
+        var unit = com.axalotl.fabrolia.common.testsupport.TestAsm.readClass(
+                "com/axalotl/fabrolia/common/regions/IslandTickUnit$UnitPublication");
+        var body = com.axalotl.fabrolia.common.testsupport.TestAsm.uniqueMethod(unit, "runHead");
+        int flush = com.axalotl.fabrolia.common.testsupport.TestAsm.callIndex(body,
+                "com/axalotl/fabrolia/common/regions/IslandBlockUpdateAccess",
+                "fabrolia$flushIslandBlockUpdates", null);
+        int tracking = com.axalotl.fabrolia.common.testsupport.TestAsm.callIndex(body,
+                "com/axalotl/fabrolia/common/regions/AsyncIslandPlayerTicks",
+                "updateIslandChunkTracking", null);
+        int events = com.axalotl.fabrolia.common.testsupport.TestAsm.callIndex(body,
+                "com/axalotl/fabrolia/common/regions/IslandBlockEvents",
+                "runIslandEvents", null);
+        assertTrue(flush >= 0 && tracking > flush && events > tracking,
+                "island chunk tracking must run between block-update broadcast and block events");
+    }
+
     private static void applyDifference(ChunkTrackingView old, ChunkTrackingView next, Set<Long> delivered) {
         ChunkTrackingView.difference(old, next,
                 pos -> delivered.add(pos.pack()), pos -> delivered.remove(pos.pack()));
@@ -163,6 +211,8 @@ final class ChunkTrackingViewTransactionTest {
     private static final class ViewMap extends ChunkMapMixin {
         private ViewMap() { super(null, null, null, false, null); }
         @Override protected boolean skipPlayer(ServerPlayer player) { return false; }
+        @Override protected int getPlayerViewDistance(ServerPlayer player) { return 2; }
+        @Override protected void updateChunkTracking(ServerPlayer player) {}
         @Override protected boolean playerIsCloseEnoughForSpawning(ServerPlayer player, ChunkPos pos) { return false; }
         @Override public java.util.List<ServerPlayer> getPlayers(ChunkPos pos, boolean borderOnly) {
             throw new AssertionError("view diff must not enumerate entity-tracking viewers");
