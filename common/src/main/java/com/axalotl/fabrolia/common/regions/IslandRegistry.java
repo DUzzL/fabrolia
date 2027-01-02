@@ -10,8 +10,10 @@ import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import it.unimi.dsi.fastutil.objects.ObjectLinkedOpenHashSet;
 import net.minecraft.server.level.ChunkHolder;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.raid.Raid;
 import net.minecraft.world.level.BlockEventData;
+import net.minecraft.world.level.LocalMobCapCalculator;
 import net.minecraft.world.level.block.entity.BlockEntity;
 
 import java.time.Instant;
@@ -464,6 +466,8 @@ public final class IslandRegistry {
         public long purgeLastAdvanceWall;
         /** Last published global-cap census ({@link SpawnCapLanes}), written once per unit. */
         public volatile int[] spawnCapSlot;
+        /** Per-player local mob counts from the last chunk pass; immutable after publication. */
+        public volatile Map<ServerPlayer, LocalMobCapCalculator.MobCounts> spawnLocalMobCounts;
         /** ServerCore random-tick chunks, replaced whole by Main because its ChunkTickManager is Main-mutated.
          *  Null outside ServerCore mode: the unit then walks the completed simulation view. */
         public volatile LongArrayList servercoreRandomTickChunks;

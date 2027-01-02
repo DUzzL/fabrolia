@@ -305,6 +305,7 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
     @Unique private boolean fabrolia$spawnLaunchedThisTick;
     /** The level's border, resolved on Main every chunk phase for off-main gates. */
     @Unique private volatile WorldBorder fabrolia$worldBorder;
+    @Unique private volatile SpawnCapLanes.PublishedState fabrolia$publishedState;
 
     /** Deferred region-mode arms run at entity-phase start (after Main's runBlockEvents, whose pistons write the
      *  same sections, heightmaps and block-entity maps as random ticks). */
@@ -975,6 +976,27 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
         return state;
     }
 
+    @Inject(method = "getLastSpawnState", at = @At("RETURN"), cancellable = true)
+    private void fabrolia$publishedSpawnState(CallbackInfoReturnable<NaturalSpawner.SpawnState> cir) {
+        NaturalSpawner.SpawnState raw = cir.getReturnValue();
+        if (raw == null) return;
+        RegionizedServer rs = RegionScheduler.forLevel(this.level);
+        if (rs == null || !rs.asyncActive) return;
+        SpawnCapLanes.PublishedState cached = this.fabrolia$publishedState;
+        if (cached != null && cached.source() == raw) {
+            cir.setReturnValue(cached.view());
+            return;
+        }
+        LocalMobCapCalculator calculator = new LocalMobCapCalculator(this.chunkMap);
+        calculator.playerMobCounts = SpawnCapLanes.sumLocalCounts(
+                raw.localMobCapCalculator.playerMobCounts, rs.islandRegistry().identitySnapshot());
+        NaturalSpawner.SpawnState view = new NaturalSpawner.SpawnState(
+                raw.getSpawnableChunkCount(), raw.mobCategoryCounts, raw.spawnPotential, calculator);
+        // Publish only the finished view: workers and Main call getLastSpawnState concurrently.
+        this.fabrolia$publishedState = new SpawnCapLanes.PublishedState(raw, view);
+        cir.setReturnValue(view);
+    }
+
     @WrapOperation(
             method = "tickChunks(Lnet/minecraft/util/profiling/ProfilerFiller;)V",
             at = @At(value = "INVOKE",
@@ -1620,6 +1642,8 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
                 }
             });
         }
+        // Published only after the spawn loop so readers see an immutable map.
+        island.spawnLocalMobCounts = localMobCap.playerMobCounts;
 
         LongArrayList servercoreChunks = island.servercoreRandomTickChunks;
         if (servercoreChunks != null) {

@@ -1,19 +1,35 @@
 package com.axalotl.fabrolia.common.regions;
 
+import com.axalotl.fabrolia.common.testsupport.TestSources;
+import com.axalotl.fabrolia.common.testsupport.TestUnsafe;
 import it.unimi.dsi.fastutil.objects.Object2IntOpenHashMap;
+import net.minecraft.SharedConstants;
+import net.minecraft.server.Bootstrap;
+import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.MobCategory;
+import net.minecraft.world.level.LocalMobCapCalculator;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-/** The summed lane slots reproduce vanilla's level-wide global cap check. */
+/** The summed lane slots reproduce vanilla's level-wide global and per-player cap views. */
 class SpawnCapLanesTest {
 
     private static final int MAGIC_NUMBER = 17 * 17;
+
+    @BeforeAll
+    static void bootstrapMinecraft() {
+        SharedConstants.tryDetectVersion();
+        Bootstrap.bootStrap();
+    }
 
     /** Vanilla {@code SpawnState.canSpawnForCategoryGlobal}. */
     private static boolean vanillaGlobalCap(int[] slot, MobCategory category) {
@@ -25,6 +41,13 @@ class SpawnCapLanesTest {
         Object2IntOpenHashMap<MobCategory> counts = new Object2IntOpenHashMap<>();
         counts.put(MobCategory.MONSTER, monsters);
         return SpawnCapLanes.slot(counts, chunks);
+    }
+
+    private static LocalMobCapCalculator.MobCounts mobCounts(int monsters, int creatures) {
+        LocalMobCapCalculator.MobCounts mc = new LocalMobCapCalculator.MobCounts();
+        for (int i = 0; i < monsters; i++) mc.add(MobCategory.MONSTER);
+        for (int i = 0; i < creatures; i++) mc.add(MobCategory.CREATURE);
+        return mc;
     }
 
     @Test
@@ -82,5 +105,68 @@ class SpawnCapLanesTest {
         assertEquals(50 + 5, islandsOnly[MobCategory.MONSTER.ordinal()]);
         assertEquals(289 + 100, islandsOnly[SpawnCapLanes.CHUNKS]);
         assertEquals(0, islandsOnly[MobCategory.CREATURE.ordinal()]);
+    }
+
+    private static ServerPlayer player(int id) throws Exception {
+        ServerPlayer player = TestUnsafe.allocate(ServerPlayer.class);
+        player.setId(id);
+        return player;
+    }
+
+    @Test
+    void sumLocalCountsCombinesMainAndLiveIslandsWithoutMutatingSourceMaps() throws Exception {
+        ServerPlayer p1 = player(1);
+        ServerPlayer p2 = player(2);
+        ServerPlayer p3 = player(3);
+
+        Map<ServerPlayer, LocalMobCapCalculator.MobCounts> globalLane = new HashMap<>();
+        LocalMobCapCalculator.MobCounts globalP2 = mobCounts(3, 1);
+        globalLane.put(p2, globalP2);
+
+        IslandRegistry.PIsland a = new IslandRegistry.PIsland(1L, 0L);
+        IslandRegistry.PIsland b = new IslandRegistry.PIsland(2L, 0L);
+        IslandRegistry.PIsland retired = new IslandRegistry.PIsland(3L, 0L);
+        IslandRegistry.PIsland unpublished = new IslandRegistry.PIsland(4L, 0L);
+        LocalMobCapCalculator.MobCounts islandP1 = mobCounts(12, 4);
+        LocalMobCapCalculator.MobCounts islandP2 = mobCounts(7, 2);
+        a.spawnLocalMobCounts = Map.of(p1, islandP1);
+        b.spawnLocalMobCounts = Map.of(p2, islandP2);
+        retired.spawnLocalMobCounts = Map.of(p1, mobCounts(50, 0), p3, mobCounts(9, 0));
+        retired.retired = true;
+
+        List<IslandRegistry.PIsland> islands = List.of(a, b, retired, unpublished);
+        Map<ServerPlayer, LocalMobCapCalculator.MobCounts> summed =
+                SpawnCapLanes.sumLocalCounts(globalLane, islands);
+
+        assertEquals(2, summed.size());
+        assertEquals(12, summed.get(p1).counts.getInt(MobCategory.MONSTER));
+        assertEquals(4, summed.get(p1).counts.getInt(MobCategory.CREATURE));
+        assertEquals(10, summed.get(p2).counts.getInt(MobCategory.MONSTER));
+        assertEquals(3, summed.get(p2).counts.getInt(MobCategory.CREATURE));
+        assertNull(summed.get(p3));
+        assertEquals(3, globalP2.counts.getInt(MobCategory.MONSTER));
+        assertEquals(7, islandP2.counts.getInt(MobCategory.MONSTER));
+
+        // Next island pass with 0 mobs removes the player from the summed map.
+        a.spawnLocalMobCounts = Map.of();
+        Map<ServerPlayer, LocalMobCapCalculator.MobCounts> cleared =
+                SpawnCapLanes.sumLocalCounts(globalLane, islands);
+        assertNull(cleared.get(p1));
+        assertEquals(1, cleared.size());
+    }
+
+    @Test
+    void publishedSpawnStateWiringPublishesAfterIslandSpawnAndSumsOnRead() throws Exception {
+        String cache = TestSources.fabroliaSourceOrThrow("common/mixin/server/ServerChunkCacheMixin.java");
+        String tickIsland = TestSources.section(cache, "fabrolia$tickIslandChunks(", "\n    @Unique\n");
+        int spawnCall = tickIsland.indexOf("NaturalSpawner.spawnForChunk(lvl, chunk, state, spawningCategories);");
+        int publishCall = tickIsland.indexOf("island.spawnLocalMobCounts =");
+        assertTrue(spawnCall >= 0 && publishCall > spawnCall,
+                "island.spawnLocalMobCounts must be published after the island spawn loop finishes");
+
+        String readMethod = TestSources.section(cache, "fabrolia$publishedSpawnState(", "\n    }\n");
+        assertTrue(readMethod.contains("SpawnCapLanes.sumLocalCounts(")
+                        && readMethod.contains("this.fabrolia$publishedState"),
+                "getLastSpawnState must cache the combined SpawnState on demand without altering spawning");
     }
 }

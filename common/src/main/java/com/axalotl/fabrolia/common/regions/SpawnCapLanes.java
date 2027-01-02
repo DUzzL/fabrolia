@@ -2,9 +2,14 @@ package com.axalotl.fabrolia.common.regions;
 
 import it.unimi.dsi.fastutil.objects.Object2IntMap;
 import it.unimi.dsi.fastutil.objects.Object2IntOpenHashMap;
+import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.MobCategory;
+import net.minecraft.world.level.LocalMobCapCalculator;
+import net.minecraft.world.level.NaturalSpawner;
 
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicIntegerArray;
 
 /**
@@ -18,6 +23,8 @@ public final class SpawnCapLanes {
     private static final MobCategory[] CATEGORY_VALUES = MobCategory.values();
     public static final int CATEGORIES = CATEGORY_VALUES.length;
     public static final int CHUNKS = CATEGORIES;
+
+    public record PublishedState(NaturalSpawner.SpawnState source, NaturalSpawner.SpawnState view) {}
 
     private volatile int[] globalLane;
 
@@ -63,5 +70,30 @@ public final class SpawnCapLanes {
             if (slot[i] != 0) counts.put(CATEGORY_VALUES[i], slot[i]);
         }
         return counts;
+    }
+
+    public static HashMap<ServerPlayer, LocalMobCapCalculator.MobCounts> sumLocalCounts(
+            Map<ServerPlayer, LocalMobCapCalculator.MobCounts> globalLane,
+            List<IslandRegistry.PIsland> islands) {
+        HashMap<ServerPlayer, LocalMobCapCalculator.MobCounts> merged = new HashMap<>();
+        mergeLocal(merged, globalLane);
+        for (int i = 0, n = islands.size(); i < n; i++) {
+            IslandRegistry.PIsland island = islands.get(i);
+            if (!island.retired) mergeLocal(merged, island.spawnLocalMobCounts);
+        }
+        return merged;
+    }
+
+    private static void mergeLocal(HashMap<ServerPlayer, LocalMobCapCalculator.MobCounts> out,
+                                   Map<ServerPlayer, LocalMobCapCalculator.MobCounts> lane) {
+        if (lane == null || lane.isEmpty()) return;
+        for (var entry : lane.entrySet()) {
+            var dst = out.computeIfAbsent(entry.getKey(), k -> new LocalMobCapCalculator.MobCounts());
+            var src = entry.getValue();
+            for (MobCategory cat : CATEGORY_VALUES) {
+                int n = src.counts.getInt(cat);
+                if (n != 0) dst.counts.mergeInt(cat, n, Integer::sum);
+            }
+        }
     }
 }
