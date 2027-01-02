@@ -1,6 +1,7 @@
 package com.axalotl.fabrolia.common.regions;
 
 import com.axalotl.fabrolia.common.ParallelProcessor;
+import com.axalotl.fabrolia.common.mixin.world.ServerLevelTickPassengerInvoker;
 import com.google.common.collect.ImmutableList;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import net.minecraft.resources.ResourceKey;
@@ -46,7 +47,7 @@ final class MainSyncMountedEntitySkipTest {
     }
 
     @Test
-    void skipsNonPassengerTickWhenMobMountsAfterQueueing() throws Exception {
+    void aMobThatGotOnABoatTakesItsOwedTurnInTheSeat() throws Exception {
         try (Fixture f = new Fixture()) {
             ProbeMob mob = f.mob();
             ProbeVehicle boat = f.vehicle();
@@ -58,13 +59,14 @@ final class MainSyncMountedEntitySkipTest {
 
             assertTrue(RegionScheduler.drainMainSyncTicks());
             assertEquals(List.of(), ticked, "a mounted mob must never run tickNonPassenger");
-            assertEquals(1, mob.despawnChecks, "vanilla runs checkDespawn before skipping a mounted non-player");
+            assertEquals(List.of(mob), f.level.seated);
+            assertEquals(1, mob.despawnChecks);
             assertSame(boat, mob.getVehicle());
         }
     }
 
     @Test
-    void skipsMountedPlayerRootTaskAndStillRetiresCompletionBeforeVehicleTicks() throws Exception {
+    void aPlayerWhoGotOnABoatTakesTheOwedTurnInTheSeat() throws Exception {
         try (Fixture f = new Fixture()) {
             ProbePlayer player = f.player();
             ProbeVehicle boat = f.vehicle();
@@ -78,7 +80,8 @@ final class MainSyncMountedEntitySkipTest {
 
             assertTrue(RegionScheduler.drainMainSyncTicks());
             assertEquals(1, completions.get(), "A5 fallback ordinal completion must still retire");
-            assertEquals(List.of(boat), ticked, "only the vehicle root may tick; the rider ticks via tickPassenger");
+            assertEquals(List.of(boat), ticked, "a rider never runs tickNonPassenger");
+            assertEquals(List.of(player), f.level.seated);
         }
     }
 
@@ -118,6 +121,7 @@ final class MainSyncMountedEntitySkipTest {
             assertEquals(0, mob.stopRidingCalls, "portal-pending rides must stay mounted for Main's transfer");
             assertSame(boat, mob.getVehicle());
             assertEquals(List.of(), ticked);
+            assertEquals(List.of(), f.level.seated);
         }
     }
 
@@ -170,12 +174,14 @@ final class MainSyncMountedEntitySkipTest {
         @Override public String toString() { return "ProbeVehicle#" + getId(); }
     }
 
-    private static final class TestLevel extends ServerLevel {
+    private static final class TestLevel extends ServerLevel implements ServerLevelTickPassengerInvoker {
         Consumer<Entity> onTickNonPassenger = entity -> {};
+        List<Entity> seated;
 
         private TestLevel() { super(null, null, null, null, null, null, null, false); }
         @Override public ResourceKey<Level> dimension() { return Level.OVERWORLD; }
         @Override public void tickNonPassenger(Entity entity) { onTickNonPassenger.accept(entity); }
+        @Override public void fabrolia$tickPassenger(Entity vehicle, Entity passenger) { seated.add(passenger); }
     }
 
     private static final class Fixture implements AutoCloseable {
@@ -197,6 +203,7 @@ final class MainSyncMountedEntitySkipTest {
             set(ParallelProcessor.class, null, "server", server);
             level = (TestLevel) unsafe().allocateInstance(TestLevel.class);
             set(ServerLevel.class, level, "server", server);
+            level.seated = new ArrayList<>();
             runtime = new RegionizedServer(level, new RegionGrid(3));
             runtime.asyncActive = true;
             island.level = level;

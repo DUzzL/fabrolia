@@ -106,7 +106,7 @@ public final class FunctionAnalyzer {
     private static final Set<String> COMMAND_BLOCK_TIMERS = ConcurrentHashMap.newKeySet();
     private static volatile int plannedTimers;
     private static final Pattern CB_SCHEDULE = Pattern.compile(
-            "(?:^/?|\\srun\\s+)schedule\\s+function\\s+(#?[a-z0-9_.-]+(?::[a-z0-9_./-]+)?)\\s+([0-9]+(?:\\.[0-9]+)?)([dst]?)(?:\\s|$)");
+            "(?:^/?|\\srun\\s+)schedule\\s+function\\s+(#?[a-z0-9_./:-]+)\\s+([0-9]+\\.?[0-9]*|\\.[0-9]+)([dst]?)(?:\\s|$)");
 
     /** Records a {@code schedule function <id> <=1t} from a command block so the next tick replans. */
     public static void noteCommandBlockCommand(String command) {

@@ -58,16 +58,17 @@ final class ForeignPlayerPassengerDeferralTest {
         String run = section(scheduler, "private record MainSyncTask(",
                 "static void queueMainSyncTick(Entity e)");
         int branch = run.indexOf("if (vehicle != null) {");
-        int remount = run.indexOf("if (entity.getVehicle() != vehicle) return;", branch);
-        int pass = run.indexOf("IslandFunctionHead.runMainSyncEntityPass(entity", remount);
-        int tick = run.indexOf(
-                "ParallelProcessor.tickPassengerVanillaGuarded(level, vehicle, entity, false)", pass);
-        int branchEnd = run.indexOf("return;", tick);
+        int seat = run.indexOf("if (entity.getVehicle() == vehicle) tickOn(level, vehicle);", branch);
+        int branchEnd = run.indexOf("return;", seat);
         int despawn = run.indexOf("entity.checkDespawn()");
-        assertTrue(branch >= 0 && remount > branch && pass > remount
-                        && tick > pass && branchEnd > tick,
+        assertTrue(branch >= 0 && seat > branch && branchEnd > seat,
                 "the passenger branch must run the vanilla passenger tick and return");
         assertTrue(despawn > branchEnd, "vanilla's tickPassenger has no checkDespawn");
+        String seated = run.substring(run.indexOf("private void tickOn("));
+        int pass = seated.indexOf("IslandFunctionHead.runMainSyncEntityPass(entity");
+        assertTrue(pass > 0 && seated.indexOf(
+                "ParallelProcessor.tickPassengerVanillaGuarded(level, seat, entity, false)") > pass);
+        assertFalse(seated.contains("checkDespawn"));
 
         String processor = TestSources.fabroliaSourceOrThrow("common/ParallelProcessor.java");
         String guarded = section(processor, "public static void tickPassengerVanillaGuarded(",

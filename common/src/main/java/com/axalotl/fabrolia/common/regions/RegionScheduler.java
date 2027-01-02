@@ -1587,20 +1587,18 @@ public final class RegionScheduler {
             if (((ParallelProcessor.TickGuard) entity).fabrolia$tickLease().isArrivalPending()) return;
             if (turnsToSend != null && turnsToSend.contains(entity)) sendTurns(); // its next turn starts
             if (vehicle != null) {
-                if (entity.getVehicle() != vehicle) return;
-                IslandFunctionHead.runMainSyncEntityPass(entity, mainClaimOwnerOf(entity), level.getServer());
-                ParallelProcessor.tickPassengerVanillaGuarded(level, vehicle, entity, false);
-                turnTaken(level, entity);
+                if (entity.getVehicle() == vehicle) tickOn(level, vehicle);
                 return;
             }
-            Entity currentVehicle = entity.getVehicle();
-            if (currentVehicle != null) {
-                // Keep portal-pending rides intact; otherwise match vanilla's root-loop passenger skip.
-                if (currentVehicle instanceof ParallelProcessor.TickGuard vg && vg.fabrolia$isPortalPending()) {
-                    return;
-                }
-                if (!currentVehicle.isRemoved() && currentVehicle.hasPassenger(entity)) {
-                    if (!(entity instanceof ServerPlayer)) entity.checkDespawn();
+            Entity boarded = entity.getVehicle();
+            if (boarded != null) {
+                if (boarded instanceof ParallelProcessor.TickGuard guard && guard.fabrolia$isPortalPending()) return;
+                if (!boarded.isRemoved() && boarded.hasPassenger(entity)) {
+                    // It got on after its own turn came up, so it still has that turn. Take it in the seat.
+                    entity.checkDespawn();
+                    if (!entity.isRemoved() && mainClaimOwnerOf(boarded) == mainClaimOwnerOf(entity)) {
+                        tickOn(level, boarded);
+                    }
                     return;
                 }
                 entity.stopRiding();
@@ -1613,6 +1611,12 @@ public final class RegionScheduler {
                 else ParallelProcessor.tickEntity(level, entity, false);
                 turnTaken(level, entity);
             }
+        }
+
+        private void tickOn(ServerLevel level, Entity seat) {
+            IslandFunctionHead.runMainSyncEntityPass(entity, mainClaimOwnerOf(entity), level.getServer());
+            ParallelProcessor.tickPassengerVanillaGuarded(level, seat, entity, false);
+            turnTaken(level, entity);
         }
     }
 

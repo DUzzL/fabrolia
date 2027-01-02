@@ -8,7 +8,11 @@ import net.minecraft.world.level.timers.FunctionCallback;
 import net.minecraft.world.level.timers.TimerQueue;
 import org.junit.jupiter.api.Test;
 
+import java.util.List;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -427,5 +431,16 @@ class FunctionOrderRulesTest {
         } finally {
             FunctionAnalyzer.resetCommandBlockTimers();
         }
+    }
+
+    /** Every form that FunctionArgument and TimeArgument read. */
+    @Test
+    void aCommandBlockTimerIsFoundInEverySpelling() {
+        for (String arguments : List.of("sub/clear 1t", ":sub/clear .05s", "minecraft:sub/clear 1.t", "sub/clear 1")) {
+            assertEquals("minecraft:sub/clear",
+                    FunctionAnalyzer.oneTickScheduleTarget("execute as @a run schedule function " + arguments), arguments);
+        }
+        assertEquals("#minecraft:sub/clear", FunctionAnalyzer.oneTickScheduleTarget("/schedule function #sub/clear 1t append"));
+        assertNull(FunctionAnalyzer.oneTickScheduleTarget("schedule function sub/clear .5s"));
     }
 }
