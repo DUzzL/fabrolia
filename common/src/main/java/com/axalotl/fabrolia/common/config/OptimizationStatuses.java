@@ -3,6 +3,7 @@ package com.axalotl.fabrolia.common.config;
 import com.axalotl.fabrolia.common.ParallelProcessor;
 import com.axalotl.fabrolia.common.platform.PlatformUtils;
 import com.axalotl.fabrolia.common.regions.CrowdRandom;
+import com.axalotl.fabrolia.common.regions.LithiumBlockEntityTickTime;
 import com.axalotl.fabrolia.common.regions.OrderIds;
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
 import com.axalotl.fabrolia.common.regions.RegionalPlayerEntityTicksV2;
@@ -60,6 +61,7 @@ public final class OptimizationStatuses {
         RANDOM_TICKS(Group.WORLD, "Main-lane random ticks", "the server thread runs its random ticks serially"),
         RANDOM_TICK_HELP(Group.WORLD, "Island random-tick screening", "the island owner checks every chunk"),
         RANDOM_TICK_LIST(Group.WORLD, "Incremental random-tick list", "Main must collect and partition the chunk list"),
+        SLEEPING_TICKERS(Group.WORLD, "Sleeping block-entity skip", "the block-entity pass walks sleeping tickers"),
         PLAYER_TICKS(Group.PLAYERS, "Island player ticks", "the server thread owns player ticks"),
         PACKETS(Group.PLAYERS, "Island packet handling", "packets are handled on the server thread"),
         CONNECTION_OUTBOX(Group.PLAYERS, "Batched network sends", "the event loop wakes for each send"),
@@ -92,6 +94,14 @@ public final class OptimizationStatuses {
         }
 
         public OptimizationStatus.View view() {
+            if (this == SLEEPING_TICKERS && started && PlatformUtils.isModLoaded("lithium")) {
+                if (!LithiumBlockEntityTickTime.sleepingTickerSkipAvailable()) {
+                    status.offForMode("the composed block-entity ticker cannot be verified");
+                } else {
+                    update(!FabroliaConfig.disabled, Feature.ASYNC.status.view().state() == OptimizationStatus.State.ON
+                            ? null : ISLANDS_NOT_RUNNING);
+                }
+            }
             return status.view();
         }
 

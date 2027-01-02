@@ -7,6 +7,7 @@ import com.axalotl.fabrolia.common.compat.OtherModOptions;
 import com.axalotl.fabrolia.common.config.OptimizationStatuses;
 import com.axalotl.fabrolia.common.config.OptimizationStatuses.Feature;
 import com.axalotl.fabrolia.common.utils.C2meRegionalHolderCompatibility;
+import com.axalotl.fabrolia.common.utils.FabroliaLithiumTickerTransform;
 import com.axalotl.fabrolia.common.utils.ProximityRosterTransform;
 import com.axalotl.fabrolia.common.utils.RandomTickSequence;
 import com.google.common.collect.ArrayListMultimap;
@@ -191,6 +192,7 @@ public class SynchronisePlugin implements IMixinConfigPlugin {
 
     @Override
     public void postApply(String targetClassName, ClassNode targetClass, String mixinClassName, IMixinInfo mixinInfo) {
+        FabroliaLithiumTickerTransform.apply(targetClass, mixinClassName);
         // The optional metadata mixins add no collection rewrites to their targets.
         if (mixinClassName.startsWith("com.axalotl.fabrolia.common.mixin.orderid.")) return;
         // Classes of other mods: only what the table names is changed.

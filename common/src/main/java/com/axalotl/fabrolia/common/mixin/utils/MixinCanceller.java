@@ -3,6 +3,7 @@ package com.axalotl.fabrolia.common.mixin.utils;
 import com.axalotl.fabrolia.common.compat.OtherModOptions;
 import com.axalotl.fabrolia.common.config.OptimizationStatuses;
 import com.axalotl.fabrolia.common.config.OptimizationStatuses.Feature;
+import com.axalotl.fabrolia.common.utils.FabroliaLithiumTickerTransform;
 import com.axalotl.fabrolia.common.utils.ProximityRosterTransform;
 
 import java.util.List;
@@ -70,6 +71,7 @@ public class MixinCanceller implements com.bawnorton.mixinsquared.api.MixinCance
         boolean cancel = shouldCancelInternal(targetClassNames, mixinClassName);
         if (!cancel) {
             ProximityRosterTransform.observeTargets(targetClassNames, mixinClassName);
+            FabroliaLithiumTickerTransform.observeTargets(targetClassNames, mixinClassName);
         }
         return cancel;
     }
