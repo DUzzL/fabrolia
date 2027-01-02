@@ -6,17 +6,27 @@ import com.axalotl.fabrolia.common.regions.IslandPlayerTurnSession.Phase;
 import com.axalotl.fabrolia.common.regions.IslandPlayerTurnSession.PlayerKind;
 import com.axalotl.fabrolia.common.regions.NestedMainCommandTaskTest.Fixture;
 import com.axalotl.fabrolia.common.regions.NestedMainCommandTaskTest.InProcess;
+import com.axalotl.fabrolia.common.regions.NestedMainCommandTaskTest.TestListener;
 import com.axalotl.fabrolia.common.regions.NestedMainCommandTaskTest.TestPlayer;
 import com.axalotl.fabrolia.common.regions.RegionalPlayerEntityTicksV2.LifecycleMutationKind;
 import com.axalotl.fabrolia.common.testsupport.TestSources;
+import it.unimi.dsi.fastutil.shorts.ShortSet;
+import net.minecraft.core.BlockPos;
+import net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket;
 import net.minecraft.network.protocol.game.ServerGamePacketListener;
 import net.minecraft.network.protocol.game.ServerboundMovePlayerPacket;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.ServerTickRateManager;
+import net.minecraft.server.level.ChunkHolder;
+import net.minecraft.server.level.ChunkMap;
+import net.minecraft.server.level.ServerChunkCache;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.inventory.ChestMenu;
 import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.Blocks;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -175,6 +185,60 @@ final class HeadPacketReplayTest {
             assertTrue(f.a.state.session.hasQueuedPackets());
             assertFalse(f.a.state.session.accountsFor(unit.entityToken()), "the entity phase still owes Main the body");
         });
+    }
+
+    @Test
+    void aHeadClickSendsBlockAndBlockEntityUpdatesBeforeHandingOffToMain() throws Exception {
+        atHead((f, unit) -> {
+            BlockPos doorTop = new BlockPos(2, -59, 0);
+            BlockPos campfirePos = new BlockPos(2, -60, 0);
+            List<String> wire = new ArrayList<>();
+            var chunks = allocate(ServerChunkCache.class);
+            var map = allocate(BroadcastChunkMap.class);
+            var holder = allocate(BroadcastHolder.class);
+            holder.wire = wire;
+            map.holder = holder;
+            set(ServerChunkCache.class, chunks, "chunkMap", map);
+            f.level.chunkSource = chunks;
+            f.level.blockState = pos -> pos.equals(campfirePos)
+                    ? Blocks.CAMPFIRE.defaultBlockState()
+                    : Blocks.OAK_DOOR.defaultBlockState();
+            ((TestListener) f.a.connection).onSend = packet -> {
+                if (packet instanceof ClientboundBlockUpdatePacket update) {
+                    wire.add("block:" + update.getPos());
+                }
+            };
+
+            offer(f, f.a, () -> {
+                AsyncIslandPlayerTicks.recordPredictedBlockChange(doorTop);
+                AsyncIslandPlayerTicks.recordPredictedBlockChange(campfirePos);
+                // A MAIN_FIFO packet (chat / pick-block) arrives behind the click and hands off to Main.
+                enqueueForMain(f, f.a);
+            });
+
+            unit.head();
+
+            assertEquals(Phase.MAIN_HANDOFF, f.a.state.session.phase());
+            assertTrue(f.a.state.predictedBlockChanges.isEmpty(),
+                    "all recorded blocks must be flushed before returning to ISLAND_READY or handing off");
+            assertEquals(List.of("block:" + doorTop, "block:" + campfirePos, "be:" + campfirePos + ":1"), wire,
+                    "secondary block updates and block-entity packets must leave before Main can send the ACK");
+        });
+    }
+
+    private static final class BroadcastChunkMap extends ChunkMap {
+        ChunkHolder holder;
+        private BroadcastChunkMap() { super(null, null, null, null, null, null, null, null, null, null, 0, false); }
+        @Override protected ChunkHolder getVisibleChunkIfPresent(long key) { return holder; }
+    }
+
+    private static final class BroadcastHolder extends ChunkHolder implements MainPacketBlockCorrections.Holder {
+        List<String> wire;
+        private BroadcastHolder() { super(null, 0, null, null, null, null); }
+        @Override public boolean fabrolia$takePacketChange(BlockPos pos, ShortSet generation) { return true; }
+        @Override public void fabrolia$broadcastBlockEntity(List<ServerPlayer> viewers, Level level, BlockPos pos) {
+            wire.add("be:" + pos + ":" + viewers.size());
+        }
     }
 
     /** A mount or a death in a packet: Main gets the body of this tick, and the entity phase must not add one. */

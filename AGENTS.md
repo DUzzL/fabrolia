@@ -294,7 +294,7 @@ Body (L = `logicalTick + 1` is written into `d.unitGameTime`):
 11. `RegionizedServer.drainDeferredOps` (deferred cross-region replay)
 12. Block entities: `IslandBlockEntityTicks.tickIslandCells`
 13. Tracking flush: `IslandEntityTracking.flush`
-14. Player late turn: `AsyncIslandPlayerTicks.runLate` (also `sendPredictedBlockCorrections`)
+14. Player late turn: `AsyncIslandPlayerTicks.runLate`
 15. `ChunkDelivery.sealPending`
 
 Tail:

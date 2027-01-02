@@ -790,7 +790,7 @@ public final class IslandTickUnit {
             // give them a piston's final block before their own second push.
             // Deliberate deviation: a block changed by a packet that had to wait for the player's entity
             // turn reaches other watchers at most one island tick later than in vanilla; the actor is
-            // corrected directly in runLate before its ACK.
+            // corrected directly before its ACK.
             ((IslandBlockUpdateAccess) rs.level.getChunkSource())
                     .fabrolia$flushIslandBlockUpdates(rs, island);
             island.blockUpdateSlotNanos = System.nanoTime();

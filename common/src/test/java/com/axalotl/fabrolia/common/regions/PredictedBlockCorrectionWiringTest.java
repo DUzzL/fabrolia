@@ -34,6 +34,10 @@ class PredictedBlockCorrectionWiringTest {
     private static final String CORRECTION = A5 + "$PredictedBlockChange";
     private static final String OWNER_STAMP =
             "com/axalotl/fabrolia/common/regions/IslandPlayerTurnSession$OwnerStamp";
+    private static final String SESSION =
+            "com/axalotl/fabrolia/common/regions/IslandPlayerTurnSession";
+    private static final String HOLDER_BROADCAST =
+            "com/axalotl/fabrolia/common/regions/MainPacketBlockCorrections$Holder";
     private static final String LISTENER =
             "net/minecraft/server/network/ServerGamePacketListenerImpl";
     private static final String BLOCK_PACKET =
@@ -135,11 +139,12 @@ class PredictedBlockCorrectionWiringTest {
         int construct = callIndex(drain, BLOCK_PACKET, "<init>", null);
         int send = callIndex(drain, LISTENER, "send",
                 "(Lnet/minecraft/network/protocol/Packet;)V");
+        int blockEntity = callIndex(drain, HOLDER_BROADCAST, "fabrolia$broadcastBlockEntity", null);
         assertTrue(poll >= 0 && ownerMatch > poll && deduplicate > ownerMatch
                         && unpack > deduplicate && allocation > unpack
-                        && construct > allocation && send > construct,
-                "poll -> exact owner -> per-drain dedup -> direct authoritative packet is the "
-                        + "only valid actor-correction sequence");
+                        && construct > allocation && send > construct && blockEntity > send,
+                "poll -> exact owner -> per-drain dedup -> block update -> holder block-entity broadcast "
+                        + "is the only valid actor-correction sequence");
         assertEquals(1, callCount(drain,
                 "java/util/concurrent/ConcurrentLinkedQueue", "poll"));
         assertEquals(0, callCount(drain,
@@ -147,14 +152,26 @@ class PredictedBlockCorrectionWiringTest {
                 "clear could erase a concurrently recorded packet mutation");
         assertEquals(0, callCount(drain, "java/util/Collection", "clear"));
         assertEquals(1, callCount(drain, LISTENER, "send"));
+        assertEquals(1, callCount(drain, HOLDER_BROADCAST, "fabrolia$broadcastBlockEntity"));
     }
 
     @Test
-    void refusedPacketSendsTheBlocksOfTheClicksBeforeItAheadOfMain() throws Exception {
-        MethodNode turn = method(readClass(A5), "runReservedTurn",
+    void everyPacketReplayTurnSendsBlocksBeforeReturningOrHandingOffToMain() throws Exception {
+        ClassNode a5 = readClass(A5);
+        MethodNode turn = method(a5, "runReservedTurn",
                 "(L" + A5 + "$TurnContext;L" + REGIONIZED_SERVER + ";)V");
+        int replay = callIndex(turn, A5, "replayReservedPackets", null);
         int blocks = callIndex(turn, A5, "sendPredictedBlockCorrections", null);
-        assertTrue(blocks >= 0 && callIndex(turn, A5, "schedulePacketPrefixMainHandoffLocked", null) > blocks);
+        int completeHead = callIndex(turn, SESSION, "completePacketTurn", null);
+        int enterEarly = callIndex(turn, SESSION, "enterIslandBody", null);
+        int prefixHandoff = callIndex(turn, A5, "schedulePacketPrefixMainHandoffLocked", null);
+        assertTrue(replay >= 0 && blocks > replay
+                        && completeHead > blocks && enterEarly > blocks && prefixHandoff > blocks,
+                "blocks and block entities must leave before head completion, early body, or Main handoff");
+        long totalSites = a5.methods.stream()
+                .mapToLong(m -> callCount(m, A5, "sendPredictedBlockCorrections"))
+                .sum();
+        assertEquals(1L, totalSites, "one drain right after packet replay replaces all scattered exit calls");
     }
 
     @Test

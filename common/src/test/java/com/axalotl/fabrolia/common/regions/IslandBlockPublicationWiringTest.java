@@ -170,32 +170,28 @@ class IslandBlockPublicationWiringTest {
                 .count();
         assertEquals(1, flushCalls, "one publication slot per island unit");
 
-        // The prediction ACK no longer has a holder broadcast in front of it: the actor's
-        // direct correction is what keeps update-before-ACK.
-        MethodNode lateBody = tickUnitLateBody();
-        int corrections = callIndex(lateBody,
+        // The prediction ACK no longer has a holder broadcast in front of it: every packet-replay
+        // turn sends the actor's direct block and block-entity corrections before leaving the turn.
+        ClassNode players = readClass("com/axalotl/fabrolia/common/regions/AsyncIslandPlayerTicks");
+        MethodNode turn = uniqueMethod(players, "runReservedTurn");
+        int replay = callIndex(turn,
+                "com/axalotl/fabrolia/common/regions/AsyncIslandPlayerTicks",
+                "replayReservedPackets", null);
+        int corrections = callIndex(turn,
                 "com/axalotl/fabrolia/common/regions/AsyncIslandPlayerTicks",
                 "sendPredictedBlockCorrections", null);
-        int listenerTick = callIndex(lateBody,
+        int packetTurnDone = callIndex(turn,
+                "com/axalotl/fabrolia/common/regions/IslandPlayerTurnSession",
+                "completePacketTurn", null);
+        int bodyEnter = callIndex(turn,
+                "com/axalotl/fabrolia/common/regions/IslandPlayerTurnSession",
+                "enterIslandBody", null);
+        int prefixHandoff = callIndex(turn,
                 "com/axalotl/fabrolia/common/regions/AsyncIslandPlayerTicks",
-                "runUnderConnectionLoop", null);
-        assertTrue(corrections >= 0 && listenerTick > corrections,
-                "the actor's corrections precede the listener tick that sends its ACK");
-    }
-
-    private static MethodNode tickUnitLateBody() throws Exception {
-        ClassNode players = readClass(
-                "com/axalotl/fabrolia/common/regions/AsyncIslandPlayerTicks");
-        // A transfer corrects the source before handing the listener back to Main.
-        // Here we want the path that also runs the listener on the island.
-        return players.methods.stream()
-                .filter(method -> callIndex(method,
-                        "com/axalotl/fabrolia/common/regions/AsyncIslandPlayerTicks",
-                        "sendPredictedBlockCorrections", null) >= 0)
-                .filter(method -> callIndex(method,
-                        "com/axalotl/fabrolia/common/regions/AsyncIslandPlayerTicks",
-                        "runUnderConnectionLoop", null) >= 0)
-                .findFirst().orElseThrow(() -> new AssertionError("missing island listener correction"));
+                "schedulePacketPrefixMainHandoffLocked", null);
+        assertTrue(replay >= 0 && corrections > replay
+                        && packetTurnDone > corrections && bodyEnter > corrections && prefixHandoff > corrections,
+                "the actor's corrections precede leaving the packet turn for ISLAND_READY, early body, or Main");
     }
 
     @Test

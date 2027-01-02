@@ -34,6 +34,8 @@ import net.minecraft.resources.Identifier;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.RunningOnDifferentThreadException;
 import net.minecraft.server.TickTask;
+import net.minecraft.server.level.ChunkHolder;
+import net.minecraft.server.level.ServerChunkCache;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.network.ServerConnectionListener;
@@ -42,6 +44,7 @@ import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.PortalProcessor;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.block.NetherPortalBlock;
+import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.portal.TeleportTransition;
 import net.minecraft.world.phys.Vec3;
@@ -1615,10 +1618,15 @@ public final class AsyncIslandPlayerTicks {
             turnInstalled = true;
             replayDisposition = replayReservedPackets(context);
             boolean terminalPreBodyCancellation = false;
+            if (replayDisposition == ReplayDisposition.CONTINUE_ENTITY && packetSessionChanged(context)) {
+                throw new IllegalStateException("A5 player session changed before early body");
+            }
+            if (replayDisposition != ReplayDisposition.DISCONNECT) {
+                // Send changed blocks and block entities before leaving the turn so a later handoff,
+                // HOLD, or listener tick cannot send the prediction ACK first.
+                sendPredictedBlockCorrections(state, player, player.connection, owner);
+            }
             if (replayDisposition == ReplayDisposition.CONTINUE_ENTITY) {
-                if (packetSessionChanged(context)) {
-                    throw new IllegalStateException("A5 player session changed before early body");
-                }
                 synchronized (state) {
                     if (state.mainDisconnectPending) {
                         replayDisposition = ReplayDisposition.DISCONNECT;
@@ -1677,8 +1685,6 @@ public final class AsyncIslandPlayerTicks {
                 && (replayDisposition == ReplayDisposition.LIFECYCLE_HANDOFF
                 || replayDisposition == ReplayDisposition.PACKET_HANDOFF)) {
             try {
-                // Main acknowledges these clicks before the island sends their blocks.
-                sendPredictedBlockCorrections(state, player, player.connection, owner);
                 synchronized (state) {
                     if (state.mainDisconnectPending) {
                         replayDisposition = ReplayDisposition.DISCONNECT;
@@ -2095,7 +2101,6 @@ public final class AsyncIslandPlayerTicks {
                         pending.state.lastIslandListenerPlayer = pending.player;
                     }
                     tickListenerAsConnectionLoop(pending.state, pending.listener, turnTick, pending.unitL, () -> {
-                        sendPredictedBlockCorrections(pending.state, pending.player, pending.listener, pending.owner);
                         runUnderConnectionLoop(pending.listener, pending.listener::tick);
                     });
                     // Complete tick-local departure before post-physics source tracking sees the live player.
@@ -2167,10 +2172,6 @@ public final class AsyncIslandPlayerTicks {
         MinecraftServer server = listenerConnectionAccess(listener).fabrolia$getServer();
         int turnTick = server.getTickCount();
         ListenerTurnAdmission admission = beginListenerOutsideLoop(pending.state, listener, turnTick, pending.unitL);
-        if (admission != ListenerTurnAdmission.SKIP) {
-            // Finish predicted-block ACKs while we still hold source island block access.
-            sendPredictedBlockCorrections(pending.state, pending.player, pending.listener, pending.owner);
-        }
         synchronized (pending.state) {
             PlayerState state = pending.state;
             ServerPlayer current = listener.player;
@@ -2865,12 +2866,13 @@ public final class AsyncIslandPlayerTicks {
     }
 
     /**
-     * Polls and sends block updates journaled by this exact owner before {@code listener.tick()} emits the prediction
-     * ACK.
+     * Polls and sends block updates and block entity updates journaled by this exact owner before
+     * leaving the packet turn, so neither a later handoff nor {@code listener.tick()} can emit the
+     * prediction ACK first.
      */
-    private static void sendPredictedBlockCorrections(PlayerState state, ServerPlayer player,
-                                                      ServerGamePacketListenerImpl listener,
-                                                      IslandPlayerTurnSession.OwnerStamp owner) {
+    static void sendPredictedBlockCorrections(PlayerState state, ServerPlayer player,
+                                              ServerGamePacketListenerImpl listener,
+                                              IslandPlayerTurnSession.OwnerStamp owner) {
         Set<Long> sent = null;
         PredictedBlockChange correction;
         while ((correction = state.predictedBlockChanges.poll()) != null) {
@@ -2882,7 +2884,17 @@ public final class AsyncIslandPlayerTicks {
             if (sent == null) sent = new HashSet<>();
             if (!sent.add(correction.position)) continue;
             BlockPos pos = BlockPos.of(correction.position);
-            listener.send(new ClientboundBlockUpdatePacket(player.level(), pos));
+            ServerLevel level = player.level();
+            BlockState blockState = level.getBlockState(pos);
+            listener.send(new ClientboundBlockUpdatePacket(pos, blockState));
+            if (blockState.hasBlockEntity()) {
+                // Match ChunkHolder.broadcastChanges so block entity packets and loader attachments precede ACK.
+                ServerChunkCache chunks = level.getChunkSource();
+                ChunkHolder holder = chunks == null ? null : chunks.getVisibleChunkIfPresent(ChunkPos.pack(pos));
+                if (holder instanceof MainPacketBlockCorrections.Holder broadcast) {
+                    broadcast.fabrolia$broadcastBlockEntity(List.of(player), level, pos);
+                }
+            }
         }
     }
 

@@ -15,12 +15,14 @@ import net.minecraft.network.protocol.PacketType;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.TickTask;
+import net.minecraft.server.level.ServerChunkCache;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.network.ServerGamePacketListenerImpl;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.state.BlockState;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -837,8 +839,16 @@ final class NestedMainCommandTaskTest {
         MinecraftServer server;
         /** Instead of an entity's tick; one that does nothing is a mod that keeps every entity from ticking. */
         java.util.function.Consumer<Entity> entityBody;
+        ServerChunkCache chunkSource;
+        java.util.function.Function<BlockPos, BlockState> blockState;
         private TestLevel() { super(null, null, null, null, null, null, null, false); }
         @Override public MinecraftServer getServer() { return server; }
+        @Override public ServerChunkCache getChunkSource() {
+            return chunkSource == null ? super.getChunkSource() : chunkSource;
+        }
+        @Override public BlockState getBlockState(BlockPos pos) {
+            return blockState == null ? super.getBlockState(pos) : blockState.apply(pos);
+        }
         @Override public <T extends Entity> void guardEntityTick(java.util.function.Consumer<T> tick, T entity) {
             if (entityBody == null) super.guardEntityTick(tick, entity);
             else entityBody.accept(entity);
@@ -873,11 +883,16 @@ final class NestedMainCommandTaskTest {
         @Override public boolean fabrolia$isClosed() { return false; }
     }
 
-    private static final class TestListener extends ServerGamePacketListenerImpl
+    static final class TestListener extends ServerGamePacketListenerImpl
             implements AsyncIslandListenerAccess, ServerCommonPacketListenerAccessor {
         AsyncIslandPlayerTicks.PlayerState state;
         MinecraftServer boundServer;
+        java.util.function.Consumer<Packet<?>> onSend;
         private TestListener() { super(null, null, null, null); }
+        @Override public void send(Packet<?> packet) {
+            if (onSend != null) onSend.accept(packet);
+            else super.send(packet);
+        }
         @Override public MinecraftServer fabrolia$getServer() { return boundServer; }
         @Override public Connection fabrolia$getConnection() { return null; }
         @Override public AsyncIslandPlayerTicks.PlayerState fabrolia$asyncIslandPlayerState() { return state; }
