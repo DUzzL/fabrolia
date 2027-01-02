@@ -6,6 +6,7 @@ import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.level.chunk.status.ChunkStatus;
 
 /**
  * Runtime ownership envelope of an owner-local function body (island head pass, Main remainder pass,
@@ -157,7 +158,9 @@ public final class IslandFunctionScope {
         }
     }
 
-    public static void checkChunk(ServerLevel level, int cx, int cz) {
+    public static void checkChunk(ServerLevel level, int cx, int cz, ChunkStatus status) {
+        // A structure predicate reads referenced start chunks up to 8 chunks away; starts are built at generation/load.
+        if (status == ChunkStatus.STRUCTURE_STARTS) return;
         FunctionPartition p = current();
         if (p != null && !p.ownsChunk(level, cx, cz) && !fencedMain(p)) {
             throw violation(p, "chunk access " + level.dimension().identifier() + " [" + cx + "," + cz + "]");

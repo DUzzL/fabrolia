@@ -556,7 +556,7 @@ public abstract class ServerChunkCacheMixin extends ChunkSource implements Spawn
             cancellable = true
     )
     private void fabrolia$getChunk(int x, int z, ChunkStatus targetStatus, boolean loadOrGenerate, CallbackInfoReturnable<ChunkAccess> cir) {
-        IslandFunctionScope.checkChunk(this.level, x, z);
+        IslandFunctionScope.checkChunk(this.level, x, z, targetStatus);
         if (Thread.currentThread() == this.mainThread) return;
 
         long pos = ChunkPos.pack(x, z);
