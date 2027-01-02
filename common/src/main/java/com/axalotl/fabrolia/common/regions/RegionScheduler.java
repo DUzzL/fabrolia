@@ -28,6 +28,8 @@ import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.entity.TickingBlockEntity;
+import net.minecraft.world.level.border.BorderStatus;
+import net.minecraft.world.level.border.WorldBorder;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.pathfinder.PathType;
 import net.minecraft.world.level.pathfinder.PathTypeCache;
@@ -3705,6 +3707,16 @@ public final class RegionScheduler {
         }
         failure = finishNoPoolSuccessBody(failure);
         if (failure != null) FailStops.<RuntimeException>rethrow(failure);
+    }
+
+    /** Runs {@code WorldBorder.tick()}; fences all islands on the single tick that ends a move. */
+    public static void admitWorldBorderTick(WorldBorder border, Runnable tick) {
+        // The end of a move empties Lithium's WorldBorderPositionListenerMulti map while islands register in it.
+        if (border.getStatus() != BorderStatus.STATIONARY && border.getLerpTime() <= 1L) {
+            AsyncIslandPlayerTicks.runFencedMainMutation("the end of a border move", tick);
+            return;
+        }
+        runSuccessBodyIfHealthy(tick);
     }
 
     /** Allocation-free boolean form of {@link #runSuccessBodyIfHealthy(Runnable)}. */

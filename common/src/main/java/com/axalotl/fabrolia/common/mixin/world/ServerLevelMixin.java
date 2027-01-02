@@ -468,7 +468,7 @@ public abstract class ServerLevelMixin extends Level implements WorldGenLevel,
             at = @At(value = "INVOKE", target = "Lnet/minecraft/world/level/border/WorldBorder;tick()V"),
             require = 1, allow = 1)
     private void fabrolia$admitWorldBorderTick(WorldBorder instance, Operation<Void> original) {
-        RegionScheduler.runSuccessBodyIfHealthy(() -> original.call(instance));
+        RegionScheduler.admitWorldBorderTick(instance, () -> original.call(instance));
     }
 
     @WrapOperation(method = "tick(Ljava/util/function/BooleanSupplier;)V",
