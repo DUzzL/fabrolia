@@ -247,6 +247,8 @@ class VanillaPacketHandlerCoverageTest {
                 "handleSpectatorAction",
                 // Fields that are written whole, and synced data whose change marks come last.
                 "handleClientInformation",
+                // Only updates requestedDebugSubscriptions on Main, avoiding a TOCTOU with LevelDebugSynchronizers.tick.
+                "handleDebugSubscriptionRequest",
                 // Chat keys: Main's alone.
                 "handleChatSessionUpdate"), unowned);
     }

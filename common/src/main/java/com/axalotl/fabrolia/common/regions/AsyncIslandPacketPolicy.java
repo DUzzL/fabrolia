@@ -127,7 +127,8 @@ public final class AsyncIslandPacketPolicy {
             // Island records a bounded ACK intent; Main drains it at sendNextChunks before ChunkDelivery state.
             Map.entry(ServerboundChunkBatchReceivedPacket.class, I),
 
-            Map.entry(ServerboundDebugSubscriptionRequestPacket.class, I),
+            // Keep requestedDebugSubscriptions writes on Main so LevelDebugSynchronizers.tick has no TOCTOU.
+            Map.entry(ServerboundDebugSubscriptionRequestPacket.class, M),
 
             // Extensible mod hook.
             Map.entry(ServerboundCustomPayloadPacket.class, M),

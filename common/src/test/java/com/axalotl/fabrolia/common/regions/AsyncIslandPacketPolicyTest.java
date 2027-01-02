@@ -97,7 +97,7 @@ class AsyncIslandPacketPolicyTest {
             net.minecraft.network.protocol.game.ServerboundChatSessionUpdatePacket|M
             net.minecraft.network.protocol.game.ServerboundConfigurationAcknowledgedPacket|M
             net.minecraft.network.protocol.game.ServerboundChunkBatchReceivedPacket|I
-            net.minecraft.network.protocol.game.ServerboundDebugSubscriptionRequestPacket|I
+            net.minecraft.network.protocol.game.ServerboundDebugSubscriptionRequestPacket|M
             net.minecraft.network.protocol.common.ServerboundCustomPayloadPacket|M
             net.minecraft.network.protocol.game.ServerboundClientTickEndPacket|I
             net.minecraft.network.protocol.common.ServerboundKeepAlivePacket|I
@@ -247,6 +247,7 @@ class AsyncIslandPacketPolicyTest {
                 "ServerboundBlockEntityTagQueryPacket",
                 "ServerboundPickItemFromBlockPacket",
                 "ServerboundPickItemFromEntityPacket",
+                "ServerboundDebugSubscriptionRequestPacket",
                 "ServerboundCustomPayloadPacket"
         );
         for (Map.Entry<Class<?>, AsyncIslandPacketPolicy.Lane> entry : expected.entrySet()) {

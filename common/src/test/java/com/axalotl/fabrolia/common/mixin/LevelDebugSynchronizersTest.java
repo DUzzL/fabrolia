@@ -1,9 +1,11 @@
 package com.axalotl.fabrolia.common.mixin;
 
 import com.axalotl.fabrolia.common.mixin.world.LevelDebugSynchronizersMixin;
+import com.axalotl.fabrolia.common.regions.AsyncIslandPacketPolicy;
 import com.axalotl.fabrolia.common.testsupport.TestSources;
 import com.axalotl.fabrolia.common.testsupport.TestUnsafe;
 import net.minecraft.SharedConstants;
+import net.minecraft.network.protocol.game.ServerboundDebugSubscriptionRequestPacket;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
@@ -20,6 +22,7 @@ import java.util.Map;
 import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** When vanilla's debug renderers read the world, and so need the islands at rest. */
@@ -52,6 +55,24 @@ class LevelDebugSynchronizersTest {
         assertTrue(w.debug.fabrolia$readsWorldNext(w.subscribers), "everything is forgotten");
         w.sleeping(true);
         assertFalse(w.debug.fabrolia$readsWorldNext(w.subscribers));
+    }
+
+    @Test
+    void debugSubscriptionRequestsStayOnMainToPreventTickToctou() throws Exception {
+        World w = new World();
+        // Another operator keeps LevelDebugSynchronizers awake with a non-world subscription.
+        w.subscribe(DebugSubscriptions.DEDICATED_SERVER_TICK_TIME);
+        w.sleeping(false);
+        assertFalse(w.debug.fabrolia$readsWorldNext(w.subscribers),
+                "awake level with no world-reading subscriber runs LevelDebugSynchronizers.tick unfenced");
+
+        // Adding a world-reading subscription flips readsWorldNext to true; updating it from an island
+        // worker between fabrolia$readsWorldNext and LevelDebugSynchronizers.tick bypasses the fence.
+        w.player.wanted = Set.of(DebugSubscriptions.BRAINS);
+        assertTrue(w.debug.fabrolia$readsWorldNext(w.subscribers));
+        assertSame(AsyncIslandPacketPolicy.Lane.MAIN_FIFO,
+                AsyncIslandPacketPolicy.classifyType(ServerboundDebugSubscriptionRequestPacket.class),
+                "ServerboundDebugSubscriptionRequestPacket must run on MAIN_FIFO so workers cannot race Main's check");
     }
 
     @Test
