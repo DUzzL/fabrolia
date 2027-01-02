@@ -1201,8 +1201,6 @@ public final class RegionizedServer {
                 ? BlockEntityTickerCell.singleton(chunk, t, sequence) : list.append(chunk, t, sequence);
         beCellOf.put(t, cellKey);
         beCells.put(cellKey, next);
-        // Removed before it was listed: nobody marked the chunk then.
-        if (chunk != BlockEntityTickerChunk.LIVE_POSITION && t.isRemoved()) dirtyBeChunks.put(chunk, Boolean.TRUE);
     }
 
     private static long beTickerChunk(TickingBlockEntity ticker, long cellKey) {

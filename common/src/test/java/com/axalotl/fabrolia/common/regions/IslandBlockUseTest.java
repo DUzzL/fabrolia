@@ -101,6 +101,9 @@ class IslandBlockUseTest {
         west.domain = new IslandRegistry.PIsland(2, 0).domain;
         assertFalse(IslandBlockUse.ownsFootprint(runtime, home, chunks, target), "different owner");
         west.domain = home.domain;
+        home.cells.add(grid.keyFor(0, 2));
+        assertFalse(IslandBlockUse.ownsFootprint(runtime, home, chunks, target), "halo cell");
+        home.cells.add(grid.keyFor(-1, 2));
         assertTrue(IslandBlockUse.ownsFootprint(runtime, home, chunks, target), "owned cell boundary");
         chunks.missingCorner = true;
         assertFalse(IslandBlockUse.ownsFootprint(runtime, home, chunks, target), "unloaded diagonal");

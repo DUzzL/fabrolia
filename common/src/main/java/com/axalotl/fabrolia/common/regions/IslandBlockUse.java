@@ -75,7 +75,7 @@ final class IslandBlockUse {
         BlockPos clicked = hit.getBlockPos();
         BlockPos target = clicked.relative(hit.getDirection());
         // The ring includes both possible positions, the other half of a bed or door, the
-        // piston push limit and dust range. Further updates use the same island halo as ticks.
+        // piston push limit and dust range. Further updates have the whole halo around it.
         return !level.isOutsideBuildHeight(target)
                 && ownsFootprint(runtime, island, level.getChunkSource(), target)
                 && localClick(level.getBlockState(clicked).getBlock(), placing, player.isSecondaryUseActive())
@@ -85,9 +85,11 @@ final class IslandBlockUse {
     static boolean ownsFootprint(RegionizedServer runtime, IslandRegistry.PIsland island,
                                  ServerChunkCache chunks, BlockPos target) {
         int cx = target.getX() >> 4, cz = target.getZ() >> 4;
+        var grid = runtime.regionizer().grid;
         for (int x = cx - 1; x <= cx + 1; x++) {
             for (int z = cz - 1; z <= cz + 1; z++) {
-                if (runtime.islandOwnerOfChunk(ChunkPos.pack(x, z)) != island
+                long cell = grid.keyFor(x, z);
+                if (!island.cells.contains(cell) || runtime.islandOwnerOfCell(cell) != island
                         || chunks.getChunkNow(x, z) == null) return false;
             }
         }
@@ -108,7 +110,7 @@ final class IslandBlockUse {
     static boolean localWater(ServerPlayer player, IslandRegistry.PIsland island) {
         // This ray follows the rotation in use-in-air, not the previous click. Leave room for
         // the adjacent fluid cell and its neighbours even from the very edge of the chunk.
-        if (onMain() || !(player.blockInteractionRange() <= 14)) return false;
+        if (onMain() || !player.mayBuild() || !(player.blockInteractionRange() <= 14)) return false;
         RegionizedServer runtime = RegionScheduler.forLevel(player.level());
         return runtime != null && ownsFootprint(runtime, island, player.level().getChunkSource(), player.blockPosition());
     }

@@ -15,7 +15,7 @@ public final class BlockEntityTickerList extends AbstractList<TickingBlockEntity
     private final TickingBlockEntity[] tickers;
     private final long[] sequences;
     final long chunk;
-    /** Only the pass owning this chunk consumes the cold-rebuild disposal probe. */
+    /** The pass owning this chunk looks once for tickers that were removed before they were listed. */
     volatile boolean checkAfterRebuild;
 
     private BlockEntityTickerList(TickingBlockEntity[] tickers, long[] sequences, long chunk,
@@ -35,7 +35,7 @@ public final class BlockEntityTickerList extends AbstractList<TickingBlockEntity
         long[] nextSequences = Arrays.copyOf(sequences, size + 1);
         nextTickers[size] = ticker;
         nextSequences[size] = sequence;
-        return new BlockEntityTickerList(nextTickers, nextSequences, chunk, checkAfterRebuild);
+        return new BlockEntityTickerList(nextTickers, nextSequences, chunk, chunk != BlockEntityTickerChunk.LIVE_POSITION);
     }
 
     static BlockEntityTickerList singleton(TickingBlockEntity ticker, long sequence) {
@@ -43,7 +43,8 @@ public final class BlockEntityTickerList extends AbstractList<TickingBlockEntity
     }
 
     static BlockEntityTickerList singleton(TickingBlockEntity ticker, long sequence, long chunk) {
-        return new BlockEntityTickerList(new TickingBlockEntity[]{ticker}, new long[]{sequence}, chunk, false);
+        return new BlockEntityTickerList(new TickingBlockEntity[]{ticker}, new long[]{sequence}, chunk,
+                chunk != BlockEntityTickerChunk.LIVE_POSITION);
     }
 
     BlockEntityTickerList without(Set<TickingBlockEntity> removed) {

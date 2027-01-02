@@ -4,9 +4,11 @@ import com.axalotl.fabrolia.common.regions.ForeignMainWork;
 import net.neoforged.bus.EventBus;
 import net.neoforged.bus.ListenerList;
 import net.neoforged.neoforge.common.NeoForge;
+import net.neoforged.neoforge.event.entity.player.PlayerDestroyItemEvent;
 import net.neoforged.neoforge.event.entity.player.PlayerInteractEvent;
 import net.neoforged.neoforge.event.entity.player.UseItemOnBlockEvent;
 import net.neoforged.neoforge.event.level.BlockEvent;
+import net.neoforged.neoforge.event.level.NoteBlockEvent;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -24,7 +26,8 @@ public final class BlockUseListeners {
             var list = EventBus.class.getDeclaredMethod("getListenerList", Class.class);
             list.setAccessible(true);
             for (Class<?> event : List.of(PlayerInteractEvent.RightClickBlock.class, UseItemOnBlockEvent.class,
-                    BlockEvent.EntityPlaceEvent.class, BlockEvent.EntityMultiPlaceEvent.class)) {
+                    BlockEvent.EntityPlaceEvent.class, BlockEvent.EntityMultiPlaceEvent.class,
+                    NoteBlockEvent.Change.class, PlayerDestroyItemEvent.class)) {
                 lists.add((ListenerList) list.invoke(NeoForge.EVENT_BUS, event));
             }
         } catch (ReflectiveOperationException | RuntimeException changed) {

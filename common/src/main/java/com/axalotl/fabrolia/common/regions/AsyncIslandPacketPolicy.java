@@ -186,7 +186,7 @@ public final class AsyncIslandPacketPolicy {
             return !IslandBlockUse.local(use, player, island);
         }
         if (packet instanceof ServerboundUseItemPacket use) {
-            if (!IslandBlockUse.onMain() && AsyncIslandPlayerTicks.inPacketReplay(player)
+            if (AsyncIslandPlayerTicks.inPacketReplay(player)
                     && player.getItemInHand(use.hand()).getItem() == Items.WATER_BUCKET) {
                 return !IslandBlockUse.localWater(player, island);
             }
