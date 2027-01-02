@@ -12,11 +12,13 @@ import java.util.concurrent.atomic.LongAdder;
  * ticking a newly loaded chunk one tick ahead of Main's corresponding phase.
  *
  * <p>Only start of ticking is delayed; stopping takes effect immediately. Stamps are pruned once every
- * island is past them or {@link MainClock#OVERLOAD_LAG} ticks behind them ({@link #atMainSlot}).
+ * island is past them, or after {@link #KEEP_TICKS} ({@link #atMainSlot}).
  * Limit: a change Main makes between publishing T and the level's block-entity phase can reach an island that
  * already ran T; the first tick is then T+1.
  */
 public final class NewlyTickingChunks {
+
+    static final long KEEP_TICKS = 1_200L;
 
     static final LongAdder STAMPED = new LongAdder();
     static final LongAdder HELD = new LongAdder();
@@ -121,7 +123,7 @@ public final class NewlyTickingChunks {
     void mainSlot(long now, long nextIslandTick) {
         lastMainSlot = now;
         if (since.isEmpty() && schedSince.isEmpty()) return;
-        long reached = Math.max(Math.min(now, nextIslandTick), now - MainClock.OVERLOAD_LAG);
+        long reached = Math.max(Math.min(now, nextIslandTick), now - KEEP_TICKS);
         prune(since, reached, PRUNED);
         prune(schedSince, reached, SCHED_PRUNED);
     }

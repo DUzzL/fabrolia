@@ -92,12 +92,13 @@ final class NewlyTickingChunksTest {
     }
 
     @Test
-    void anIslandFarBehindKeepsNoStamps() {
+    void stampsOutliveAStallButNotAnIslandThatStaysBehind() {
         NewlyTickingChunks chunks = new NewlyTickingChunks(null);
         chunks.entered(CHUNK, 100);
-        chunks.mainSlot(104, 50);
-        assertEquals(1, chunks.size());
-        chunks.mainSlot(105, 50);
+        chunks.mainSlot(1_299, 99);
+        assertFalse(chunks.ticksAt(CHUNK, 99), "an island that only stalled still waits for the chunk's first tick");
+        assertFalse(chunks.schedTicksAt(CHUNK, 99));
+        chunks.mainSlot(1_300, 99);
         assertEquals(0, chunks.size());
         assertEquals(0, chunks.schedSize());
     }
