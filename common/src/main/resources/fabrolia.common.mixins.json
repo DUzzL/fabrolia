@@ -249,6 +249,7 @@
     "server.FabroliaLevelChunkWriteGenMixin",
     "server.FabroliaPlayerChunkSenderMixin",
     "server.FixedPlayerDistanceChunkTrackerMixin",
+    "server.GameTestTickerMixin",
     "server.MinecraftServerMixin",
     "server.LevelStorageAccessSaveMixin",
     "server.PlayerAdvancementsSaveMixin",

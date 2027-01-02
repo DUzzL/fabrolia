@@ -1,11 +1,13 @@
 package com.axalotl.fabrolia.common.mixin.server;
 
 import com.axalotl.fabrolia.common.mixin.modwork.TickTaskAccessor;
+import com.axalotl.fabrolia.common.regions.AsyncIslandPlayerTicks;
 import com.axalotl.fabrolia.common.regions.ConsoleCommandFenceScope;
 import com.axalotl.fabrolia.common.regions.CrossDimArrivals;
 import com.axalotl.fabrolia.common.regions.FailStops;
 import com.axalotl.fabrolia.common.regions.ForeignMainWork;
 import com.axalotl.fabrolia.common.regions.ForeignThreadHandoff;
+import com.axalotl.fabrolia.common.regions.GameTestTickerAccess;
 import com.axalotl.fabrolia.common.regions.IslandCommands;
 import com.axalotl.fabrolia.common.regions.IslandMainCall;
 import com.axalotl.fabrolia.common.regions.MainClock;
@@ -259,7 +261,12 @@ public class MinecraftServerMixin {
             at = @At(value = "INVOKE", target = "Lnet/minecraft/gametest/framework/GameTestTicker;tick()V"),
             require = 1, allow = 1)
     private void fabrolia$admitGameTestTick(GameTestTicker instance, Operation<Void> original) {
-        RegionScheduler.runSuccessBodyIfHealthy(() -> original.call(instance));
+        Runnable body = () -> original.call(instance);
+        if (((GameTestTickerAccess) instance).fabrolia$hasRunningTests()) {
+            AsyncIslandPlayerTicks.runFencedMainMutation("game test tick", body);
+            return;
+        }
+        RegionScheduler.runSuccessBodyIfHealthy(body);
     }
 
     @WrapOperation(method = "tickChildren(Ljava/util/function/BooleanSupplier;)V",
