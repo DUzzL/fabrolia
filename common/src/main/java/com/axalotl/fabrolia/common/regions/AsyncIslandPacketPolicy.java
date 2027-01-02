@@ -152,8 +152,8 @@ public final class AsyncIslandPacketPolicy {
     private AsyncIslandPacketPolicy() {}
 
     public static Lane classify(Packet<?> packet) {
-        // Disabling owner-side placement restores the original Main FIFO cut at ingress.
-        if (packet instanceof ServerboundUseItemOnPacket && IslandBlockUse.MAIN_ONLY) return M;
+        // Refusing a click later would hand the whole tick of the player to Main.
+        if (packet instanceof ServerboundUseItemOnPacket && IslandBlockUse.onMain()) return M;
         return packet == null ? M : classifyType(packet.getClass());
     }
 
@@ -186,7 +186,7 @@ public final class AsyncIslandPacketPolicy {
             return !IslandBlockUse.local(use, player, island);
         }
         if (packet instanceof ServerboundUseItemPacket use) {
-            if (!IslandBlockUse.MAIN_ONLY && AsyncIslandPlayerTicks.inPacketReplay(player)
+            if (!IslandBlockUse.onMain() && AsyncIslandPlayerTicks.inPacketReplay(player)
                     && player.getItemInHand(use.hand()).getItem() == Items.WATER_BUCKET) {
                 return !IslandBlockUse.localWater(player, island);
             }

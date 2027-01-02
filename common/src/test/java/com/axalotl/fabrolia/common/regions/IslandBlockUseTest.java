@@ -6,6 +6,7 @@ import net.minecraft.core.Holder;
 import net.minecraft.core.component.DataComponentMap;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.network.chat.Component;
+import net.minecraft.network.protocol.game.ServerboundUseItemOnPacket;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.server.level.ServerChunkCache;
 import net.minecraft.world.item.Item;
@@ -46,6 +47,19 @@ class IslandBlockUseTest {
 
     private static ItemStack stack(Item item) {
         return new ItemStack(new Holder.Direct<>(item, DataComponentMap.EMPTY), 1);
+    }
+
+    @Test
+    void clicksEnterTheMainLaneWhileAnotherModListensToThem() throws Exception {
+        var click = allocate(ServerboundUseItemOnPacket.class);
+        assertFalse(AsyncIslandPacketPolicy.usesMainFifo(click));
+        var before = ForeignMainWork.listensToBlockUse;
+        ForeignMainWork.listensToBlockUse = () -> true;
+        try {
+            assertTrue(AsyncIslandPacketPolicy.usesMainFifo(click));
+        } finally {
+            ForeignMainWork.listensToBlockUse = before;
+        }
     }
 
     @Test

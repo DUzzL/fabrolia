@@ -24,11 +24,13 @@ public final class TickListeners {
             "net.fabricmc.fabric.api.event.player.BlockEvents$UseWithoutItemCallback",
             "net.fabricmc.fabric.api.event.player.ItemEvents$UseOnCallback");
     private static boolean unknownEvent;
+    private static boolean hooked;
 
     private TickListeners() {}
 
     /** @return what the event has to call for {@code listener}, which is being registered */
     public static Object inWindow(Object event, Object listener) {
+        hooked = true;
         Class<?> type = listenerType(event);
         if (listener != null && type != null && BLOCK_USE.contains(type.getName())
                 && ForeignMainWork.isForeign(listener.getClass())
@@ -51,6 +53,11 @@ public final class TickListeners {
             return new EndLevel(end);
         }
         return listener;
+    }
+
+    /** To be called after a registration: if the hook did not see it, clicks stay on the server thread. */
+    public static void checkHook() {
+        if (!hooked) ForeignMainWork.listensToBlockUse = () -> true;
     }
 
     /** The event keeps its listeners in an array of their type. Its class is not part of Fabric's API. */

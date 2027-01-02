@@ -7,6 +7,7 @@ import com.axalotl.fabrolia.common.config.FabroliaConfig;
 import com.axalotl.fabrolia.common.config.OptimizationStatuses;
 import com.axalotl.fabrolia.common.regions.RegionScheduler;
 import com.axalotl.fabrolia.fabric.compat.BalmFreshBlockEntities;
+import com.axalotl.fabrolia.fabric.compat.TickListeners;
 import com.axalotl.fabrolia.fabric.spawn.PerPlayerPlugin;
 import net.fabricmc.api.ModInitializer;
 import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
@@ -47,6 +48,8 @@ public class FabroliaFabric extends FabroliaCommon implements ModInitializer {
         ServerLevelEvents.UNLOAD.register((server, world) -> RegionScheduler.onLevelUnload(world));
 
         CommandRegistrationCallback.EVENT.register((dispatcher, _, _) -> FabroliaCommand.register(dispatcher));
+
+        TickListeners.checkHook();
 
         LOGGER.info("Fabrolia Initialized Successfully!");
     }

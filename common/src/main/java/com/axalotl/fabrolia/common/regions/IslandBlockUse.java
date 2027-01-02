@@ -28,12 +28,12 @@ import net.minecraft.world.level.block.TrapDoorBlock;
 
 /** The same ownership rule as breaking. Call vanilla, including its hooks, once on the chosen venue. */
 final class IslandBlockUse {
-    static final boolean MAIN_ONLY = !Boolean.parseBoolean(System.getProperty("fabrolia.islandBlockUse", "true"));
+    private static final boolean MAIN_ONLY = !Boolean.parseBoolean(System.getProperty("fabrolia.islandBlockUse", "true"));
 
     private IslandBlockUse() {}
 
     /** Other mods' listeners expect the server thread. */
-    private static boolean onMain() {
+    static boolean onMain() {
         return MAIN_ONLY || ForeignMainWork.listensToBlockUse.getAsBoolean();
     }
 
