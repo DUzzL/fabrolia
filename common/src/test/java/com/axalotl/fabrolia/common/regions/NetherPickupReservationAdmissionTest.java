@@ -32,6 +32,7 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -64,6 +65,28 @@ class NetherPickupReservationAdmissionTest {
     @Test
     void busyItemRejectsCustodyCaptureBeforeConsumptionCompletes() throws Exception {
         consumerWins(false, true);
+    }
+
+    /** Without this a kill command that met a worker's attempt took the crossing back, but left the item alive. */
+    @Test
+    void aCrossingTakenBackFreesItsSourceWhileAnAttemptRunsOut() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            Item source = fixture.item();
+            Object transfer = fixture.transfer(source);
+            assertTrue((boolean) invoke(transfer, "captureTree", new Class<?>[]{Entity.class}, source));
+            assertTrue((boolean) invoke(transfer, "beginAttempt", new Class<?>[0]));
+            assertTrue(NetherPortalTransfers.isSourceMutationBlocked(source));
+            fixture.cancel(transfer);
+            assertTrue(source.pending, "the attempt still holds the reservation");
+            assertFalse(NetherPortalTransfers.isSourceMutationBlocked(source));
+            // The release ends the transfer before it clears the flag.
+            AtomicInteger state = (AtomicInteger) field(transfer.getClass(), "state").get(transfer);
+            int cancelled = state.getAndSet((int) field(NetherPortalTransfers.class, "TERMINAL").get(null));
+            assertFalse(NetherPortalTransfers.isSourceMutationBlocked(source));
+            state.set(cancelled);
+            invoke(transfer, "endAttempt", new Class<?>[0]);
+            assertFalse(source.pending);
+        }
     }
 
     private void consumerWins(boolean experience, boolean custody) throws Exception {

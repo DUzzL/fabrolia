@@ -693,8 +693,8 @@ public final class NetherPortalTransfers {
         boolean dueWaitBounded;
         private boolean attempting;
         private boolean capturing;
-        // Guarded by this. TERMINAL alone does not tell a cancellation from a committed teleport.
-        private boolean cancelledBeforeEntry;
+        // Written under this. TERMINAL alone does not tell a cancellation from a committed teleport.
+        private volatile boolean cancelledBeforeEntry;
         private Throwable cancellationFailure;
 
         synchronized boolean beginAttempt() {
@@ -1315,6 +1315,16 @@ public final class NetherPortalTransfers {
     public static boolean isResolvingSource(Object entity) {
         return entity instanceof Entity source && owns(source);
     }
+    /**
+     * The owner of the waiting {@code entity} took the crossing back. An attempt that is still running out keeps
+     * the flag up until its release, but never touches the source again. For callers that have read the flag.
+     */
+    public static boolean isCancelled(Entity entity) {
+        Transfer transfer = SOURCES.get(entity.getUUID());
+        // The release clears the flag before it takes the entry out.
+        return transfer != null ? transfer.cancelledBeforeEntry
+                : !(entity instanceof SyncItemPickup.PortalReservation source && source.fabrolia$isPortalPending());
+    }
     public static boolean isSourceMutationBlocked(Object entity) {
         boolean pending = entity instanceof SyncItemPickup.PortalReservation reservation
                 && reservation.fabrolia$isPortalPending();
@@ -1323,7 +1333,8 @@ public final class NetherPortalTransfers {
             // guard. Other callers keep the full protection.
             if (!SyncItemPickup.holdsUnreservedConsumption(source)) {
                 Object captured = NetherPortalPlayerAccess.requestForLifecycle(source);
-                pending |= captured instanceof Transfer transfer && transfer.state.get() != TERMINAL;
+                pending = pending && !isCancelled(source)
+                        || captured instanceof Transfer transfer && transfer.state.get() < TERMINAL;
             }
             return pending && !owns(source) && !AsyncIslandPlayerTicks.ownsPendingNetherTurn(source);
         }

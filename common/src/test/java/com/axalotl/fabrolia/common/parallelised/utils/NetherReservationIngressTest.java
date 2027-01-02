@@ -38,6 +38,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.List;
+import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -257,6 +258,7 @@ class NetherReservationIngressTest {
         field.setAccessible(true);
         ReservedEntity entity = (ReservedEntity) ((sun.misc.Unsafe) field.get(null)).allocateInstance(ReservedEntity.class);
         entity.guard = new SyncItemPickup.Guard();
+        entity.setUUID(UUID.randomUUID());
         return entity;
     }
 

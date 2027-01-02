@@ -291,7 +291,7 @@ public abstract class EntityMixin implements ParallelProcessor.TickGuard, Region
         Entity self = (Entity) (Object) this;
         ForeignMainWork.changes(self);
         if (fabrolia$portalPending && !(self instanceof ServerPlayer)
-                && !NetherPortalTransfers.isResolvingSource(self)) {
+                && !NetherPortalTransfers.isResolvingSource(self) && !NetherPortalTransfers.isCancelled(self)) {
             // Portal transfer won serial order; block direct kill/discard calls on the old source.
             if (reason == Entity.RemovalReason.KILLED || reason == Entity.RemovalReason.DISCARDED) {
                 return;

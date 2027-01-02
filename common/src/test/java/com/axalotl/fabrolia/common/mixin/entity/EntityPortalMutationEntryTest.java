@@ -28,6 +28,7 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static com.axalotl.fabrolia.common.testsupport.TestUnsafe.method;
@@ -235,6 +236,7 @@ class EntityPortalMutationEntryTest {
         Field field = sun.misc.Unsafe.class.getDeclaredField("theUnsafe");
         field.setAccessible(true);
         T value = type.cast(((sun.misc.Unsafe) field.get(null)).allocateInstance(type));
+        if (value instanceof Entity entity) entity.setUUID(UUID.randomUUID());
         if (value instanceof Orb orb) {
             Field guard = ExperienceOrbMixin.class.getDeclaredField("fabrolia$guard");
             guard.setAccessible(true);
